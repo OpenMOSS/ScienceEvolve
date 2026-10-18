@@ -1,0 +1,447 @@
+{
+  "schemaVersion": 1,
+  "description": "Reviewed exact historical evidence, reproducible provenance, naming rules and regression fixtures. No directory-level exemptions; object fields are pinned by canonical JSON digest and exact aggregate occurrence count.",
+  "exceptions": [
+    {
+      "id": "baseline-evidence-b9c62f9e0da361e8",
+      "path": "docs/renaming/baseline-inventory.json",
+      "selector": {
+        "kind": "json-pointer",
+        "pointer": "/candidates"
+      },
+      "contentSha256": "523ce6f4090d4eae363804738ea1986021f68ab93613a548892ea255016fa886",
+      "expectedMatches": 4456,
+      "category": "baseline-evidence",
+      "reason": "Immutable pre-refactor inventory of original paths, retired tokens, dispositions and Git-byte normalization; current after-values are separately validated by the refactor checks."
+    },
+    {
+      "id": "baseline-evidence-502c7acb54f9d3fd",
+      "path": "docs/renaming/baseline-inventory.json",
+      "selector": {
+        "kind": "json-pointer",
+        "pointer": "/movedRoots"
+      },
+      "contentSha256": "a83d66defe9793c14f853e00bda7d9952ae3962d2c6eb4846b8c35db7b1337ab",
+      "expectedMatches": 15,
+      "category": "baseline-evidence",
+      "reason": "Immutable pre-refactor inventory of original paths, retired tokens, dispositions and Git-byte normalization; current after-values are separately validated by the refactor checks."
+    },
+    {
+      "id": "baseline-evidence-e167b6592463b45d",
+      "path": "docs/renaming/baseline-inventory.json",
+      "selector": {
+        "kind": "json-pointer",
+        "pointer": "/pinnedCheckoutNormalization"
+      },
+      "contentSha256": "f9a1d06cd8889783f1eb275823ed2e4da5e2a6bf820a9448fce2218ec5f4edad",
+      "expectedMatches": 798,
+      "category": "baseline-evidence",
+      "reason": "Immutable pre-refactor inventory of original paths, retired tokens, dispositions and Git-byte normalization; current after-values are separately validated by the refactor checks."
+    },
+    {
+      "id": "asset-evidence-24b32aecfb5ea91b",
+      "path": "docs/renaming/binary-inventory.json",
+      "selector": {
+        "kind": "json-pointer",
+        "pointer": "/files"
+      },
+      "contentSha256": "1875962771bb5dc09bda432845d2499997af4538807a8801dfb0c92dd0e3e0ff",
+      "expectedMatches": 34,
+      "category": "asset-evidence",
+      "reason": "Immutable source-asset inventory retains original wrapper paths as attribution evidence alongside current paths and exact byte hashes."
+    },
+    {
+      "id": "historical-report-c55c8aa12b00620a",
+      "path": "docs/sdk/main-sync-20261014.md",
+      "selector": {
+        "kind": "line",
+        "sha256": "42d584bdc60ca8223bafa9c8e1e5b92adbd18743a33eccf1d79d88a2720cdc2c"
+      },
+      "contentSha256": "42d584bdc60ca8223bafa9c8e1e5b92adbd18743a33eccf1d79d88a2720cdc2c",
+      "expectedMatches": 1,
+      "category": "historical-report",
+      "reason": "Exact dated audit or acceptance evidence retains the package, API, environment, private repository or temporary consumer identifier actually used at that time; the report identifies itself as historical."
+    },
+    {
+      "id": "historical-result-3e449a1244e49aad",
+      "path": "docs/workflows/history/validation-results-20261014.json",
+      "selector": {
+        "kind": "json-pointer",
+        "pointer": "/validations/0/cliEvent/git/repositoryName"
+      },
+      "contentSha256": "13e0c615b7ed0876f84b5559f7fb8050ec120d3b7bfbf57c436e3da34507146d",
+      "expectedMatches": 1,
+      "category": "historical-result",
+      "reason": "Repository name recorded by the actual 2026-10-14 validation event; renaming it would falsify the historical result."
+    },
+    {
+      "id": "historical-result-33d8fbcd5ba125d6",
+      "path": "docs/workflows/history/validation-results-20261014.json",
+      "selector": {
+        "kind": "json-pointer",
+        "pointer": "/validations/1/cliEvent/git/repositoryName"
+      },
+      "contentSha256": "df23f589993ac2e459f292a547896f3c8bb48a3f137ba55c2f2377754042b521",
+      "expectedMatches": 1,
+      "category": "historical-result",
+      "reason": "Repository name recorded by the actual 2026-10-14 validation event; renaming it would falsify the historical result."
+    },
+    {
+      "id": "historical-result-70505b3f8e90728b",
+      "path": "docs/workflows/history/validation-results-20261014.json",
+      "selector": {
+        "kind": "json-pointer",
+        "pointer": "/validations/2/cliEvent/git/repositoryName"
+      },
+      "contentSha256": "d35325666c828466d82e57f27cf73bc3552e56cd74375a0c07063be19c4ee887",
+      "expectedMatches": 1,
+      "category": "historical-result",
+      "reason": "Repository name recorded by the actual 2026-10-14 validation event; renaming it would falsify the historical result."
+    },
+    {
+      "id": "historical-result-6406aab605d14239",
+      "path": "docs/workflows/history/validation-results-20261014.json",
+      "selector": {
+        "kind": "json-pointer",
+        "pointer": "/validations/3/cliEvent/git/repositoryName"
+      },
+      "contentSha256": "8b6149ad53de86420794c08efed344192ba36a9f7adb5059ad8736768c8c7c13",
+      "expectedMatches": 1,
+      "category": "historical-result",
+      "reason": "Repository name recorded by the actual 2026-10-14 validation event; renaming it would falsify the historical result."
+    },
+    {
+      "id": "historical-result-a4da4d71a9f309f8",
+      "path": "docs/workflows/history/validation-results-20261014.json",
+      "selector": {
+        "kind": "json-pointer",
+        "pointer": "/validations/4/cliEvent/git/repositoryName"
+      },
+      "contentSha256": "f3cc7ac6d1b779f8a2b296a36c6f4154a43b89f2095f27c5163c1de3985e53bf",
+      "expectedMatches": 1,
+      "category": "historical-result",
+      "reason": "Repository name recorded by the actual 2026-10-14 validation event; renaming it would falsify the historical result."
+    },
+    {
+      "id": "historical-result-9fcf9f97dd00643f",
+      "path": "docs/workflows/history/validation-results-20261014.json",
+      "selector": {
+        "kind": "json-pointer",
+        "pointer": "/validations/5/cliEvent/git/repositoryName"
+      },
+      "contentSha256": "0bfa58a30ed900aec9d2775fc61b8c62dc2f996f5ce2360910813ffcfaf2fe0c",
+      "expectedMatches": 1,
+      "category": "historical-result",
+      "reason": "Repository name recorded by the actual 2026-10-14 validation event; renaming it would falsify the historical result."
+    },
+    {
+      "id": "historical-result-e9f68ab0ba1c6bfd",
+      "path": "docs/workflows/history/validation-results-20261014.json",
+      "selector": {
+        "kind": "json-pointer",
+        "pointer": "/validations/6/cliEvent/git/repositoryName"
+      },
+      "contentSha256": "541a5ac4caa81b032b1704d689a34dbd422e9f5a8ed31eaa4762680b6e25f86e",
+      "expectedMatches": 1,
+      "category": "historical-result",
+      "reason": "Repository name recorded by the actual 2026-10-14 validation event; renaming it would falsify the historical result."
+    },
+    {
+      "id": "historical-report-b581dcf79a04249c",
+      "path": "docs/workflows/method-review-20261014.md",
+      "selector": {
+        "kind": "line",
+        "sha256": "40139fb5ebb0c8f7edb7c99d7c40231b25b98accab4c9fd720d7dc4df124fdfe"
+      },
+      "contentSha256": "40139fb5ebb0c8f7edb7c99d7c40231b25b98accab4c9fd720d7dc4df124fdfe",
+      "expectedMatches": 1,
+      "category": "historical-report",
+      "reason": "Exact dated audit or acceptance evidence retains the package, API, environment, private repository or temporary consumer identifier actually used at that time; the report identifies itself as historical."
+    },
+    {
+      "id": "historical-report-0132ea8d38439bc1",
+      "path": "sdk/docs/config-field-audit.md",
+      "packagePath": "docs/config-field-audit.md",
+      "selector": {
+        "kind": "line",
+        "sha256": "799c8e4c159e7db320d8468574c242695c3d69a021ac1ff7a7b1456192f20109"
+      },
+      "contentSha256": "799c8e4c159e7db320d8468574c242695c3d69a021ac1ff7a7b1456192f20109",
+      "expectedMatches": 1,
+      "category": "historical-report",
+      "reason": "Exact dated audit or acceptance evidence retains the package, API, environment, private repository or temporary consumer identifier actually used at that time; the report identifies itself as historical."
+    },
+    {
+      "id": "historical-report-30c215e28be8635a",
+      "path": "sdk/docs/config-field-audit.md",
+      "packagePath": "docs/config-field-audit.md",
+      "selector": {
+        "kind": "line",
+        "sha256": "fcde9c6cbe40c37b1890d2081cb8d12b5a8b5309e15f415dd904d324a93f403b"
+      },
+      "contentSha256": "fcde9c6cbe40c37b1890d2081cb8d12b5a8b5309e15f415dd904d324a93f403b",
+      "expectedMatches": 1,
+      "category": "historical-report",
+      "reason": "Exact dated audit or acceptance evidence retains the package, API, environment, private repository or temporary consumer identifier actually used at that time; the report identifies itself as historical."
+    },
+    {
+      "id": "naming-rule-4c79d0d36e587a88",
+      "path": "sdk/scripts/check-branding.mjs",
+      "selector": {
+        "kind": "line",
+        "sha256": "4c7f0ac54ead8618dbb1833defe088912ba8bf1c7f5c49802fd4751d911b0f5b"
+      },
+      "contentSha256": "4c7f0ac54ead8618dbb1833defe088912ba8bf1c7f5c49802fd4751d911b0f5b",
+      "expectedMatches": 1,
+      "category": "naming-rule",
+      "reason": "Exact retired-name conversion/scanning rule or named regression fixture; preserving the literal proves detection, conversion priority and reversible upstream provenance."
+    },
+    {
+      "id": "naming-rule-171a4cc5954f6a7d",
+      "path": "sdk/scripts/scienceevolve-branding.mjs",
+      "selector": {
+        "kind": "line",
+        "sha256": "11120543c0183b3c76d5c438e9d4bbfbda0f848c57824c720d6344f350aad9fc"
+      },
+      "contentSha256": "11120543c0183b3c76d5c438e9d4bbfbda0f848c57824c720d6344f350aad9fc",
+      "expectedMatches": 13,
+      "category": "naming-rule",
+      "reason": "Exact retired-name conversion/scanning rule or named regression fixture; preserving the literal proves detection, conversion priority and reversible upstream provenance."
+    },
+    {
+      "id": "naming-rule-4705c21db337795b",
+      "path": "sdk/scripts/scienceevolve-branding.mjs",
+      "selector": {
+        "kind": "line",
+        "sha256": "1936c19d1a790df18b0401aba07f4a16fd759c544c6243dcd20f2192318d6fa9"
+      },
+      "contentSha256": "1936c19d1a790df18b0401aba07f4a16fd759c544c6243dcd20f2192318d6fa9",
+      "expectedMatches": 2,
+      "category": "naming-rule",
+      "reason": "Exact retired-name conversion/scanning rule or named regression fixture; preserving the literal proves detection, conversion priority and reversible upstream provenance."
+    },
+    {
+      "id": "naming-rule-49f048a046979e3c",
+      "path": "sdk/scripts/scienceevolve-branding.mjs",
+      "selector": {
+        "kind": "line",
+        "sha256": "3135fef9bb184e03aa571e4ec2fb5d6886583426ba206c0e8ce23f48ba7ac9c1"
+      },
+      "contentSha256": "3135fef9bb184e03aa571e4ec2fb5d6886583426ba206c0e8ce23f48ba7ac9c1",
+      "expectedMatches": 2,
+      "category": "naming-rule",
+      "reason": "Exact retired-name conversion/scanning rule or named regression fixture; preserving the literal proves detection, conversion priority and reversible upstream provenance."
+    },
+    {
+      "id": "naming-rule-fc69d11b93a3d677",
+      "path": "sdk/scripts/scienceevolve-branding.mjs",
+      "selector": {
+        "kind": "line",
+        "sha256": "3167924dabb61cdf719c4165f217d2ef72b10148bcf59b18a8b4c16fa7fbc8e8"
+      },
+      "contentSha256": "3167924dabb61cdf719c4165f217d2ef72b10148bcf59b18a8b4c16fa7fbc8e8",
+      "expectedMatches": 2,
+      "category": "naming-rule",
+      "reason": "Exact retired-name conversion/scanning rule or named regression fixture; preserving the literal proves detection, conversion priority and reversible upstream provenance."
+    },
+    {
+      "id": "naming-rule-44cc7c6711972fb7",
+      "path": "sdk/scripts/scienceevolve-branding.mjs",
+      "selector": {
+        "kind": "line",
+        "sha256": "8d90c3b02d303f849047c4a68ad043b662ad5eebc29adab8d5493489f21d4044"
+      },
+      "contentSha256": "8d90c3b02d303f849047c4a68ad043b662ad5eebc29adab8d5493489f21d4044",
+      "expectedMatches": 2,
+      "category": "naming-rule",
+      "reason": "Exact retired-name conversion/scanning rule or named regression fixture; preserving the literal proves detection, conversion priority and reversible upstream provenance."
+    },
+    {
+      "id": "naming-rule-7691de33c0b5f91e",
+      "path": "sdk/scripts/scienceevolve-branding.mjs",
+      "selector": {
+        "kind": "line",
+        "sha256": "a26ad3673897c4e6a364f190b80865a49d9248552789b972cc0ca66556c78943"
+      },
+      "contentSha256": "a26ad3673897c4e6a364f190b80865a49d9248552789b972cc0ca66556c78943",
+      "expectedMatches": 2,
+      "category": "naming-rule",
+      "reason": "Exact retired-name conversion/scanning rule or named regression fixture; preserving the literal proves detection, conversion priority and reversible upstream provenance."
+    },
+    {
+      "id": "naming-rule-5ab6dda2eb8d1404",
+      "path": "sdk/scripts/scienceevolve-branding.mjs",
+      "selector": {
+        "kind": "line",
+        "sha256": "afdd85a3c38eff5f0dfcb66ae2df5d4c939aa26779169cb59ccac9e2dc2e561c"
+      },
+      "contentSha256": "afdd85a3c38eff5f0dfcb66ae2df5d4c939aa26779169cb59ccac9e2dc2e561c",
+      "expectedMatches": 2,
+      "category": "naming-rule",
+      "reason": "Exact retired-name conversion/scanning rule or named regression fixture; preserving the literal proves detection, conversion priority and reversible upstream provenance."
+    },
+    {
+      "id": "regression-fixture-aa4241b8740d959e",
+      "path": "sdk/tests/branding-gate.test.ts",
+      "selector": {
+        "kind": "line",
+        "sha256": "e63ad30aa7fc1fd545c75a3d1db4f3f422d6ca753560e03905a994899d41eeb6"
+      },
+      "contentSha256": "e63ad30aa7fc1fd545c75a3d1db4f3f422d6ca753560e03905a994899d41eeb6",
+      "expectedMatches": 1,
+      "category": "regression-fixture",
+      "reason": "Exact retired-name conversion/scanning rule or named regression fixture; preserving the literal proves detection, conversion priority and reversible upstream provenance."
+    },
+    {
+      "id": "regression-fixture-0a2a35e6b26e3709",
+      "path": "sdk/tests/scienceevolve-branding.test.ts",
+      "selector": {
+        "kind": "line",
+        "sha256": "1f5de9499687e87d3399bcaac5dbc4f3915a14fa88b2ce54c0cdd80d36d61472"
+      },
+      "contentSha256": "1f5de9499687e87d3399bcaac5dbc4f3915a14fa88b2ce54c0cdd80d36d61472",
+      "expectedMatches": 1,
+      "category": "regression-fixture",
+      "reason": "Exact retired-name conversion/scanning rule or named regression fixture; preserving the literal proves detection, conversion priority and reversible upstream provenance."
+    },
+    {
+      "id": "regression-fixture-e02c8cc729756b43",
+      "path": "sdk/tests/scienceevolve-branding.test.ts",
+      "selector": {
+        "kind": "line",
+        "sha256": "38bb18bac18d220511049257c59cff0805a5fb8bead67eb46e769236133bc940"
+      },
+      "contentSha256": "38bb18bac18d220511049257c59cff0805a5fb8bead67eb46e769236133bc940",
+      "expectedMatches": 3,
+      "category": "regression-fixture",
+      "reason": "Exact retired-name conversion/scanning rule or named regression fixture; preserving the literal proves detection, conversion priority and reversible upstream provenance."
+    },
+    {
+      "id": "regression-fixture-04081c79467c72ab",
+      "path": "sdk/tests/scienceevolve-branding.test.ts",
+      "selector": {
+        "kind": "line",
+        "sha256": "4524fb0f9b525a81656af3cc6e5125d52dd1036299d26a64639a51da0a3371b3"
+      },
+      "contentSha256": "4524fb0f9b525a81656af3cc6e5125d52dd1036299d26a64639a51da0a3371b3",
+      "expectedMatches": 1,
+      "category": "regression-fixture",
+      "reason": "Exact retired-name conversion/scanning rule or named regression fixture; preserving the literal proves detection, conversion priority and reversible upstream provenance."
+    },
+    {
+      "id": "regression-fixture-73c156140b360d1d",
+      "path": "sdk/tests/scienceevolve-branding.test.ts",
+      "selector": {
+        "kind": "line",
+        "sha256": "76da20af85487a7778881180c31e55d9d04a74ad9a811019af64e71b8878a976"
+      },
+      "contentSha256": "76da20af85487a7778881180c31e55d9d04a74ad9a811019af64e71b8878a976",
+      "expectedMatches": 14,
+      "category": "regression-fixture",
+      "reason": "Exact retired-name conversion/scanning rule or named regression fixture; preserving the literal proves detection, conversion priority and reversible upstream provenance."
+    },
+    {
+      "id": "migration-map-7453c79d20be1cd9",
+      "path": "sdk/docs/naming-migration.md",
+      "packagePath": "docs/naming-migration.md",
+      "selector": {
+        "kind": "line",
+        "sha256": "7453c79d20be1cd9abb3f132b8ff3399756f99ba349dacc41c09e37bf8d8058c"
+      },
+      "contentSha256": "7453c79d20be1cd9abb3f132b8ff3399756f99ba349dacc41c09e37bf8d8058c",
+      "expectedMatches": 1,
+      "category": "migration-rule",
+      "reason": "Exact previous-to-current naming table row is required to migrate a separate configuration copy; it documents the retired identifier rather than instructing current use."
+    },
+    {
+      "id": "migration-map-0eb61df47d11af9e",
+      "path": "sdk/docs/naming-migration.md",
+      "packagePath": "docs/naming-migration.md",
+      "selector": {
+        "kind": "line",
+        "sha256": "9b9f3064fc607d1b5e4def49fecc14fbca091ca6c7afa8fdcb5382b18be1b8fc"
+      },
+      "contentSha256": "9b9f3064fc607d1b5e4def49fecc14fbca091ca6c7afa8fdcb5382b18be1b8fc",
+      "expectedMatches": 1,
+      "category": "migration-rule",
+      "reason": "Exact previous-to-current naming table row is required to migrate a separate configuration copy; it documents the retired identifier rather than instructing current use."
+    },
+    {
+      "id": "migration-map-67898c6e53d78ec0",
+      "path": "sdk/docs/naming-migration.md",
+      "packagePath": "docs/naming-migration.md",
+      "selector": {
+        "kind": "line",
+        "sha256": "67898c6e53d78ec014e6a7380a8e4a61bd46fc992f9005dc6b5838e7b42fae9d"
+      },
+      "contentSha256": "67898c6e53d78ec014e6a7380a8e4a61bd46fc992f9005dc6b5838e7b42fae9d",
+      "expectedMatches": 1,
+      "category": "migration-rule",
+      "reason": "Exact previous-to-current naming table row is required to migrate a separate configuration copy; it documents the retired identifier rather than instructing current use."
+    },
+    {
+      "id": "migration-map-cb586c99ae414735",
+      "path": "sdk/docs/naming-migration.md",
+      "packagePath": "docs/naming-migration.md",
+      "selector": {
+        "kind": "line",
+        "sha256": "cb586c99ae414735d7d5aa4cff925a111e11d150767139b7b2e7820542a9869f"
+      },
+      "contentSha256": "cb586c99ae414735d7d5aa4cff925a111e11d150767139b7b2e7820542a9869f",
+      "expectedMatches": 1,
+      "category": "migration-rule",
+      "reason": "Exact previous-to-current naming table row is required to migrate a separate configuration copy; it documents the retired identifier rather than instructing current use."
+    },
+    {
+      "id": "migration-map-d4bf9aaffaab73f3",
+      "path": "sdk/docs/naming-migration.md",
+      "packagePath": "docs/naming-migration.md",
+      "selector": {
+        "kind": "line",
+        "sha256": "d4bf9aaffaab73f31905289029bd80164271ae489ece4925bc539b01f5597162"
+      },
+      "contentSha256": "d4bf9aaffaab73f31905289029bd80164271ae489ece4925bc539b01f5597162",
+      "expectedMatches": 1,
+      "category": "migration-rule",
+      "reason": "Exact previous-to-current naming table row is required to migrate a separate configuration copy; it documents the retired identifier rather than instructing current use."
+    },
+    {
+      "id": "migration-map-fa5ad2e56987b7f1",
+      "path": "sdk/docs/naming-migration.md",
+      "packagePath": "docs/naming-migration.md",
+      "selector": {
+        "kind": "line",
+        "sha256": "fa5ad2e56987b7f1d62c944ce50caa9b574091b6c24c1783a7d22f3c5edbb48c"
+      },
+      "contentSha256": "fa5ad2e56987b7f1d62c944ce50caa9b574091b6c24c1783a7d22f3c5edbb48c",
+      "expectedMatches": 1,
+      "category": "migration-rule",
+      "reason": "Exact previous-to-current naming table row is required to migrate a separate configuration copy; it documents the retired identifier rather than instructing current use."
+    },
+    {
+      "id": "migration-map-40099d99f444ec5b",
+      "path": "sdk/docs/naming-migration.md",
+      "packagePath": "docs/naming-migration.md",
+      "selector": {
+        "kind": "line",
+        "sha256": "40099d99f444ec5b4f8888da15e0259c5b7c863a06f7a2babb68fa5533297d85"
+      },
+      "contentSha256": "40099d99f444ec5b4f8888da15e0259c5b7c863a06f7a2babb68fa5533297d85",
+      "expectedMatches": 1,
+      "category": "migration-rule",
+      "reason": "Exact previous-to-current naming table row is required to migrate a separate configuration copy; it documents the retired identifier rather than instructing current use."
+    },
+    {
+      "id": "example-semantic-reversible-naming-proof",
+      "path": "sdk/tests/fixtures/example-migration-branding.json",
+      "selector": {
+        "kind": "json-pointer",
+        "pointer": "/workflows"
+      },
+      "contentSha256": "5f5ae73d7f9814bf26fda929b22f2d9de30d88e64f51884d10d6ee380ce0d6bf",
+      "expectedMatches": 282,
+      "category": "reversible-provenance",
+      "reason": "Exact original naming edits reverse canonical workflow semantics to every immutable pre-migration digest; original semantic hashes and all non-naming prompt/configuration bytes remain protected."
+    }
+  ]
+}
