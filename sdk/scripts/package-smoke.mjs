@@ -66,11 +66,14 @@ for (const file of ["dist/main-runtime.js", "dist/main-runtime.d.ts", "dist/core
   "dist/core/project-state-mcp.js", "dist/core/project-state-service.js", "dist/core/project-runtime-projection.js",
   "dist/core/agent-queue-view.js",
   "dist/core/harness-runtime/descriptor-broker-mcp.js", "dist/core/harness-runtime/adapters/pi-mcp-extension.js",
-  "dist/host/hermes/hermes-adapter.js", "dist/host/hermes/hermes-acp.js",
-  "dist/host/hermes/hermes-settings.js", "docs/hermes-zh.md", "examples/hermes/workflow.json",
   "dist/core/collaboration-state/store.js", "dist/schemas/main-decision.json", "dist/schemas/worker-result.json",
   "resources/main-runtime/manifest.json", "docs/main-runtime-migration-zh.md"]) {
   assert.ok(metadata.files.some((entry) => entry.path === file), `Missing main-runtime package file: ${file}`);
+}
+for (const entry of metadata.files) {
+  assert.ok(!/^docs\/(?:main-[\w-]+-test-report-20261005|workspace-main-acceptance-20261006-zh|sdk-update-guide-20261005-zh|research-cooperation-verification)\.md$/.test(entry.path),
+    `Internal verification document packaged: ${entry.path}`);
+  assert.ok(!/(?:^|\/)hermes(?:[/.\-]|$)/i.test(entry.path), `Unsupported harness packaged: ${entry.path}`);
 }
 for (const resource of ["SKILL.md", "references/workflow.md", "references/usage.md", "assets/workflow.json"]) {
   assert.ok(metadata.files.some(({ path: file }) => file === `skills/scienceevolve-sdk/${resource}`), `Missing SDK authoring skill resource: ${resource}`);
@@ -94,10 +97,6 @@ const installedPackage = path.join(target, "node_modules", "@scienceevolve", "sd
 const installed = JSON.parse(await readFile(path.join(installedPackage, "package.json"), "utf8"));
 assert.deepEqual(installed.bin, { scievolve: "./cli/scienceevolve.mjs" });
 for (const entry of ["./legacy", "./application/runtime", "./application/*"]) assert.equal(installed.exports[entry], undefined);
-for (const entry of metadata.files) {
-  assert.ok(!/^docs\/(?:main-[\w-]+-test-report-20261005|workspace-main-acceptance-20261006-zh|sdk-update-guide-20261005-zh|research-cooperation-verification)\.md$/.test(entry.path),
-    `Internal verification document packaged: ${entry.path}`);
-}
 for (const entry of metadata.files) assert.ok(!/^dist\/(?:internal\/|(?:legacy|client|config|runtime)\.)/.test(entry.path), "Removed engine packaged: " + entry.path);
 await access(path.join(target, "node_modules", ".bin", process.platform === "win32" ? "scievolve.cmd" : "scievolve"));
 const rejection = execFileSync(process.execPath, ["--input-type=module", "-e", 'for (const name of ["@scienceevolve/sdk/legacy", "@scienceevolve/sdk/application/runtime", "@scienceevolve/sdk/application/orchestrator"]) { try { await import(name); throw new Error("Removed export resolved: " + name); } catch (error) { if (error.code !== "ERR_PACKAGE_PATH_NOT_EXPORTED") throw error; } } console.log("Removed package exports rejected");'], { cwd: target, encoding: "utf8" });
