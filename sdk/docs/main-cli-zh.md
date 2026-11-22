@@ -398,3 +398,5 @@ Git-off 通过 workspace 指定工作目录。legacy 引擎已移除；旧运行
 配置工作目录和处理回写冲突见[工作区示例](../examples/workspace-examples.md)。
 普通 workspace 调用可使用 `scienceevolve_read_invocation_input` 分块读取本轮 Inbox/Memory；
 该工具不接收任意文件路径，也不使 shell 变为允许。
+
+异步 Main 请求与原任务答复记录见 [Main 求助](main-assistance.md)。`run show` 与 SDK `run.snapshot().mainAssistance` 使用同一持久记录。
