@@ -7,6 +7,8 @@ description: "Inspire Platform Operating Model For Agents: Decide Workspace, Res
 
 ## ScienceEvolve 的 MCP 入口
 
+申请 CPU 做实际计算时，先读[从资源申请到结果验收](references/cpu-computation.md)。其中给出了 HPC 提交参数、远端结果核对方法，以及 Notebook 定时关停和连接失败的处理步骤。
+
 ScienceEvolve 的 compute Agent 使用自动注入的 `scienceevolve-sii` MCP；本 Skill 保留为旧配置的兼容入口，以下平台知识继续适用。`sii_command` 接收 CLI 参数数组，提供原有账号/资源查询、Notebook 执行与文件流转、Job/HPC/Ray/Serving、镜像、模型仓库、观察与清理能力；命令表面可用 `sii_command` 查询 `--help`。用 `sii_read_knowledge` 按需读取本文件和 references。
 
 长实验优先使用 `sii_submit_experiment`。提交后系统在代码中监测状态，并在完成或失败时通知本会话。你可以继续当前任务内不依赖结果的工作；需要让出执行时调用 `sii_defer_task`，保存实验 ID 和你自己的恢复上下文，然后自然结束本轮调用。当前任务保持未完成，后继节点等待；收到通知、处理必需结果并满足目标后，再使用现有任务完成/路由工具。不要以 Shell 循环、持续日志 follow 或重复模型调用代查实验状态。按需诊断、是否重提、验收产物和资源清理由你判断。
