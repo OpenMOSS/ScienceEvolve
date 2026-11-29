@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { createProjectSchema, mergeAgentConfigs, normalizeNewGitOrchestration, withoutLegacyAgentProxy } from "./core/validation.js";
+import { createProjectSchema, mergeAgentConfigs, withoutLegacyAgentProxy } from "./core/validation.js";
 import type { AgentConfig, NormalizedAgentOrchestrationTemplate, ProjectGitInput } from "./core/types.js";
 import { validateProjectSkillReferences, type ProjectSkillDefinitions } from "./core/project-skills.js";
 import { validateProjectMcpReferences, type ProjectMcpDefinitions } from "./core/project-mcp.js";
@@ -73,8 +73,7 @@ export function validateMainWorkflowConfig(input: unknown, options: MainWorkflow
     orchestration: source.orchestration, git: source.git,
     skillDefinitions: source.skillDefinitions, mcpDefinitions: source.mcpDefinitions
   } });
-  const orchestration = parsed.git.enabled || parsed.orchestration.collaborations.length > 0
-    ? normalizeNewGitOrchestration(parsed.orchestration) : parsed.orchestration;
+  const orchestration = parsed.orchestration;
   const agents = mergeAgentConfigs(parsed.agents, orchestration);
   validateProjectSkillReferences(agents, parsed.skillDefinitions ?? {});
   validateProjectMcpReferences(agents, parsed.mcpDefinitions ?? {});

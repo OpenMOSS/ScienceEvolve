@@ -406,12 +406,7 @@ export function createProductionCollaborationResidentLauncher(
         scopeId: input.execution.id,
         agentId: input.execution.agentId,
         stoppedEpoch: input.execution.ownershipEpoch,
-        oldSession: reconciliation.previous?.session ?? persistedSession(
-          input.state,
-          input.execution.agentId,
-          input.execution.purpose,
-          input.execution.id
-        ),
+        oldSession: reconciliation.previous?.session ?? input.state.agentSessions?.[input.execution.agentId],
         observedAt: new Date().toISOString(),
         lastBusinessTurn: reconciliation.previous?.acknowledgedControlSeq ?? 0,
         lastInputId: `execution:${input.execution.id}:epoch:${input.execution.ownershipEpoch}`,
@@ -486,12 +481,7 @@ export function createProductionCollaborationResidentLauncher(
         scopeId: input.groupRun.id,
         agentId: coordinator,
         stoppedEpoch: input.groupRun.coordinatorEpoch,
-        oldSession: reconciliation.previous?.session ?? persistedSession(
-          input.state,
-          coordinator,
-          "leader",
-          input.groupRun.id
-        ),
+        oldSession: reconciliation.previous?.session ?? input.state.agentSessions?.[coordinator],
         observedAt: new Date().toISOString(),
         lastBusinessTurn: reconciliation.previous?.acknowledgedControlSeq ?? 0,
         lastInputId: `group:${input.groupRun.id}:epoch:${input.groupRun.coordinatorEpoch}`,
@@ -645,12 +635,7 @@ export function createProductionCollaborationResidentLauncher(
           scopeId: input.groupRun.id,
           agentId: coordinator,
           stoppedEpoch: input.groupRun.coordinatorEpoch,
-          oldSession: reconciliation.previous?.session ?? persistedSession(
-            input.state,
-            coordinator,
-            "leader",
-            input.groupRun.id
-          ),
+          oldSession: reconciliation.previous?.session ?? input.state.agentSessions?.[coordinator],
           observedAt: new Date().toISOString(),
           lastBusinessTurn: reconciliation.previous?.acknowledgedControlSeq ?? 0,
           lastInputId: `group:${input.groupRun.id}:epoch:${input.groupRun.coordinatorEpoch}`,
@@ -720,12 +705,7 @@ export function createProductionCollaborationResidentLauncher(
         // The immediately following recovered attempt runs in this launcher
         // instance. Preserve the exact epoch proof so decideRoute does not
         // demand a second marker from a process that never reached open().
-        const oldSession = reconciliation.previous?.session ?? persistedSession(
-          input.state,
-          "main",
-          "leader",
-          input.routeScopeId
-        );
+        const oldSession = reconciliation.previous?.session ?? input.state.agentSessions?.["main"];
         if (stopped) {
           stopConfirmedScopes.set(scope, {
             epoch: input.routeEpoch,
@@ -848,16 +828,6 @@ function recoveryResult(input: {
       ...(durableRehydrate ? { durableRehydrate } : {})
     })
   };
-}
-
-function persistedSession(
-  state: ProjectState,
-  agentId: string,
-  role: "leader" | MemberExecution["purpose"],
-  scopeId: string
-): ResidentRecoverySessionIdentity | undefined {
-  if (state.orchestration?.schemaVersion === 3) return state.agentSessions?.[agentId];
-  return state.agentSessions?.[`${agentId}::collaboration:${role}:${scopeId}`];
 }
 
 function executionRecoveryTranscript(execution: MemberExecution): string {

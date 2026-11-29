@@ -70,6 +70,52 @@ afterEach(async () => {
 });
 
 describe.runIf(process.platform === "linux")("openBuiltinResidentAdapter", () => {
+  it.each(["pi", "dsh", "codex"] as const)("requests a blank %s handoff once on the original resident and retains its route", async harnessId => {
+    const adapter = harnessId === "pi" ? new PiAdapter() : harnessId === "dsh" ? new DshAdapter() : new CodexAdapter();
+    const fixture = await createFixture(harnessId, adapter);
+    // One recovered handoff, then two blank turns, then an ordinary handoff.
+    const text = `'${harnessId}-'+n`;
+    const source = fakeSource(harnessId, true).replace(`text:${text}`, `text:([1,3,4].includes(n) ? '  ' : ${text})`);
+    await fs.writeFile(fixture.launch.executable, source);
+    const configured = configuredAdapter(harnessId, fixture.launch.executable);
+    const facade = new HarnessRuntimeFacade({ adapters: harnessId === "codex" ? [configured] : [new CodexAdapter(), configured] });
+    const submits = vi.spyOn(facade, "submitResidentTurn");
+    let service: ControlActionService;
+    let sequence = 0;
+    const resident = new HarnessRuntimeResidentAdapter({ runtime: facade,
+      routeFactory: () => openTestInvocationRoute(configured.descriptor.nativeProtocol, `handoff-${++sequence}`),
+      controlServiceFactory: options => service = new ControlActionService(options) });
+    const prepared = await highLevelInput(fixture, async () => undefined);
+    const handle = await resident.open({ ...prepared,
+      controlScope: { role: "standalone-route", projectId: "prj_fixture", nodeRunId: "nr_fixture",
+        executionId: "exec-fixture", agentId: "writer", ownershipEpoch: 7, candidates: ["next-node"], decisionBy: "agent" },
+      controlAuthorityFactory: async ({ turn }) => ({ control: {
+        stagingPath: path.join(fixture.executionRuntime, `${turn.inputId}.json`), capability: turn.inputId,
+        capabilityHash: createHash("sha256").update(turn.inputId).digest("hex"), stateVersion: 7, candidates: ["next-node"],
+        decisionBy: "agent", allowAgentGitActions: true, allowUserIntervention: false, canComplete: false, requireBridge: true
+      }, revalidate: async () => undefined }),
+      turnRequestFactory: async ({ baseRequest, turn }) => ({ request: { ...baseRequest, invocationId: turn.invocationId },
+        onTrace: async (_kind, message) => {
+          if (message === "Resident turn authority activated" && turn.inputId === "original")
+            await service.stage(turn.inputId, "original-route", { tool: "route_to_agent", target: "next-node" });
+        } }) });
+    try {
+      const result = await handle.submit({ inputId: "original", invocationId: "original-task", prompt: "Carry out the original assignment" });
+      expect(result.handoff).toBe(`${harnessId}-2`);
+      expect(result.controlActions?.map(action => action.callId)).toEqual(["original-route"]);
+      expect(submits.mock.calls[1][1].prompt).toContain("上一轮交接正文为空");
+      expect(submits.mock.calls[1][1].prompt).not.toContain("Carry out the original assignment");
+      const blank = await handle.submit({ inputId: "blank", invocationId: "blank-task", prompt: "Second assignment" });
+      expect(blank.handoff).toBeUndefined();
+      const next = await handle.submit({ inputId: "next", invocationId: "next-task", prompt: "Third assignment" });
+      expect(next.handoff).toBe(`${harnessId}-5`);
+      expect(submits.mock.calls.map(([, turn]) => [turn.invocationId, turn.inputId])).toEqual([
+        ["original-task", "original"], ["original-task", "original:handoff-reminder"],
+        ["blank-task", "blank"], ["blank-task", "blank:handoff-reminder"], ["next-task", "next"]]);
+      expect((await handle.probe()).pid).toBe(handle.initialLease.pid);
+    } finally { await handle.close(); }
+  }, 15_000);
+
   it("retains a completed native handoff and accepted route when the old gateway stream does not drain", async () => {
     const fixture = await createFixture("pi", new PiAdapter());
     const processHost = new CommonProcessHost();

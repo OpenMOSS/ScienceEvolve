@@ -9,6 +9,7 @@ import { cloneAgentOrchestrationTemplate } from "../src/core/agent-orchestration
 function grouped() {
   const orchestration = cloneAgentOrchestrationTemplate();
   orchestration.schemaVersion = 2;
+  delete orchestration.scopedWorkflow;
   orchestration.collaborations = [{ id: "G", displayName: "G", memberAgentIds: ["idea", "execution"], renamePolicy: "editable" }];
   orchestration.input.target = "G";
   orchestration.routes = { main: [], G: [{ kind: "strong", target: "writing" }],

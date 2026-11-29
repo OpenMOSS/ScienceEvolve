@@ -45,7 +45,7 @@ export async function readCodexNativeNotification(input: NativeInputHistoryReque
       if (end < 0) return undefined;
       const meta = JSON.parse(header.subarray(0, end).toString("utf8"));
       if (meta.type !== "session_meta" || meta.payload?.id !== session.nativeId ||
-        meta.payload?.cwd !== path.resolve(input.workspacePath) || meta.payload?.source !== "exec") return undefined;
+        meta.payload?.cwd !== path.resolve(input.workspacePath) || !(meta.payload?.source === "exec" || meta.payload?.source === "vscode")) return undefined;
       const start = Math.max(0, stat.size - 8 * 1024 * 1024);
       const tail = Buffer.alloc(stat.size - start);
       const read = await file.read(tail, 0, tail.length, start);

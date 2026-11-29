@@ -22,6 +22,7 @@
     }
   },
   "files": [
+    "scripts/migrate-workflow-v3.mjs",
     "cli",
     "dist",
     "assets",

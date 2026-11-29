@@ -1,3 +1,4 @@
+import { codexAppServerFixture } from "./helpers/codex-app-server-fixture.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -419,16 +420,11 @@ async function fakeCodexExplainerExecutable(root: string): Promise<{
   const capture = path.join(root, "codex-explainer-capture.json");
   await fs.writeFile(executable, `#!/usr/bin/env node
 import fs from "node:fs";
+${codexAppServerFixture}
 const args = process.argv.slice(2);
-let prompt = "";
-for await (const chunk of process.stdin) prompt += chunk;
+const prompt = await openCodexTurn("thread_codex_explainer");
 fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ args, prompt }));
-for (const event of [
-  { type: "thread.started", thread_id: "thread_codex_explainer" },
-  { type: "turn.started" },
-  { type: "item.completed", item: { id: "answer", type: "agent_message", text: "The evidence is from the worker inbox." } },
-  { type: "turn.completed", usage: { input_tokens: 10, output_tokens: 8 } }
-]) console.log(JSON.stringify(event));
+await completeCodexTurn([{ id: "answer", type: "agentMessage", text: "The evidence is from the worker inbox." }]);
 `, { encoding: "utf8", mode: 0o700 });
   return { executable, capture };
 }

@@ -14,7 +14,6 @@ import {
   ensureAgentConfigInvariants,
   mergeAgentConfigs,
   normalizeAgentOrchestrationTemplate,
-  normalizeNewGitOrchestration,
   normalizeDraftAgentOrchestrationTemplate,
   naturalLanguageHandoffSchema,
   projectExplainerQuestionSchema,
@@ -48,9 +47,14 @@ describe("project creation assistant references", () => {
   });
 });
 
+function legacyTemplate() {
+  const { scopedWorkflow, ...template } = structuredClone(DEFAULT_AGENT_ORCHESTRATION_TEMPLATE);
+  return { ...template, schemaVersion: 2 as const };
+}
+
 describe("agent configuration defaults", () => {
   it.each([2, 3] as const)("accepts a v%s project and draft with more than fifty Agents, templates and Main dispatch edges", schemaVersion => {
-    const ordinary = structuredClone(DEFAULT_AGENT_ORCHESTRATION_TEMPLATE);
+    const ordinary = legacyTemplate();
     for (let index = 0; index < 60; index += 1) {
       const name = `researcher_${index}`;
       ordinary.agents.push({ name, template: "general" });
@@ -58,7 +62,7 @@ describe("agent configuration defaults", () => {
       ordinary.decisionPlans[name] = "Return verified evidence to Main.";
     }
     ordinary.agentTemplates = Array.from({ length: 60 }, (_, index) => ({ name: `template_${index}`, template: "general" as const }));
-    const orchestration = schemaVersion === 3 ? normalizeNewGitOrchestration(ordinary) : ordinary;
+    const orchestration = schemaVersion === 3 ? normalizeAgentOrchestrationTemplate(ordinary) : ordinary;
     const input = { title: "Large research team", requirement: "Configure the complete team without an Agent count cap.",
       agents: Object.fromEntries(orchestration.agents.map(agent => [agent.name, { model: "test-model" }])),
       orchestration, git: { enabled: schemaVersion === 3 } };
@@ -72,7 +76,7 @@ describe("agent configuration defaults", () => {
   });
 
   it("accepts more than fifty members and formation edges in a legacy collaboration", () => {
-    const orchestration = structuredClone(DEFAULT_AGENT_ORCHESTRATION_TEMPLATE);
+    const orchestration = legacyTemplate();
     const members = Array.from({ length: 60 }, (_, index) => `researcher_${index}`);
     orchestration.agents.push(...members.map(name => ({ name, template: "general" as const })));
     const edges = members.map(target => ({ target, kind: "weak" as const }));
@@ -82,22 +86,22 @@ describe("agent configuration defaults", () => {
     orchestration.routes.research_group = [{ target: "review", kind: "strong" }];
     orchestration.decisionPlans.research_group = "Coordinate all research members.";
     const parsed = createProjectSchema.parse({ title: "Large collaboration", requirement: "Keep every member in the collaboration.", orchestration, git: { enabled: true } });
-    expect(parsed.orchestration.collaborations[0]!.memberAgentIds).toHaveLength(60);
-    expect(normalizeNewGitOrchestration(parsed.orchestration).scopedWorkflow!.groups[0]!.workflow.nodes).toHaveLength(60);
+    expect(parsed.orchestration.scopedWorkflow!.groups[0]!.workflow.nodes.map(node => node.agentId)).toEqual(members);
+    expect(normalizeAgentOrchestrationTemplate(parsed.orchestration).scopedWorkflow!.groups[0]!.workflow.nodes).toHaveLength(60);
   });
 
   it("promotes a fresh Git graph before any session without changing its root routes, Loops or Agent identities", () => {
-    const previous = structuredClone(DEFAULT_AGENT_ORCHESTRATION_TEMPLATE);
-    const next = normalizeNewGitOrchestration(previous);
+    const previous = legacyTemplate();
+    const next = normalizeAgentOrchestrationTemplate(previous);
     expect(next.schemaVersion).toBe(3); expect(next.scopedWorkflow).toEqual({ schemaVersion: 1, rootAgentIds: AGENT_NAMES, groups: [] });
     expect(next.agents).toEqual(previous.agents); expect(next.input).toEqual(previous.input);
     expect(next.routes).toEqual(normalizeAgentOrchestrationTemplate(previous).routes);
-    expect(normalizeNewGitOrchestration(next)).toEqual(next);
+    expect(normalizeAgentOrchestrationTemplate(next)).toEqual(next);
     expect(previous.schemaVersion).toBe(2);
   });
 
   it("promotes a legacy flat definition to scoped Input parallel paths while retaining the old root membership and direct target", () => {
-    const previous = structuredClone(DEFAULT_AGENT_ORCHESTRATION_TEMPLATE);
+    const previous = legacyTemplate();
     previous.collaborations = [{ id: "research", displayName: "Research", memberAgentIds: ["idea", "execution"], renamePolicy: "editable" }];
     previous.input.target = "research";
     delete previous.routes.idea; delete previous.routes.execution;
@@ -105,7 +109,7 @@ describe("agent configuration defaults", () => {
     previous.decisionPlans.research = defaultDecisionPlan("research");
     previous.routes.research = [{ kind: "strong", target: "writing" }];
     previous.routes.main = [{ kind: "weak", target: "research" }, { kind: "weak", target: "writing" }, { kind: "weak", target: "review" }];
-    const next = normalizeNewGitOrchestration(previous); const group = next.scopedWorkflow!.groups[0];
+    const next = normalizeAgentOrchestrationTemplate(previous); const group = next.scopedWorkflow!.groups[0];
     expect(next.scopedWorkflow!.rootAgentIds).toEqual(["main", "writing", "review"]);
     expect(next.collaborations[0].memberAgentIds).toEqual([]); expect(next.input.target).toBe("research");
     expect(group.leaderAgentId).toBe("main"); expect(group.workflow.nodes.map((node) => node.kind === "agent" && node.agentId)).toEqual(["idea", "execution"]);
@@ -272,6 +276,7 @@ describe("agent configuration defaults", () => {
       { name: "verifier", template: "general" }
     );
     orchestration.routes.review = [{ target: "main", kind: "strong" }];
+    orchestration.scopedWorkflow.rootAgentIds.push("execution_backup", "verifier");
     orchestration.routes.execution_backup = [{ target: "finish", kind: "weak" }];
     orchestration.routes.verifier = [{ target: "main", kind: "strong" }];
     orchestration.decisionPlans.execution_backup = defaultDecisionPlan("execution_backup");
@@ -307,6 +312,7 @@ describe("agent configuration defaults", () => {
 
     const mainVariant = structuredClone(parsed);
     mainVariant.agents.push({ name: "Main", template: "general" });
+    mainVariant.scopedWorkflow!.rootAgentIds.push("Main");
     mainVariant.routes.Main = [{ target: "main", kind: "strong" }];
     mainVariant.decisionPlans.Main = defaultDecisionPlan("Main");
     expect(agentOrchestrationTemplateSchema.parse(mainVariant).agents.at(-1)).toEqual({
@@ -355,6 +361,8 @@ describe("agent configuration defaults", () => {
 
   it("validates bounded loop groups and rejects ambiguous or overlapping cycles", () => {
     const loopWorkflow = {
+      schemaVersion: 3, collaborations: [],
+      scopedWorkflow: { schemaVersion: 1, rootAgentIds: ["main", "measure", "assess", "revise"], groups: [] },
       agents: ["main", "measure", "assess", "revise"].map((name) => ({ name })),
       input: { source: "input" as const, target: "measure" },
       routes: {

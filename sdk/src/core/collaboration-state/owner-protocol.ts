@@ -16,11 +16,26 @@ export function writerCommitUnconfirmed(owner: WriterOwner, cause: unknown): Col
   const error = new CollaborationStateError("WRITER_COMMIT_UNCONFIRMED", "SQLite COMMIT outcome is unconfirmed; writer fenced and operation was not retried", {}, { cause });
   owner.fence(error); return error;
 }
-function transaction<T>(database: DatabaseSync, owner: WriterOwner, work: () => T): T {
-  owner.assertHeld();
+/** Waiting at BEGIN leaves the connection outside a transaction and the operation untouched. */
+export function beginWriterTransaction(database: DatabaseSync, owner: WriterOwner,
+  statement: "BEGIN IMMEDIATE" | "BEGIN EXCLUSIVE", waitOnBusy?: (error: unknown) => void): void {
+  for (;;) {
+    owner.assertHeld();
+    try {
+      database.exec(statement);
+      return;
+    } catch (error) {
+      const sqlite = error as { code?: string; errcode?: number } | null;
+      if (!waitOnBusy || sqlite?.code !== "ERR_SQLITE_ERROR" || sqlite.errcode !== 5 || database.isTransaction) throw error;
+      waitOnBusy(error);
+    }
+  }
+}
+function transaction<T>(database: DatabaseSync, owner: WriterOwner, work: () => T, waitOnBusy?: () => void): T {
   let began = false, committing = false;
   try {
-    database.exec("BEGIN IMMEDIATE"); began = true;
+    beginWriterTransaction(database, owner, waitOnBusy ? "BEGIN EXCLUSIVE" : "BEGIN IMMEDIATE", waitOnBusy);
+    began = true;
     owner.assertHeld(); const result = work(); owner.assertHeld();
     committing = true; database.exec("COMMIT"); return result;
   } catch (cause) {
@@ -82,23 +97,25 @@ function transition(database: DatabaseSync, owner: WriterOwner, identity: OwnerI
   database.prepare("UPDATE collaboration_state_meta SET schema_version=? WHERE singleton=1").run(COLLABORATION_STATE_SCHEMA_VERSION);
   return { ...identity, epoch };
 }
-function formatTransaction<T>(database: DatabaseSync, owner: WriterOwner, work: () => T): T {
+function formatTransaction<T>(database: DatabaseSync, owner: WriterOwner, work: () => T, waitOnBusy?: () => void): T {
   const foreignKeys = database.prepare("PRAGMA foreign_keys").get()?.foreign_keys;
   const legacyRename = database.prepare("PRAGMA legacy_alter_table").get()?.legacy_alter_table;
   database.exec("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON");
-  try { return transaction(database, owner, work); }
+  try { return transaction(database, owner, work, waitOnBusy); }
   finally { database.exec(`PRAGMA legacy_alter_table=${legacyRename ? 1 : 0}; PRAGMA foreign_keys=${foreignKeys ? 1 : 0}`); }
 }
-export function initializeOwnerDatabase(database: DatabaseSync, owner: WriterOwner, identity: OwnerIdentity, nowMs: number): WriterLeaseToken {
+export function initializeOwnerDatabase(database: DatabaseSync, owner: WriterOwner, identity: OwnerIdentity, nowMs: number,
+  waitOnBusy?: () => void): WriterLeaseToken {
   owner.claimAcquisition(database);
   return formatTransaction(database, owner, () => {
     if (database.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").all().length)
       invalid("A new writer database must have no existing schema");
     initializeCollaborationStateSchema(database);
     return transition(database, owner, identity, 1, nowMs);
-  });
+  }, waitOnBusy);
 }
-export function acquireOwnerEpoch(database: DatabaseSync, owner: WriterOwner, identity: OwnerIdentity, nowMs: number): WriterLeaseToken {
+export function acquireOwnerEpoch(database: DatabaseSync, owner: WriterOwner, identity: OwnerIdentity, nowMs: number,
+  waitOnBusy?: () => void): WriterLeaseToken {
   owner.claimAcquisition(database);
   return transaction(database, owner, () => {
     const prior = assertOwnerProtocol(database, owner);
@@ -108,7 +125,7 @@ export function acquireOwnerEpoch(database: DatabaseSync, owner: WriterOwner, id
       .run(identity.serviceId, identity.instanceId, epoch, nowMs, prior.epoch, identity.hostId);
     if (result.changes !== 1) invalid("Writer epoch changed during exclusive acquisition");
     return { ...identity, epoch };
-  });
+  }, waitOnBusy);
 }
 /** A restore is only valid for an explicitly identified, self-contained current snapshot. */
 export function inspectRestoreSnapshot(database: DatabaseSync, hostId: string, lockId: string, epoch: number): WriterLeaseToken {

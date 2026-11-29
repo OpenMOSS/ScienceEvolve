@@ -29,7 +29,7 @@ import type { HarnessDescriptor } from "../../src/core/harness-runtime/contracts
 import { prepareFilesystemAuthorityMcp } from "../../src/core/harness-runtime/filesystem-authority.js";
 import type { AgentRunRequest, ProjectState, ControlActionEnvelope, ControlAction } from "../../src/core/types.js";
 import type { CollaborationResidentOpenInput } from "../../src/core/collaboration-runtime.js";
-import { ProtocolToolArgumentsError } from "../../src/core/harness-runtime/errors.js";
+import { HarnessRuntimeError, ProtocolToolArgumentsError } from "../../src/core/harness-runtime/errors.js";
 import { GitInputError } from "../../src/core/collaboration-git/errors.js";
 
 const id = "prj_12345678901234567890123456789012";
@@ -614,6 +614,36 @@ describe("scoped project native production composition", () => {
     }
     expect((await advanceUntilTerminal(f)).status).toBe("completed");
     expect(f.database.scopedManagementFailures(id, true)).toEqual([]);
+  });
+
+  it("keeps Main's last plan correction available when the gateway interrupts its submission", async () => {
+    const f = await fixture();
+    const open = f.launcher.open.getMockImplementation()!;
+    let planTurns = 0;
+    f.launcher.open.mockImplementation(async input => {
+      const handle = await open(input);
+      if (input.request.workflowContext?.purpose !== "plan" || input.request.agent !== "main") return handle;
+      const submit = handle.submit.getMockImplementation()!;
+      handle.submit.mockImplementation(async turn => {
+        planTurns++;
+        if (planTurns === 4) throw new HarnessRuntimeError("MODEL_PROVIDER_FAILED", "Gateway returned HTTP 502");
+        if (planTurns === 6) return submit(turn);
+        return { handoff: "Main returned without a formal plan" };
+      });
+      return handle;
+    });
+    await f.runtime.activate({ projectId: id, groupRunId: "run-G", groupId: "G", activationRequestId: "activate-G", workflowRevision: 1,
+      outer: { nodeRunId: "node-G", inputSnapshotRef: "input", activatedByAgentId: "main" } });
+    await f.runtime.advance("run-G");
+    expect(planTurns).toBe(4);
+    const repairs = () => f.database.eventsAfter(id, 0, 10_000).filter(event =>
+      event.type === "scoped.management.mechanism_repair.requested" && event.payload.purpose === "plan");
+    const key = repairs()[2]!.payload.repairScopeKey as string;
+    expect(f.database.scopedManagementRepairCount(id, key)).toBe(2);
+    expect(f.database.scopedManagementRepairCount(id, key, { agentId: "main", groupRunId: "run-G", purpose: "plan" })).toBe(2);
+    expect((await advanceUntilTerminal(f)).status).toBe("completed");
+    expect(repairs().map(event => event.payload.attempt)).toEqual([1, 2, 3, 3]);
+    expect(f.state.userIntervention).toBeUndefined();
   });
   it("recovers a stopped parallel Git owner before routing a skipped sibling, without holding the management queue", async () => {
     const f = await fixture(false, { uncertainPushAfterMerge: true, recovery: "skip" });

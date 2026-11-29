@@ -17,7 +17,7 @@ import { emptyProjectComputeUsage } from "../../src/core/inspire-compute-usage.j
 import { cloneAgentOrchestrationTemplate } from "../../src/core/agent-orchestration.js";
 import type { ControlActionEnvelope, ProjectState } from "../../src/core/types.js";
 import { mediaTypeFor } from "../../src/core/utils.js";
-import { defaultAgentConfigs, normalizeAgentOrchestrationTemplate, normalizeNewGitOrchestration } from "../../src/core/validation.js";
+import { defaultAgentConfigs, normalizeAgentOrchestrationTemplate } from "../../src/core/validation.js";
 
 const temporaryRoots: string[] = [];
 
@@ -218,7 +218,7 @@ describe("ProjectStorage project workspace", () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-storage-v3-")); temporaryRoots.push(root);
     const state = minimalState("prj_77777777777777777777777777777777");
     state.git = { enabled: true, status: "ready" };
-    state.orchestration = normalizeNewGitOrchestration(state.orchestration);
+    state.orchestration = normalizeAgentOrchestrationTemplate(state.orchestration);
     if (nested) {
       const strong = (target: string) => [{ target, kind: "strong" as const }];
       state.orchestration = normalizeAgentOrchestrationTemplate({ ...state.orchestration,
@@ -251,7 +251,7 @@ describe("ProjectStorage project workspace", () => {
     const state = minimalState("prj_77777777777777777777777777777777");
     state.git = { enabled: true, status: "ready" };
     const strong = (target: string) => [{ target, kind: "strong" as const }];
-    state.orchestration = normalizeAgentOrchestrationTemplate({ ...normalizeNewGitOrchestration(state.orchestration),
+    state.orchestration = normalizeAgentOrchestrationTemplate({ ...normalizeAgentOrchestrationTemplate(state.orchestration),
       input: { source: "input", target: "main" },
       collaborations: ["G", "H"].map(id => ({ id, displayName: id, memberAgentIds: ["idea", "execution"], renamePolicy: "editable" })),
       scopedWorkflow: { schemaVersion: 1, rootAgentIds: ["main", "idea", "writing", "review"], groups: ["G", "H"].map(id => ({
@@ -275,7 +275,7 @@ describe("ProjectStorage project workspace", () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-storage-v3-invalid-")); temporaryRoots.push(root);
     const storage = new ProjectStorage(root, new EventHub());
     const state = minimalState("prj_66666666666666666666666666666666");
-    state.orchestration = normalizeNewGitOrchestration(state.orchestration);
+    state.orchestration = normalizeAgentOrchestrationTemplate(state.orchestration);
     await storage.createProject(state);
     await expect(storage.tryLoadState(state.id)).resolves.toBeUndefined();
     state.git = { enabled: false, status: "disabled" };

@@ -654,7 +654,11 @@ function orchestrationSchema(strictWorkflow: boolean) {
   );
 }
 
-export const agentOrchestrationTemplateSchema = orchestrationSchema(true);
+export const workflowInputSchema = orchestrationSchema(true);
+export const agentOrchestrationTemplateSchema = workflowInputSchema.refine(
+  (graph): graph is NormalizedAgentOrchestrationTemplate => graph.schemaVersion === 3,
+  { path: ["schemaVersion"], message: "Running workflows require orchestration.schemaVersion 3" }
+);
 
 const draftAgentOrchestrationTemplateSchema = orchestrationSchema(false);
 
@@ -667,22 +671,20 @@ export function normalizeResultFormat(value: unknown): ResultFormat {
 }
 
 export function normalizeAgentOrchestrationTemplate(value: unknown): NormalizedAgentOrchestrationTemplate {
-  const parsed = agentOrchestrationTemplateSchema.parse(value ?? cloneAgentOrchestrationTemplate());
-  return canonicalizeMainRoutes(parsed);
+  return normalizeWorkflowInput(value, true);
 }
 
 export function normalizeDraftAgentOrchestrationTemplate(value: unknown): NormalizedAgentOrchestrationTemplate {
-  return canonicalizeMainRoutes(
-    draftAgentOrchestrationTemplateSchema.parse(value ?? cloneAgentOrchestrationTemplate())
-  );
+  return normalizeWorkflowInput(value, false);
 }
 
 /** Preserve a v3 graph or translate flat groups into their per-group member workflows. */
-export function normalizeNewGitOrchestration(value: unknown): NormalizedAgentOrchestrationTemplate {
-  const template = normalizeAgentOrchestrationTemplate(value);
+function normalizeWorkflowInput(value: unknown, strict: boolean) {
+  const schema = strict ? workflowInputSchema : draftAgentOrchestrationTemplateSchema;
+  const template = schema.parse(value ?? cloneAgentOrchestrationTemplate());
   if (template.schemaVersion === 3) return template;
   const members = new Set(template.collaborations.flatMap((group) => group.memberAgentIds));
-  return normalizeAgentOrchestrationTemplate({ ...template, schemaVersion: 3,
+  const migrated = schema.parse({ ...template, schemaVersion: 3,
     collaborations: template.collaborations.map((group) => ({ ...group, memberAgentIds: [] })),
     scopedWorkflow: { schemaVersion: 1,
       rootAgentIds: template.agents.map((agent) => agent.name).filter((agentId) => !members.has(agentId)),
@@ -693,6 +695,8 @@ export function normalizeNewGitOrchestration(value: unknown): NormalizedAgentOrc
           workflow: { nodes, input: { source: "input", edges: nodes.map((node) => ({ kind: "parallel", target: node.nodeId })) },
             routes: Object.fromEntries(nodes.map((node) => [node.nodeId, [{ kind: "strong", target: "finish" }]])) } };
       }) } });
+  if (migrated.schemaVersion !== 3) throw new Error("Workflow conversion must produce v3");
+  return migrated;
 }
 
 export const createProjectSchema = z.object({

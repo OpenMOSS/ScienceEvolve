@@ -1,9 +1,9 @@
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { expect, it } from "vitest";
-import type { DatabaseSync } from "node:sqlite";
-import { prepareProjectStateDocumentView, prepareProjectStateDocumentViewSync, type ProjectStateDocument } from "../../src/core/project-state-documents.js";
+import { expect, it, vi } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { prepareProjectStateDocumentView, prepareProjectStateDocumentViewSync, publishProjectStateDocumentView, type ProjectStateDocument } from "../../src/core/project-state-documents.js";
 import { projectStateDigest } from "../../src/core/project-state.js";
 import { CollaborationStateDatabase } from "../../src/core/collaboration-state/store.js";
 import { cloneAgentOrchestrationTemplate } from "../../src/core/agent-orchestration.js";
@@ -139,6 +139,97 @@ it.each(["commit", "competing-document", "replacement-writer"] as const)("prepar
     expect(prepared).toBe(true);
     expect(raw.isTransaction).toBe(false);
   } finally { database.close(); await fs.rm(root, { recursive: true, force: true }); }
+});
+
+it.each(["create", "register", "checkpoint"] as const)("rejects a held reader before changing any SQL or file view (%s)", async boundary => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "reader-before-publication-"));
+  const databasePath = path.join(root, "state.sqlite"), file = path.join(root, "state.json");
+  const database = CollaborationStateDatabase.open({ databasePath, serviceId: "view", hostId: "test", topology: "single-host" });
+  const raw = Reflect.get(database, "database") as DatabaseSync, reader = new DatabaseSync(databasePath, { readOnly: true });
+  try {
+    const projectId = "prj_" + "d".repeat(32), git = { enabled: false, status: "disabled" as const };
+    const create = { projectId, workflowRevision: 1, workflowSnapshot: {}, git, workerCapacity: 1 };
+    const checkpoint = { id: projectId, status: "queued", phase: "queued", eventSeq: 0 } as ProjectState;
+    const domain = { projectId, scheduler: "serial" as const, checkpoint };
+    await fs.writeFile(file, "original file\n");
+    if (boundary !== "create") database.createProject(create);
+    if (boundary === "checkpoint") database.initializeProjectStateDomain({ ...domain, publishView: d => publishProjectStateDocumentView(file, d) });
+    const bytes = await fs.readFile(file), lease = database.writerLease();
+    const facts = () => [database.projectStateDomain(projectId), database.projectStateDocument(projectId, "project.checkpoint"),
+      raw.prepare("SELECT revision FROM project_heads WHERE project_id=?").get(projectId),
+      raw.prepare("SELECT count(*) AS n FROM project_events WHERE project_id=?").get(projectId)];
+    const before = facts(), prior = database.projectStateDocument(projectId, "project.checkpoint");
+    let publications = 0;
+    const publishView = (d: ProjectStateDocument) => { publications++; publishProjectStateDocumentView(file, d); };
+    const write = () => boundary === "create" ? database.createProject({ ...create, formalState: { checkpoint, publishView } })
+      : boundary === "register" ? database.initializeProjectStateDomain({ ...domain, publishView })
+      : database.writeProjectStateDocument(projectId, "project.checkpoint", { ...checkpoint, eventSeq: 1 }, prior!.version, publishView);
+    raw.exec("PRAGMA busy_timeout=20"); reader.exec("BEGIN"); reader.prepare("SELECT epoch FROM writer_service_owner").get();
+    expect(write).toThrow(expect.objectContaining({ code: "ERR_SQLITE_ERROR", errcode: 5 }));
+    expect(publications).toBe(0); expect(raw.isTransaction).toBe(false);
+    expect(await fs.readFile(file)).toEqual(bytes); expect(facts()).toEqual(before);
+    reader.exec("ROLLBACK"); database.assertWriterLeaseHeld(); expect(database.writerLease()).toEqual(lease);
+    database.createProject({ ...create, projectId: "other-project" });
+    write(); expect(publications).toBe(1);
+    const saved = database.projectStateDocument(projectId, "project.checkpoint")!;
+    expect(JSON.parse(await fs.readFile(file, "utf8"))).toMatchObject({ formalState: { revision: saved.revision, version: saved.version }, view: saved.value });
+  } finally { reader.close(); database.close(); await fs.rm(root, { recursive: true, force: true }); }
+});
+
+it("leaves the previous file visible when the final project revision update rejects a checkpoint", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "head-before-publication-")), file = path.join(root, "state.json");
+  const database = CollaborationStateDatabase.open({ databasePath: path.join(root, "state.sqlite"), serviceId: "view", hostId: "test", topology: "single-host" });
+  const raw = Reflect.get(database, "database") as DatabaseSync;
+  try {
+    const projectId = "project", checkpoint = { id: projectId, status: "queued", eventSeq: 0 } as ProjectState;
+    const publish = (document: ProjectStateDocument) => publishProjectStateDocumentView(file, document);
+    database.createProject({ projectId, workflowRevision: 1, workflowSnapshot: {}, git: { enabled: false, status: "disabled" }, workerCapacity: 1,
+      formalState: { checkpoint, publishView: publish } });
+    const prior = database.projectStateDocument(projectId, "project.checkpoint")!, bytes = await fs.readFile(file);
+    const events = database.eventsAfter(projectId);
+    raw.exec("CREATE TRIGGER reject_head BEFORE UPDATE OF revision ON project_heads BEGIN SELECT RAISE(ABORT, 'head revision rejected'); END");
+    expect(() => database.writeProjectStateDocument(projectId, prior.name, { ...checkpoint, eventSeq: 1 }, prior.version, publish))
+      .toThrow(expect.objectContaining({ message: "head revision rejected", errcode: 1811 }));
+    expect(database.projectStateDocument(projectId, prior.name)).toEqual(prior); expect(database.eventsAfter(projectId)).toEqual(events);
+    expect(await fs.readFile(file)).toEqual(bytes); database.assertWriterLeaseHeld();
+  } finally { database.close(); await fs.rm(root, { recursive: true, force: true }); }
+});
+
+it.each(["confirmed", "authority lost", "COMMIT reply lost"] as const)("holds off new readers through view publication and preserves the real outcome (%s)", async outcome => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "publishing-checkpoint-")), file = path.join(root, "state.json");
+  const databasePath = path.join(root, "state.sqlite"), projectId = "project";
+  const database = CollaborationStateDatabase.open({ databasePath, serviceId: "view", hostId: "test", topology: "single-host" });
+  const raw = Reflect.get(database, "database") as DatabaseSync, reader = new DatabaseSync(databasePath, { readOnly: true });
+  try {
+    const checkpoint = { id: projectId, status: "queued", eventSeq: 0 } as ProjectState;
+    database.createProject({ projectId, workflowRevision: 1, workflowSnapshot: {}, git: { enabled: false, status: "disabled" }, workerCapacity: 1,
+      formalState: { checkpoint, publishView: d => publishProjectStateDocumentView(file, d) } });
+    const prior = database.projectStateDocument(projectId, "project.checkpoint")!;
+    reader.exec("PRAGMA busy_timeout=0");
+    const revision = reader.prepare("SELECT revision FROM project_state_documents WHERE project_id=? AND document_name='project.checkpoint'");
+    let published = 0, commits = 0;
+    database.bindWriterAvailabilityCheck(() => { if (published && outcome === "authority lost") throw new Error("Authority lost after rename"); });
+    const exec = raw.exec.bind(raw);
+    const spy = vi.spyOn(raw, "exec").mockImplementation(sql => {
+      exec(sql);
+      if (sql === "COMMIT") { commits++; if (outcome === "COMMIT reply lost") throw new Error("No COMMIT acknowledgement"); }
+    });
+    try {
+      const write = () => database.writeProjectStateDocument(projectId, prior.name, { ...checkpoint, eventSeq: 1 }, prior.version, document => {
+        expect(() => revision.get(projectId)).toThrow(expect.objectContaining({ errcode: 5 }));
+        publishProjectStateDocumentView(file, document); published++;
+      });
+      if (outcome === "confirmed") { expect(write().revision).toBe(prior.revision + 1); database.assertWriterAvailable(); }
+      else {
+        expect(write).toThrow(outcome === "authority lost" ? "Authority lost after rename" : expect.objectContaining({ code: "WRITER_COMMIT_UNCONFIRMED" }));
+        expect(() => database.assertWriterAvailable()).toThrow();
+      }
+      expect(raw.isTransaction).toBe(false); expect(published).toBe(1);
+      expect(commits).toBe(outcome === "authority lost" ? 0 : 1);
+      expect(revision.get(projectId)?.revision).toBe(prior.revision + commits);
+      expect(JSON.parse(await fs.readFile(file, "utf8")).formalState.revision).toBe(prior.revision + 1);
+    } finally { spy.mockRestore(); }
+  } finally { reader.close(); database.close(); await fs.rm(root, { recursive: true, force: true }); }
 });
 
 it("persists trace records at the tool boundary and checkpoints them on explicit flush", async () => {

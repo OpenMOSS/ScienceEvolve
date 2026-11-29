@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker, MessageChannel, isMainThread, parentPort, receiveMessageOnPort, workerData, type MessagePort } from "node:worker_threads";
-import type { CollaborationStateDatabase } from "./store.js";
+import type { CollaborationStateDatabase, WriterQueueContext } from "./store.js";
 import type { CollaborationStateOpenOptions, DatabaseHealth } from "./contracts.js";
 import { WriterOwner, type WriterOwnerAttachment } from "./writer-owner.js";
 import * as stateErrors from "./errors.js";
@@ -148,7 +148,10 @@ class DatabaseWorkerClient {
   private releaseIdle(): void { if (!this.pending.size) this.worker.unref(); }
   private fenceWriter(error: Error): void {
     if (this.ownerFailure) return;
-    this.ownerFailure = error; Atomics.store(this.gate, 0, 1); this.owner?.fence(error);
+    this.ownerFailure = error;
+    Atomics.store(this.gate, 0, 1);
+    Atomics.notify(this.gate, 0);
+    this.owner?.fence(error);
     this.onFailure?.(error);
   }
   private fail(error: Error): void {
@@ -320,16 +323,25 @@ function decode(value: unknown, requestId: number): unknown {
 async function runDatabaseWorker(input: Input): Promise<void> {
   const gate = new Int32Array(input.gate), clock = input.clock ? new BigInt64Array(input.clock) : undefined;
   let database: CollaborationStateDatabase | undefined;
+  let writeQueue: WriterQueueContext | undefined;
   let documents: ReturnType<typeof import("../project-state-documents.js")["readOnlyProjectStateDocumentsSync"]> | undefined;
   try {
     if (input.mode === "writer") {
       const { CollaborationStateDatabase } = await import("./store.js");
-      database = CollaborationStateDatabase.open({ ...input.options,
-        ...(clock ? { now: () => Number(Atomics.load(clock, 0)) } : {}) });
-      database.bindWriterAvailabilityCheck(() => {
+      const assertAvailable = () => {
         if (Atomics.load(gate, 0))
           throw new stateErrors.CollaborationStateError("WRITER_LEASE_STALE", "Collaboration writer is no longer available");
-      });
+      };
+      writeQueue = {
+        waitForLock() {
+          // SQLite may return BUSY before the timeout. Back off on the Worker and wake on revocation.
+          Atomics.wait(gate, 0, 0, 50);
+          assertAvailable();
+        }
+      };
+      database = CollaborationStateDatabase.open({ ...input.options,
+        ...(clock ? { now: () => Number(Atomics.load(clock, 0)) } : {}) }, writeQueue);
+      database.bindWriterAvailabilityCheck(assertAvailable);
     } else {
       const { readOnlyProjectStateDocumentsSync } = await import("../project-state-documents.js");
       documents = readOnlyProjectStateDocumentsSync({ protocol: "project-state-v1", kind: "sqlite", databasePath: input.databasePath });
@@ -344,6 +356,7 @@ async function runDatabaseWorker(input: Input): Promise<void> {
           const target = request.operations ? database!.operationsForProject(...request.operations as Parameters<CollaborationStateDatabase["operationsForProject"]>) : database ?? documents!;
           const method = Reflect.get(target, request.method);
           if (typeof method !== "function" || request.method === "constructor") throw new Error(`Unknown database method: ${request.method}`);
+          if (writeQueue) writeQueue.operation = request.method;
           value = await Reflect.apply(method, target, args);
         }
         parentPort!.postMessage({ kind: "result", id: request.id, value } satisfies Reply);

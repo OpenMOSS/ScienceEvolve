@@ -134,9 +134,7 @@ try {
 } finally { await sdk.close(); }
 ```
 
-- `validateMainWorkflowConfig()` 直接使用 main 校验。Git-on 的 v2 自动规范化为 v3；
-  v3/Git-off 及 Git-off 协作组会拒绝，不降级为旧调度器。外层预设的 `schemaVersion: 2`
-  是预设文件版本，不能与 `orchestration.schemaVersion: 3` 混淆。
+- `validateMainWorkflowConfig()` 将创建输入规范化为 v3。Git 开关决定共享目录或工作树与 PR 交付方式，两种模式都支持协作组。外层预设文件继续使用 `schemaVersion: 2`。
 - Agent prompt、Skill/MCP 和组内图保持 main 的定义。未知 SDK-only 字段会报错，不静默删除。
   相对 Skill 路径以 JSON 所在目录为基准；内存配置需要绝对 `baseDir`。
 - JSON 不含 `gatewayId`、`gatewaySnapshot`、`gatewaySource` 或密钥。
@@ -241,15 +239,7 @@ const gateway = await sdk.gateways.importHarness({
 它会保存 API key 到私有 dataDir；不是 live profile binding，不能用于原生 OAuth-only 登录。
 OAuth 的普通/常驻路由使用已实现的独立 native profile binding，不从 auth.tokens 提取 key。
 
-main 内核本来已支持 Git-off v2 的批内/批间 Loop 和受 capability 约束的 Main Evolver。
-新增实际 SQLite/内核测试验证：两批黄金调用顺序、计数与事件；安全点暂停再重开不重跑已提交迭代；
-Main/Worker prompt + 批大小重配置、Session 刷新、完成后重开；锁定权限修改拒绝且不部分提交；
-关闭 Evolver 时不暴露权限。没有复制旧 loop 引擎，也没有放宽 main 的精确 Gateway 连接检查。
-测试 Agent/upstream/smoke 为显式确定性模拟，不代表真实模型验收。
-
-仓库 example 已显式迁移：设置 Git-off、v2 orchestration 与空 collaborations，移除旧 `gatewaySource` 和 `reasoningEffort`，保留原 Agent、模型、Harness、指令、路由、循环和终止条件。思考策略需按实际网关 modelReasoning/有效 gatewayReasoningOption 或可信原生 profile 部署验证，不能填造选项 ID。
-这不自动转换调用方的旧配置，也不将 Git-on v3 组/隔离工作区改为原目录执行。
-默认入口现已切换为 main；数据格式不自动转换，旧部署须使用对应旧版本。
+SDK 加载扁平示例配置后构建 v3 图，再启动项目。关闭 Git 时使用工作区交付，开启 Git 时使用工作树和 PR。已有项目的旧 checkpoint 需要执行[离线工作流迁移](workflow-v3-migration.md)。
 
 ## 本地验证范围
 

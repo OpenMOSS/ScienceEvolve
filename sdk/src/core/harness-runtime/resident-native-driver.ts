@@ -12,7 +12,7 @@ import {
   type ResidentProtocolObservation,
   type SessionRef
 } from "./contracts.js";
-import { HarnessRuntimeError, ResidentInputPreparationError, ResidentTurnRetryableError, transientHarnessFailure } from "./errors.js";
+import { HarnessRuntimeError, ResidentInputPreparationError, ResidentTurnRetryableError, SessionResumeError, transientHarnessFailure } from "./errors.js";
 import {
   linuxProcessStopped,
   linuxProcPath,
@@ -86,7 +86,10 @@ export interface ResidentTurnAuthorityBroker {
   activate(turn: ResidentTurn): Promise<ResidentTurnAuthorityLease>;
 }
 
-export interface ResidentProtocolConnection {
+type ProtocolTurn = Pick<ResidentTurn, "inputId" | "invocationId" | "prompt">;
+type FrameSink<T> = (frame: Readonly<Record<string, unknown>>, turn?: T) => Promise<void> | void;
+
+export interface ResidentProtocolConnection<T extends ProtocolTurn = ResidentTurn> {
   /** Bound by the trusted codec immediately before sending this exact input. */
   expectInputEcho?(session: SessionRef, text: string): void;
   send(frame: Record<string, unknown>): Promise<void>;
@@ -94,7 +97,7 @@ export interface ResidentProtocolConnection {
     predicate: (frame: Readonly<Record<string, unknown>>) => boolean,
     label: string
   ): Promise<Record<string, unknown>>;
-  notify(frame: Record<string, unknown>, turn?: ResidentTurn): Promise<void> | void;
+  notify(frame: Record<string, unknown>, turn?: T): Promise<void> | void;
   /** Consume only Adapter-declared, non-business initialization notifications. */
   consumeInitializationNotifications(
     predicate: (frame: Readonly<Record<string, unknown>>) => boolean,
@@ -113,7 +116,7 @@ export interface ResidentCompletionTailPolicy {
   ): boolean;
 }
 
-export interface ResidentProtocolCodec {
+export interface ResidentProtocolCodec<T extends ProtocolTurn = ResidentTurn> {
   readonly protocol: ResidentProtocol;
   /** Only an initial pending session may receive a native-allocated identity. */
   readonly allocatesNativeSessionId?: boolean;
@@ -121,18 +124,18 @@ export interface ResidentProtocolCodec {
   /** Native-frame mapping; the common driver alone owns liveness policy. */
   observe(frame: Readonly<Record<string, unknown>>): ResidentProtocolObservation | undefined;
   /** An owned asynchronous item can finish after its original model turn. */
-  eventTurn?(frame: Readonly<Record<string, unknown>>): ResidentTurn | undefined;
+  eventTurn?(frame: Readonly<Record<string, unknown>>): T | undefined;
   readonly completionTail: ResidentCompletionTailPolicy;
-  initialize(connection: ResidentProtocolConnection, session: SessionRef): Promise<SessionRef>;
+  initialize(connection: ResidentProtocolConnection<T>, session: SessionRef): Promise<SessionRef>;
   /** Adapter-owned allowlist drain for non-business frames at idle boundaries. */
-  settleIdle?(connection: ResidentProtocolConnection, session: SessionRef): Promise<void>;
+  settleIdle?(connection: ResidentProtocolConnection<T>, session: SessionRef): Promise<void>;
   submit(
-    connection: ResidentProtocolConnection,
+    connection: ResidentProtocolConnection<T>,
     session: SessionRef,
-    turn: ResidentTurn,
+    turn: T,
     liveInput?: ResidentLiveInput
   ): Promise<AgentRunResult>;
-  close(connection: ResidentProtocolConnection, session: SessionRef): Promise<void>;
+  close(connection: ResidentProtocolConnection<T>, session: SessionRef): Promise<void>;
 }
 
 export interface OpenResidentNativeDriverOptions {
@@ -790,7 +793,7 @@ export class ResidentNativeDriver implements ResidentHarnessDriver {
   }
 }
 
-export class JsonLineConnection implements ResidentProtocolConnection {
+export class JsonLineConnection<T extends ProtocolTurn = ResidentTurn> implements ResidentProtocolConnection<T> {
   #inputEcho?: { session: SessionRef; text: string; frameLimit: number };
   readonly #protocol: ResidentProtocol;
   readonly #frameBytes = new WeakMap<Record<string, unknown>, number>();
@@ -805,7 +808,7 @@ export class JsonLineConnection implements ResidentProtocolConnection {
     resolve: (frame: Record<string, unknown>) => void;
     reject: (error: Error) => void;
   }> = [];
-  readonly #onFrame?: OpenResidentNativeDriverOptions["onFrame"];
+  readonly #onFrame?: FrameSink<T>;
   readonly #onProtocolFrame?: (frame: Readonly<Record<string, unknown>>) => void;
   #pendingFrame: Record<string, unknown> | undefined;
   #readerPausedMs = 0;
@@ -826,7 +829,7 @@ export class JsonLineConnection implements ResidentProtocolConnection {
 
   constructor(
     child: ChildProcessWithoutNullStreams,
-    onFrame: OpenResidentNativeDriverOptions["onFrame"],
+    onFrame: FrameSink<T> | undefined,
     onProtocolFrame: ((frame: Readonly<Record<string, unknown>>) => void) | undefined,
     protocol: ResidentProtocol
   ) {
@@ -940,7 +943,7 @@ export class JsonLineConnection implements ResidentProtocolConnection {
     });
   }
 
-  notify(frame: Record<string, unknown>, turn?: ResidentTurn): Promise<void> | void {
+  notify(frame: Record<string, unknown>, turn?: T): Promise<void> | void {
     return this.#onFrame?.(frame, turn);
   }
 
@@ -999,7 +1002,7 @@ export class JsonLineConnection implements ResidentProtocolConnection {
   async settleCompletionTail(
     policy: ResidentCompletionTailPolicy,
     session: SessionRef,
-    turn: ResidentTurn
+    turn: T
   ): Promise<void> {
     const startedAt = this.#protocolTime();
     const maximumDeadline = startedAt + RESIDENT_COMPLETION_TAIL_MAX_MS;
@@ -1528,16 +1531,40 @@ function activityString(value: unknown): string | undefined {
     !value.includes("\0") ? value : undefined;
 }
 
-export function codexAppServerCodec(options: {
+async function codexThreadMcpConfig<T extends ProtocolTurn>(connection: ResidentProtocolConnection<T>, cwd: string, selected: readonly string[]) {
+  const id = connection.requestId();
+  await connection.send({ id, method: "config/read", params: { cwd, includeLayers: false } });
+  const response = await jsonRpcResult(connection, id, "Codex effective MCP config");
+  const result = recordField(response, "result");
+  const servers = recordField(recordField(result, "config"), "mcp_servers");
+  const origins = recordField(result, "origins");
+  const disabled: Record<string, { enabled: false }> = Object.create(null);
+  for (const name of Object.keys(servers)) {
+    if (!selected.includes(name)) disabled[name] = { enabled: false };
+  }
+  for (const name of selected) {
+    if (!Object.hasOwn(servers, name)) throw driverError(`Codex effective config omitted selected MCP server ${name}`);
+    // Codex merges individual fields, including env and HTTP headers, across layers.
+    const prefix = `mcp_servers.${name}.`;
+    if (Object.entries(origins).some(([key, origin]) => key.startsWith(prefix) &&
+      maybeRecord(maybeRecord(origin)?.name)?.type !== "sessionFlags")) {
+      throw driverError(`Inherited MCP settings conflict with the invocation configuration for ${name}`);
+    }
+  }
+  return { mcp_servers: disabled };
+}
+
+export function codexAppServerCodec<T extends ProtocolTurn = ResidentTurn>(options: {
   cwd: string;
   model: string;
   modelProvider?: string;
+  mcpServerNames?: readonly string[];
   sandbox: "read-only" | "workspace-write" | "danger-full-access";
-}): ResidentProtocolCodec {
+}): ResidentProtocolCodec<T> {
   let threadId = "";
   let completedTurnId = "";
   let activeTurnId = "";
-  const ownedItems = new Map<string, { nativeTurnId: string; turn: ResidentTurn }>();
+  const ownedItems = new Map<string, { nativeTurnId: string; turn: T }>();
   const ownedItem = (frame: Readonly<Record<string, unknown>>) => {
     if (frame.id !== undefined || typeof frame.method !== "string" || !frame.method.startsWith("item/") ||
       frame.method === "item/started") return undefined;
@@ -1546,8 +1573,8 @@ export function codexAppServerCodec(options: {
     const owner = id ? ownedItems.get(id) : undefined;
     return owner && params?.threadId === threadId && params.turnId === owner.nativeTurnId ? owner : undefined;
   };
-  let activeTurn: ResidentTurn | undefined;
-  const subagentThreads = new Map<string, { nativeTurnId: string; turn: ResidentTurn }>();
+  let activeTurn: T | undefined;
+  const subagentThreads = new Map<string, { nativeTurnId: string; turn: T }>();
   const lateSubagent = (frame: Readonly<Record<string, unknown>>) => {
     if (typeof frame.method !== "string" || !/^(?:item\/|turn\/|error$)/.test(frame.method)) return undefined;
     const source = subagentThreads.get(String(maybeRecord(frame.params)?.threadId));
@@ -1637,6 +1664,7 @@ export function codexAppServerCodec(options: {
       });
       await jsonRpcResult(connection, initializeId, "Codex initialize");
       await connection.send({ method: "initialized", params: {} });
+      const config = options.mcpServerNames && await codexThreadMcpConfig(connection, options.cwd, options.mcpServerNames);
       const requestId = connection.requestId();
       const resume = session.resumedAt && !session.nativeId.startsWith("pending:");
       await connection.send({
@@ -1645,6 +1673,7 @@ export function codexAppServerCodec(options: {
         params: resume
           ? {
               threadId: session.nativeId,
+              ...(config ? { config } : {}),
               // We need the original native thread, not its entire history in a
               // single reply. This projection preserves Agent memory and avoids
               // breaking long-lived sessions against the protocol frame limit.
@@ -1661,16 +1690,20 @@ export function codexAppServerCodec(options: {
               ...(options.modelProvider ? { modelProvider: options.modelProvider } : {}),
               sandbox: options.sandbox,
               approvalPolicy: "never",
-              ephemeral: false
+              ...(config ? { config } : {}),
+              ephemeral: !session.durable
             }
       });
-      const response = await jsonRpcResult(connection, requestId, "Codex thread open");
-      const result = recordField(response, "result");
-      const thread = recordField(result, "thread");
-      threadId = stringField(thread, "id", "Codex thread identity");
-      if (resume && threadId !== session.nativeId) {
-        throw driverError("Codex resumed a different native thread identity");
+      const response = await connection.next(frame => frame.id === requestId, "Codex thread open");
+      const thread = maybeRecord(maybeRecord(response.result)?.thread);
+      const openedId = thread?.id;
+      if (response.error || typeof openedId !== "string" || !openedId.trim() || openedId !== openedId.trim() ||
+        openedId.startsWith("pending:") || openedId.includes("\0") || (resume && openedId !== session.nativeId)) {
+        const reason = driverError("Codex did not confirm the requested thread identity");
+        if (resume) throw new SessionResumeError("codex", session.nativeId, { cause: reason });
+        throw new HarnessRuntimeError("HARNESS_CONTRACT_VIOLATION", reason.message, { harnessId: "codex" }, { source: "adapter" });
       }
+      threadId = openedId;
       return { ...session, nativeId: threadId };
     },
     async submit(connection, session, turn, liveInput) {
@@ -1691,6 +1724,14 @@ export function codexAppServerCodec(options: {
       const turnId = stringField(recordField(recordField(response, "result"), "turn"), "id", "Codex turn identity");
       activeTurnId = turnId; activeTurn = turn;
       await connection.notify(response, turn);
+      let handoff: string | undefined;
+      const readFinalMessage = (value: unknown) => {
+        const item = maybeRecord(value);
+        if (item?.type === "agentMessage" && item.phase !== "commentary") {
+          if (typeof item.text !== "string") throw driverError("Codex final agentMessage is missing its text");
+          handoff = item.text.trim() || undefined;
+        }
+      };
       let completed: Record<string, unknown>;
       for (;;) {
         const frame = await connection.next(() => true, "Codex turn event");
@@ -1745,6 +1786,7 @@ export function codexAppServerCodec(options: {
         }
         rememberSubagents(frame, threadId, turnId);
         await connection.notify(frame, turn);
+        if (frame.method === "item/completed" && params.turnId === turnId) readFinalMessage(params.item);
         if (liveInput && frame.method === "item/completed" && ["commandExecution", "mcpToolCall", "dynamicToolCall", "toolCall", "fileChange"].includes(String(maybeRecord(params.item)?.type))) {
           const notice = await liveInput.take();
           if (notice) {
@@ -1775,7 +1817,10 @@ export function codexAppServerCodec(options: {
         throw new NativeTurnFailedError(`Codex resident turn did not complete successfully${detail ? `: ${detail}` : ""}`);
       }
       completedTurnId = turnId;
-      return { handoff: extractAssistantText(nativeTurn) || "Codex turn completed.", threadId };
+      if (Array.isArray(nativeTurn.items)) {
+        for (const item of nativeTurn.items) readFinalMessage(item);
+      }
+      return { ...(handoff ? { handoff } : {}), threadId };
     },
     async close(connection) {
       if (!threadId) return;
@@ -2108,11 +2153,8 @@ export function piRpcCodec(options: {
           }
           if (retryAttempt) throw driverError("Pi retry completed without auto_retry_end evidence");
           turnComplete = true;
-          return {
-            handoff: typeof data.text === "string" && data.text.trim()
-              ? data.text : extractAssistantText(assistant) || "Pi turn completed.",
-            threadId: session.nativeId
-          };
+          const handoff = typeof data.text === "string" && data.text.trim() ? data.text : extractAssistantText(assistant);
+          return { ...(handoff ? { handoff } : {}), threadId: session.nativeId };
         }
         if (typeof frame.type !== "string" || !PI_TURN_FRAME_TYPES.has(frame.type)) {
           throw driverError("Pi emitted an unknown or out-of-turn frame");
@@ -2429,7 +2471,7 @@ export function dshSdkCodec(options: {
             try { assertDshTurnCompleted(data); }
             catch (error) { throw new NativeTurnFailedError(error instanceof Error ? error.message : "DSH native turn failed"); }
           }
-          if (event.type === "assistant/message") handoff = extractAssistantText(event) || handoff;
+          if (event.type === "assistant/message") handoff = extractAssistantText(event);
           await connection.notify(frame, turn);
           continue;
         }
@@ -2441,7 +2483,7 @@ export function dshSdkCodec(options: {
         if (params.status === "idle" && running) {
           completionState.sawIdle = true;
           await connection.notify(frame, turn);
-          return { handoff: handoff || "DSH turn completed.", threadId: session.nativeId };
+          return { ...(handoff ? { handoff } : {}), threadId: session.nativeId };
         }
         throw driverError("DSH returned an invalid resident session status");
       }
@@ -2455,7 +2497,7 @@ export function dshSdkCodec(options: {
 }
 
 async function jsonRpcResult(
-  connection: ResidentProtocolConnection,
+  connection: Pick<ResidentProtocolConnection, "next">,
   id: number,
   label: string
 ): Promise<Record<string, unknown>> {

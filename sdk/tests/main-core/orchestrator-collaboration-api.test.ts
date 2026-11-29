@@ -45,7 +45,7 @@ async function fixture(
   options: {
     githubAccounts?: GitHubAccountStore;
     git?: {
-      enabled: true;
+      enabled: boolean;
       provider?: "github";
       accountId?: string;
       repositoryName?: string;
@@ -121,12 +121,16 @@ describe("Git collaboration public API delegation", () => {
     } finally { await f.orchestrator.shutdown(); }
   });
 
-  it("creates new Git projects with scoped Agent-stable identities before entering the trusted coordinator", async () => {
-    const f = await fixture(() => undefined, { addProjectUserInput: vi.fn(), respondToUserIntervention: vi.fn() });
+  it.each([false, true])("dispatches and recovers a Main-only project with Git enabled=%s through the coordinator", async enabled => {
+    const f = await fixture(() => undefined, { addProjectUserInput: vi.fn(), respondToUserIntervention: vi.fn() }, { git: { enabled } });
     const state = f.lifecycle.createProject.mock.calls[0]?.[0];
     expect(state?.orchestration.schemaVersion).toBe(3);
     expect(state?.orchestration.scopedWorkflow).toEqual({ schemaVersion: 1, rootAgentIds: ["main"], groups: [] });
     expect(state?.agentSessionIds).toEqual({}); expect(f.runner.calls).toEqual([]);
+    await f.orchestrator.shutdown();
+    await f.orchestrator.initialize();
+    expect(f.lifecycle.recoverProject).toHaveBeenCalledWith(expect.objectContaining({ id: f.project.id }));
+    expect(f.runner.calls).toEqual([]);
     await f.orchestrator.shutdown();
   });
   it("pins the selected GitHub identity and requested repository name before runtime initialization", async () => {

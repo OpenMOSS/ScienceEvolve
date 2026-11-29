@@ -1,9 +1,9 @@
 import type {
   AgentId,
   AgentName,
-  AgentOrchestrationTemplateV2,
+  AgentOrchestrationTemplateV3,
   AgentOrchestrationTemplate,
-  NormalizedAgentOrchestrationTemplate,
+  AgentOrchestrationTemplateV2,
   CollaborationNode,
   NodeRef,
   WorkflowEdge,
@@ -13,8 +13,9 @@ import type {
 } from "./types.js";
 import { MAIN_AGENT_NAME } from "./types.js";
 
-export const DEFAULT_AGENT_ORCHESTRATION_TEMPLATE: AgentOrchestrationTemplateV2 = {
-  schemaVersion: 2,
+export const DEFAULT_AGENT_ORCHESTRATION_TEMPLATE: AgentOrchestrationTemplateV3 = {
+  schemaVersion: 3,
+  scopedWorkflow: { schemaVersion: 1, rootAgentIds: ["main", "idea", "execution", "writing", "review"], groups: [] },
   agents: [
     { name: MAIN_AGENT_NAME, template: "main" },
     { name: "idea", template: "idea" },
@@ -84,8 +85,8 @@ export function cloneAgentOrchestrationTemplate(
  */
 export function canonicalizeMainRoutes(
   template: AgentOrchestrationTemplate
-): NormalizedAgentOrchestrationTemplate {
-  const next = structuredClone(template) as NormalizedAgentOrchestrationTemplate;
+): AgentOrchestrationTemplateV2 | AgentOrchestrationTemplateV3 {
+  const next = structuredClone(template) as AgentOrchestrationTemplateV2 | AgentOrchestrationTemplateV3;
   next.schemaVersion = template.schemaVersion === 3 ? 3 : 2;
   next.collaborations = structuredClone(template.collaborations ?? []);
   // Agent kind is derived from the fixed public name and is never persisted.

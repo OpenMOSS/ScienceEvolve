@@ -415,9 +415,7 @@ export interface AgentOrchestrationTemplateV3 extends AgentOrchestrationTemplate
   scopedWorkflow: import("./scoped-workflow-contract.js").ScopedWorkflowContract;
 }
 
-export type NormalizedAgentOrchestrationTemplate =
-  | AgentOrchestrationTemplateV2
-  | AgentOrchestrationTemplateV3;
+export type NormalizedAgentOrchestrationTemplate = AgentOrchestrationTemplateV3;
 
 /** Harness-neutral lifecycle vocabulary used by the authoritative workflow files. */
 export type AuthoritativeWorkflowRunState =

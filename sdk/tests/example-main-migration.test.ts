@@ -22,7 +22,7 @@ it.each(Object.keys(baseline.workflows))("preserves research semantics and main 
   const source = JSON.parse(await readFile(path.join(repository, file), "utf8"));
   const config = await loadWorkflowConfig(path.join(repository, file));
   expect(config.git.enabled).toBe(false);
-  expect(config.orchestration.schemaVersion).toBe(2);
+  expect(config.orchestration.schemaVersion).toBe(3);
   const semanticAgents: Record<string, unknown> = {};
   for (const [name, agent] of Object.entries(source.agents) as [string, Record<string, unknown>][]) {
     expect(agent).not.toHaveProperty("gatewaySource");

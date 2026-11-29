@@ -19,7 +19,7 @@ for (const file of files) {
   const loaded = await loadMainWorkflowConfig(file);
   assert.deepEqual(validateMainWorkflowConfig(loaded), loaded);
   assert.equal(loaded.git.enabled, false);
-  assert.equal(loaded.orchestration.schemaVersion, 2);
+  assert.equal(loaded.orchestration.schemaVersion, 3);
   assert.deepEqual(loaded.orchestration.collaborations, []);
   assert.ok(Object.values(raw.agents).every(agent => !("gatewaySource" in agent) && !("reasoningEffort" in agent)));
   const bound = bindMainWorkflowConfig(loaded, { harness: "codex", model: "fixture" });

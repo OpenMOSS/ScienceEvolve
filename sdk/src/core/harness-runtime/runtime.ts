@@ -16,7 +16,6 @@ import { publishAgentContextIndex } from "../agent-context-index.js";
 import type { AgentContextSource, AgentContextIndex } from "../agent-context-index.js";
 import { ContextIndexOrganizer, type ContextOrganizer } from "../context-index-organizer.js";
 import { agentContextWindow, fitContextInjection, contextReplacements } from "../context-injection-budget.js";
-import { collaborationSessionKey } from "../internal/shared/collaboration-session-key.js";
 import type {
   AgentActivitySignal,
   AgentConfig,
@@ -358,10 +357,7 @@ function adapterVisibleRequest(
   // Select the same binding as the collaboration builder and publication
   // callbacks before projecting it into the Adapter's single-Agent view.
   // A role's legacy ID alone cannot reconstruct its generation/createdAt.
-  const version = request.project.orchestration?.schemaVersion;
-  const sessionKey = request.executionContext && version === 2
-    ? collaborationSessionKey(request.agent, request.executionContext)
-    : request.agent;
+  const sessionKey = request.agent;
   const currentSessionId = request.project.agentSessionIds?.[sessionKey];
   const currentSession = request.project.agentSessions?.[sessionKey];
   const currentSessionMeta = request.project.agentSessionMeta?.[sessionKey];
@@ -1316,7 +1312,8 @@ function validControlCollaborationScope(
 function validateAdapterResult(
   value: AgentRunResult,
   request: AgentRunRequest,
-  descriptor: HarnessDescriptor
+  descriptor: HarnessDescriptor,
+  allowMissingHandoff = false
 ): AgentRunResult {
   if ((request.worktreeClosing !== undefined || request.control?.worktreeClosing !== undefined) &&
     (!isWorktreeClosingScope(request.worktreeClosing, request.agent) ||
@@ -1349,8 +1346,9 @@ function validateAdapterResult(
     }
   }
   const handoff = value.handoff;
-  if (typeof handoff !== "string" || !handoff.trim() || handoff.length > HANDOFF_CHARACTER_LIMIT ||
-    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(handoff)) {
+  if (!(allowMissingHandoff && handoff === undefined) &&
+    (typeof handoff !== "string" || !handoff.trim() || handoff.length > HANDOFF_CHARACTER_LIMIT ||
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(handoff))) {
     throw new HarnessRuntimeError(
       "HARNESS_CONTRACT_VIOLATION",
       `${descriptor.label} returned an invalid natural-language handoff`,
@@ -1416,7 +1414,7 @@ function validateAdapterResult(
     }
     callIds.add(callId);
   }
-  return { ...value, handoff: handoff.trim(), ...(actions.length ? { controlActions: actions } : {}) };
+  return { ...value, ...(handoff !== undefined ? { handoff: handoff.trim() } : {}), ...(actions.length ? { controlActions: actions } : {}) };
 }
 
 /** The only orchestration-facing execution entry point. It never falls back. */
@@ -1627,7 +1625,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
       );
     }
     const adapter = this.registry.adapter(harnessId, "workflow");
-    return validateAdapterResult(value, request, adapter.descriptor);
+    return validateAdapterResult(value, request, adapter.descriptor, true);
   }
 
   /**
@@ -1656,7 +1654,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
         request.terminalPushCoordination.coordinatorEpoch !== context.coordinatorEpoch ||
         request.terminalPushCoordination.role === "main" && request.agent !== "main" ||
         request.project.status === "completed" || request.sessionContinuity !== "strict" ||
-        request.project.agentSessions?.[collaborationSessionKey(request.agent, context, request.project.orchestration.schemaVersion === 3)]?.durable !== true ||
+        request.project.agentSessions?.[request.agent]?.durable !== true ||
         request.terminalPushObservation !== undefined || request.terminalControlRepair !== undefined ||
         input.sameEpochReopen !== undefined || input.inputs?.workflowAuthoringPath !== undefined ||
         !isDeepStrictEqual(request.terminalPushCoordination, request.control?.terminalPushCoordination))) {

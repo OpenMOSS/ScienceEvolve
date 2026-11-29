@@ -2,43 +2,16 @@ import type { AsyncCollaborationStateStore } from "./collaboration-state/databas
 import { sameDurableSession } from "./control-result-receipts.js";
 import type { SessionRef } from "./harness-runtime/contracts.js";
 import { nativeMainMessageText, userReplySchema } from "./main-assistance.js";
-import { collaborationSessionBelongsToAgent, collaborationSessionKey } from "./internal/shared/collaboration-session-key.js";
 import { usesCollaborationScheduler } from "./internal/shared/project-runtime-status.js";
 import type { AgentRunRequest, ProjectState } from "./types.js";
 
 /** A side turn resumes the same Main memory as the currently configured workflow. */
-export async function prepareConversationSession(state: ProjectState, request: AgentRunRequest, database: Pick<AsyncCollaborationStateStore, "latestAgentNativeSessionBinding">): Promise<string> {
-  const scoped = state.orchestration.schemaVersion === 3;
-  const requestKey = collaborationSessionKey("main", request.executionContext, scoped);
-  let key = "main";
-  let lastOpened: SessionRef | undefined;
-  if (!scoped && usesCollaborationScheduler(state)) {
-    const binding = await database.latestAgentNativeSessionBinding(state.id, "main");
-    if (binding) {
-      key = collaborationSessionKey("main", binding.executionContext);
-      lastOpened = binding.session;
-    } else if (!state.agentSessions?.main && !state.agentSessionIds?.main) {
-      const candidates = [...new Set([...Object.keys(state.agentSessions ?? {}), ...Object.keys(state.agentSessionIds ?? {})])]
-        .filter(id => collaborationSessionBelongsToAgent(id, "main") && id !== requestKey);
-      if (candidates.length > 1) throw new Error("Cannot establish which retained Main session owns this conversation");
-      if (candidates.length === 1) key = candidates[0];
-    }
-  }
-  const saved = state.agentSessions?.[key];
-  if (saved && lastOpened && !sameDurableSession(saved, lastOpened))
-    throw new Error("The saved Main session disagrees with its last native open");
-  const session = saved ?? lastOpened, legacyId = state.agentSessionIds?.[key], meta = state.agentSessionMeta?.[key];
-  const project = request.project;
-  project.agentSessions = { ...project.agentSessions };
-  project.agentSessionIds = { ...project.agentSessionIds };
-  project.agentSessionMeta = { ...project.agentSessionMeta };
-  for (const target of new Set([requestKey, "main"])) {
-    if (session) project.agentSessions[target] = session; else delete project.agentSessions[target];
-    if (legacyId) project.agentSessionIds[target] = legacyId; else delete project.agentSessionIds[target];
-    if (meta) project.agentSessionMeta[target] = meta; else delete project.agentSessionMeta[target];
-  }
-  request.resumeThreadId = legacyId;
-  return key;
+export function prepareConversationSession(state: ProjectState, request: AgentRunRequest): string {
+  request.project.agentSessions = { ...state.agentSessions };
+  request.project.agentSessionIds = { ...state.agentSessionIds };
+  request.project.agentSessionMeta = { ...state.agentSessionMeta };
+  request.resumeThreadId = state.agentSessionIds?.main;
+  return "main";
 }
 
 export function bindMainConversation(request: AgentRunRequest, database: AsyncCollaborationStateStore,

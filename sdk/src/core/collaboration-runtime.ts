@@ -7,7 +7,7 @@ import { bindWorkflowGates, workflowGateInput } from "./workflow-gate-binding.js
 import { gateRunId, requireGateChoice, gateFeedback, prepareGateRun, type GateJournal, type GateRun, type GateOrigin } from "./workflow-gate.js";
 import type { ScopedAgentConfiguration } from "./scoped-agent-configuration.js";
 import { failureAttemptHistory } from "./internal/shared/failure-attempt-history.js";
-import { MAX_TASK_REPAIR_WAKEUPS, nextTaskRepair, superviseTask, supervisionError, supervisionHandoff } from "./task-supervision.js";
+import { MAX_TASK_REPAIR_WAKEUPS, nextTaskRepair, submitManagementTurn, superviseTask, supervisionError, supervisionHandoff } from "./task-supervision.js";
 import { nativeBackgroundJobLifecycle } from "./harness-runtime/background-jobs.js";
 import type { WorkflowReplayConfigurationHistory } from "./workflow-replay.js";
 import { workflowMessagesText } from "./workflow-input.js";
@@ -18,8 +18,6 @@ import { workflowAdjustmentContextSources } from "./workflow-adjustment-notifica
 export { deriveProjectRuntimeProjection } from "./project-runtime-projection.js";
 import { archiveRemovedWorkflowAgentSessions } from "./workflow-session-archive.js";
 import { boundWorkflowHarnesses } from "./workflow-session-compatibility.js";
-import type { SerialWorkflowNotificationContext } from "./serial-workflow-notifications.js";
-import type { SerialMainWorkflowAdjustmentInput, SerialWorkflowPublicationAuthority } from "./serial-workflow-adjustment-contracts.js";
 import { sameWorkflowConfigurationVersion, type WorkflowAdjustmentRecord, type WorkflowConfigurationVersion } from "./workflow-adjustments.js";
 import { workflowAdjustmentSubmissionEnvelopeSchema, withdrawWorkflowAdjustmentSchema,
   type SubmitUserWorkflowAdjustmentInput, type WorkflowAdjustmentContext, type WorkflowAdjustmentPageInput, type WorkflowAdjustmentPageResult, type WorkflowAdjustmentDetail, type WorkflowAdjustmentQueryResult, type WorkflowAdjustmentPublication,
@@ -30,7 +28,7 @@ import { MAIN_AGENT_ORCHESTRATION_CURRENT_FILE } from "./main-workflow-files.js"
 import { controlResultReceipts, sameDurableSession } from "./control-result-receipts.js";
 import { workflowAdjustmentNotifications } from "./workflow-adjustment-notifications.js";
 import { executeProjectStateRequest } from "./project-state-service.js";
-import { readOnlyProjectStateDocuments, type ProjectStateDocumentStore, type SerialProjectStateInvocation } from "./project-state-documents.js";
+import { readOnlyProjectStateDocuments, type ProjectStateDocumentStore } from "./project-state-documents.js";
 import type { WriterLeaseDiagnostics } from "./collaboration-state/contracts.js";
 import os from "node:os";
 import type { ProjectAgentQueueSource } from "./agent-queue-view.js";
@@ -42,8 +40,6 @@ import { isDeepStrictEqual } from "node:util";
 import { ZodError } from "zod";
 import { DEFAULT_HARNESS_ID } from "./agent-runtime.js";
 import { InvocationPerformanceTracker, recordTerminalPerformance } from "./invocation-performance.js";
-import { collaborationSessionKey } from "./internal/shared/collaboration-session-key.js";
-import { validateSessionRef } from "./harness-runtime/session-ref.js";
 import type {
   AgentRunRequest,
   AgentRunResult,
@@ -92,7 +88,6 @@ import { ScopedManagementDeferredError, type ScopedRuntimeAdvanceResult, type Sc
 import type { ScopedAgentExecutionGit } from "./scoped-agent-execution.js";
 import { mainAgentOrchestrationDocument, parseAgentOrchestrationProposal, type AgentOrchestrationProposal } from "./agent-orchestration-reconfiguration.js";
 import { assertWorkflowGatewaySnapshots, credentialFreeAgentConfiguration, restoreAgentConfiguration, workflowGatewaySnapshotsNeedValidation } from "./scoped-agent-configuration.js";
-import { restoreSerialWorkflowConfiguration } from "./serial-workflow-projection.js";
 import { materializeProjectSkills } from "./project-skills.js";
 import { buildAgentToolCatalog } from "./agent-tool-catalog.js";
 import {
@@ -179,6 +174,11 @@ class TerminalPushObservationUnresolvedError extends ResidentRetainedWaitError {
 }
 class CoordinatorSubstitutedError extends Error {}
 class MainRouteRecoveryRequiredError extends Error {}
+class MainRouteDecisionRequiredError extends Error {
+  constructor(readonly nodeRunId: string, readonly candidates: readonly string[]) {
+    super(`Main 已结束本轮，原任务的 ${MAX_TASK_REPAIR_WAKEUPS} 次提醒已用尽，仍缺少下一步决定。可向 Main 补充指令，继续原任务。`);
+  }
+}
 type GroupContinuationOutcome = "progressed" | "idle" | "fault-paused";
 class ExecutionArtifactPublicationError extends Error {
   constructor(readonly artifactPath: string, readonly commitSha: string, cause: unknown) {
@@ -347,30 +347,13 @@ export interface CollaborationRuntimeLifecycle {
   mainAssistanceRecords?(projectId: string): Promise<MainAssistanceRecord[]>;
   workflowGateRuns?(projectId: string): Promise<GateRun[]>;
   initialize(): Promise<void>;
+  waitForIdle?(projectId: string): Promise<void>;
   initializeNewProjectState?(state: ProjectState): void | Promise<void>;
   updateRuntimeConfiguration?(state: ProjectState, previous: ScopedAgentConfiguration): Promise<void>;
-  serialProjectStateEnabled?(state: ProjectState): boolean | Promise<boolean>;
-  requestSerialProjectState?(state: ProjectState, identity: SerialProjectStateInvocation, request: unknown): Promise<unknown>;
   queueReadModel?(state: ProjectState): ProjectAgentQueueSource | undefined | Promise<ProjectAgentQueueSource | undefined>;
-  /** SDK-only configuration roll-forward before its original scheduler starts. */
-  recoverSerialWorkflowConfiguration?(state: ProjectState, options?: { recoverResultBoundaries?: boolean }): Promise<{ changed: boolean } | undefined>;
-  prepareSerialWorkflowAdjustments?(state: ProjectState): WorkflowAdjustmentContext["current"] | Promise<WorkflowAdjustmentContext["current"]>;
-  bindSerialWorkflowPublisher?(publish: (projectId: string) => Promise<void>): void;
-  pendingSerialWorkflowAdjustments?(state: ProjectState): WorkflowAdjustmentRecord[] | Promise<WorkflowAdjustmentRecord[]>;
-  publishSerialWorkflowAdjustment?(state: ProjectState, requestId: string, authority: SerialWorkflowPublicationAuthority): Promise<WorkflowAdjustmentRecord>;
   getWorkflowAdjustmentSubmissionResult?(state: ProjectState, requestId: string, replay: boolean): WorkflowAdjustmentSubmissionResult | Promise<WorkflowAdjustmentSubmissionResult>;
-  decorateSerialWorkflowNotifications?(state: ProjectState, request: AgentRunRequest): void | Promise<void>;
-  prepareSerialMainWorkflowAdjustment?(state: ProjectState): WorkflowAdjustmentContext["current"] | Promise<WorkflowAdjustmentContext["current"]>;
-  isSerialWorkflowConfigurationCurrent?(state: ProjectState, version: WorkflowConfigurationVersion): boolean | Promise<boolean>;
-  getSerialMainWorkflowAdjustment?(state: ProjectState, invocationId: string, callId: string): WorkflowAdjustmentRecord | undefined | Promise<WorkflowAdjustmentRecord | undefined>;
-  stageSerialMainWorkflowAdjustment?(state: ProjectState, input: Pick<SerialMainWorkflowAdjustmentInput, "base" | "proposal" | "envelope">): WorkflowAdjustmentSubmissionResult | Promise<WorkflowAdjustmentSubmissionResult>;
-  publishSerialMainWorkflowAdjustment?(state: ProjectState, requestId: string, authority: SerialWorkflowPublicationAuthority): Promise<WorkflowAdjustmentRecord>;
-  recordSerialMainWorkflowBoundary?(state: ProjectState, requestId: string, completion: TimelineEvent): void | Promise<void>;
-  recoverSerialMainWorkflowBoundaries?(state: ProjectState): Promise<void>;
-  pendingSerialMainWorkflowAdjustments?(state: ProjectState): WorkflowAdjustmentRecord[] | Promise<WorkflowAdjustmentRecord[]>;
   /** Build an API/UI view directly from the current SQLite projection. */
   projectReadModel?(state: ProjectState): ProjectState | Promise<ProjectState>;
-  serialProjectSummaryCheckpoint?(state: ProjectState): ReturnType<CollaborationStateDatabase["serialProjectSummaryCheckpoint"]>;
   committedProjectState?(state: ProjectState): ProjectState | undefined | Promise<ProjectState | undefined>;
   getWorkflowAdjustments?(state: ProjectState): WorkflowAdjustmentContext | Promise<WorkflowAdjustmentContext>;
   queryWorkflowAdjustments?(state: ProjectState, ifNoneMatch?: string): WorkflowAdjustmentQueryResult | Promise<WorkflowAdjustmentQueryResult>;
@@ -715,9 +698,8 @@ implements CollaborationExecutionInputBuilder {
     const skillPaths = await this.skills.resolveConfigured(catalog, config.skills, projectSkills);
     const autoSkillPaths = await this.skills.resolveConfigured(catalog, config.autoSkills, projectSkills);
     const leader = input.executionContext.role === "leader";
-    const scoped = input.state.orchestration.schemaVersion === 3;
-    if (scoped) assertScopedSessionIdentity(input.state, input.agentId);
-    const sessionKey = collaborationSessionKey(input.agentId, input.executionContext, scoped);
+    assertScopedSessionIdentity(input.state, input.agentId);
+    const sessionKey = input.agentId;
     const resumeThreadId = input.state.agentSessionIds?.[sessionKey];
     return {
       project: structuredClone(input.state),
@@ -1142,7 +1124,6 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
   readonly #activeResidentTurns = new Set<string>();
   readonly #locallyAcceptedMainRoutes = new Set<string>();
   readonly #projectionQueues = new Map<string, Promise<void>>();
-  #publishSerialWorkflow?: (projectId: string) => Promise<void>;
   readonly #workflowAdjustmentQueues = new Map<string, Promise<void>>();
   readonly #workflowAdjustmentDeferredProjects = new Set<string>();
   /** Serializes lifecycle actions so Resume and Cancel have one linearization order. */
@@ -1221,20 +1202,6 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
       publishView: document => this.#storage.publishProjectStateView(document) });
   }
 
-  async serialProjectStateEnabled(state: ProjectState): Promise<boolean> {
-    return !usesCollaborationScheduler(state) && (await this.database().projectStateDomain(state.id))?.scheduler === "serial";
-  }
-
-  async requestSerialProjectState(state: ProjectState, identity: SerialProjectStateInvocation, request: unknown): Promise<unknown> {
-    this.assertWritable();
-    if (identity.projectId !== state.id || !(await this.serialProjectStateEnabled(state)))
-      throw new CollaborationStateError("STATE_SCOPE_DENIED", "Serial state request belongs to another project or scheduler");
-    return executeProjectStateRequest(this.database(), { kind: "agent", projectId: state.id,
-      agentId: identity.agentId, invocationId: identity.invocationId }, request, { stopAgent: target => this.stopAgentInvocation(state, target), observePullRequest: async () => {
-        throw new Error("Serial projects have no Git PR reconciliation authority");
-      } });
-  }
-
   private async stopAgentInvocation(state: ProjectState, target: import("./collaboration-state/contracts.js").RuntimeActivity): Promise<void> {
     this.assertWritable();
     const entry = [...this.#residents.entries()].find(([key, resident]) => resident.projectId === state.id &&
@@ -1266,24 +1233,10 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     return document.value as ProjectState;
   }
 
-  async serialProjectSummaryCheckpoint(state: ProjectState) {
-    if (!this.#database || usesCollaborationScheduler(state) || state.phase === "storage-recovery-required" ||
-      this.writerLeaseHealth().status === "unavailable") return undefined;
-    return this.#database.serialProjectSummaryCheckpoint(state.id);
-  }
-
   async projectReadModel(state: ProjectState): Promise<ProjectState> {
     if (!this.#database) return structuredClone(state);
     if (state.phase === "storage-recovery-required") return structuredClone(state);
     if (this.writerLeaseHealth().status === "unavailable") return this.withWriterLeaseFailure(structuredClone(state));
-    if (!usesCollaborationScheduler(state)) {
-      const formal = await this.#database.projectStateDomain(state.id);
-      if (!formal) return structuredClone(state);
-      const projection = await this.#database.projectState(state.id);
-      return { ...structuredClone(state), ...structuredClone(projection.formalState!.checkpoint.lifecycle), collaboration: {
-        stateRevision: projection.stateRevision, frozen: projection.frozen, eventSeq: state.collaboration?.eventSeq ?? 0,
-        routeOutbox: projection.routeOutbox, usage: projection.usage, businessState: projection.businessState, formalState: projection.formalState } };
-    }
     const projection = await this.#database.getProjectState(state.id);
     if (!projection) return structuredClone(state);
     const projected = structuredClone(state);
@@ -1336,137 +1289,15 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
       occupied: { main: main?.occupied ?? 0, worker: worker?.occupied ?? 0 } };
   }
 
-  async recoverSerialWorkflowConfiguration(state: ProjectState, options: { recoverResultBoundaries?: boolean } = {}): Promise<{ changed: boolean } | undefined> {
-    if (usesCollaborationScheduler(state)) return undefined;
-    this.assertWritable();
-    if (options.recoverResultBoundaries !== false) await this.recoverSerialMainWorkflowBoundaries(state);
-    return restoreSerialWorkflowConfiguration(this.database(), this.#storage, state, this.#validateWorkflowConfiguration);
-  }
-
-  async recoverSerialMainWorkflowBoundaries(state: ProjectState): Promise<void> {
-    if (usesCollaborationScheduler(state)) return;
-    this.assertWritable();
-    const database = this.database();
-    const pending: WorkflowAdjustmentRecord[] = [];
-    for (const record of await this.pendingSerialMainWorkflowAdjustments(state)) {
-      if (!await database.serialMainWorkflowBoundaryCommitted(state.id, record.requestId)) pending.push(record);
-    }
-    if (pending.length) {
-      if (this.#storage.hasActiveInvocationCommit(state.id))
-        throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Original result recovery must finish before workflow boundary recovery");
-      // Startup has already recovered incomplete original file transactions.
-      // Only a surviving, exactly matching original completion is evidence;
-      // a queued/paused state or a newly generated event cannot substitute.
-      await this.#storage.replayEvents(state.id, 0, async event => {
-        if (event.type !== "invocation.completed" || event.agent !== "main") return;
-        const record = pending.find(candidate => candidate.source.kind === "main" && candidate.source.scope?.kind === "serial" &&
-          candidate.source.invocationId === event.data?.invocationId && candidate.source.scope.agentExecutionId === event.data?.executionId &&
-          candidate.source.scope.mainInvocationSeq === event.data?.mainInvocationSeq);
-        if (record) await database.recordSerialMainWorkflowBoundary(state.id, record.requestId, event);
-      });
-    }
-  }
-
-  bindSerialWorkflowPublisher(publish: (projectId: string) => Promise<void>): void {
-    this.#publishSerialWorkflow = publish;
-  }
-
-  async prepareSerialMainWorkflowAdjustment(state: ProjectState): Promise<WorkflowAdjustmentContext["current"]> {
-    return await this.prepareSerialWorkflowAdjustments(state);
-  }
-
-  async isSerialWorkflowConfigurationCurrent(state: ProjectState, version: WorkflowConfigurationVersion): Promise<boolean> {
-    const current = !usesCollaborationScheduler(state) && (await this.database().serialWorkflowAdjustmentCurrent(state.id));
-    return Boolean(current && sameWorkflowConfigurationVersion(current.version, version));
-  }
-
-  async prepareSerialWorkflowAdjustments(state: ProjectState): Promise<WorkflowAdjustmentContext["current"]> {
-    this.assertWritable();
-    if (usesCollaborationScheduler(state) || state.orchestration.schemaVersion === 3)
-      throw new CollaborationStateError("INVALID_STATE_TRANSITION", "This workflow belongs to another scheduler");
-    const database = this.database();
-    if (!(await database.getProjectState(state.id))) await database.createProject({ projectId: state.id, workflowRevision: state.workflowRevision ?? 1,
-      workflowSnapshot: state.orchestration, git: state.git ?? { enabled: false, status: "disabled" }, workerCapacity: 1, managementCapacity: 1,
-      requestId: `serial-workflow-project:${state.id}`, ...(state.formalStateProtocol === "project-state-v1" ? {
-        formalState: { checkpoint: state, publishView: document => this.#storage.publishProjectStateView(document) }
-      } : {}) });
-    if (!(await database.scopedConfiguration(state.id))) await database.initializeScopedConfiguration(state.id, this.workflowAdjustmentSeed(state));
-    await database.initializeSerialWorkflowJournal(state.id);
-    const current = (await database.serialWorkflowAdjustmentCurrent(state.id))!;
-    if ((state.workflowRevision ?? 1) !== current.version.revision || !isDeepStrictEqual(current.snapshot,
-      { orchestration: state.orchestration, ...this.workflowAdjustmentSeed(state) }))
-      throw new CollaborationStateError("WORKFLOW_ADJUSTMENT_CONFLICT", "The original scheduler must read the current formal configuration before submitting");
-    return current;
-  }
-
-  async getSerialMainWorkflowAdjustment(state: ProjectState, invocationId: string, callId: string): Promise<WorkflowAdjustmentRecord | undefined> {
-    return await this.database().serialMainWorkflowAdjustment(state.id, invocationId, callId);
-  }
-
-  async recordSerialMainWorkflowBoundary(state: ProjectState, requestId: string, completion: TimelineEvent): Promise<void> {
-    this.assertWritable();
-    if (this.#storage.hasActiveInvocationCommit(state.id)) throw new CollaborationStateError("INVALID_STATE_TRANSITION", "SDK result transaction is not committed");
-    await this.database().recordSerialMainWorkflowBoundary(state.id, requestId, completion);
-  }
-
-  async pendingSerialMainWorkflowAdjustments(state: ProjectState): Promise<WorkflowAdjustmentRecord[]> {
-    return (await this.pendingSerialWorkflowAdjustments(state)).filter(record => record.source.kind === "main" && record.source.scope?.kind === "serial");
-  }
-
-  async pendingSerialWorkflowAdjustments(state: ProjectState): Promise<WorkflowAdjustmentRecord[]> {
-    if (usesCollaborationScheduler(state) || !(await this.database().serialWorkflowAdjustmentCurrent(state.id))) return [];
-    return (await this.database().activeWorkflowAdjustments(state.id)).filter(record => record.status === "pending");
-  }
-
-  async stageSerialMainWorkflowAdjustment(state: ProjectState, input: Pick<SerialMainWorkflowAdjustmentInput, "base" | "proposal" | "envelope">): Promise<WorkflowAdjustmentSubmissionResult> {
-    this.assertWritable();
-    const task = state.activeAgentExecution, envelope = input.envelope;
-    if (usesCollaborationScheduler(state) || state.status !== "running" || state.currentAgent !== "main" || state.activeInvocationId !== envelope.invocationId ||
-      !task?.startedAt || task.agent !== "main" || task.latestInvocationId !== envelope.invocationId)
-      throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Serial Main workflow acceptance requires its actual live original task");
-    await this.database().assertRetainedWorkflowSessionHarnesses(state.id, input.proposal.agents, state);
-    return await this.database().stageSerialMainWorkflowAdjustment({ ...structuredClone(input), projectId: state.id, agentExecutionId: task.id,
-      mainInvocationSeq: state.mainInvocationSeq, ...(state.agentSessions?.main ? { session: state.agentSessions.main } : {}) });
-  }
-
-  async publishSerialMainWorkflowAdjustment(state: ProjectState, requestId: string, authority: SerialWorkflowPublicationAuthority): Promise<WorkflowAdjustmentRecord> {
-    return this.publishSerialWorkflowAdjustment(state, requestId, authority);
-  }
-
-  async publishSerialWorkflowAdjustment(state: ProjectState, requestId: string, authority: SerialWorkflowPublicationAuthority): Promise<WorkflowAdjustmentRecord> {
-    this.assertWritable();
-    const database = this.database(), prepared = await database.prepareSerialWorkflowAdjustmentPublication(state.id, requestId);
-    if (prepared.ready) {
-      try {
-        if (!this.#validateWorkflowConfiguration) throw new Error("Serial publication requires the existing resource validator");
-        const proposal = structuredClone(prepared.record.proposal);
-        proposal.agents = restoreAgentConfiguration(proposal, state.agents);
-        await this.#validateWorkflowConfiguration(state, proposal);
-      } catch (error) {
-        await database.recordWorkflowAdjustmentWaiting({ projectId: state.id, requestId, reason: error instanceof Error ? error.message : "Workflow resource validation failed" });
-        return (await database.workflowAdjustment(state.id, requestId))!;
-      }
-      await database.publishSerialWorkflowAdjustment(state.id, requestId, prepared.validationToken, { sessions: authority.sessions,
-        waitingReason: record => this.#storage.hasActiveInvocationCommit(state.id)
-          ? "等待原调用结果事务持久提交后再发布配置"
-          : authority.waitingReason(record) });
-    }
-    const record = (await database.workflowAdjustment(state.id, requestId))!;
-    if (record.status === "applied") await restoreSerialWorkflowConfiguration(database, this.#storage, state, this.#validateWorkflowConfiguration);
-    return record;
-  }
-
   private conversationRunning(state: ProjectState): boolean {
-    const active = usesCollaborationScheduler(state) ? !hasUserWorkflowPause(state) &&
-      !["completed", "cancelled", "cancelling", "stopped", "failed"].includes(state.status) : state.status === "running";
+    const active = !hasUserWorkflowPause(state) &&
+      !["completed", "cancelled", "cancelling", "stopped", "failed"].includes(state.status);
     return active && !state.archivedAt && !state.pauseRequest && !this.#turns.isPaused(state.id) &&
       !this.#shuttingDown && !this.#cancellingProjects.has(state.id);
   }
 
   async addMainConversation(state: ProjectState, message: string, requestId?: string): Promise<void> {
     this.assertWritable();
-    if (!usesCollaborationScheduler(state) && !(await this.serialProjectStateEnabled(state)))
-      throw new CollaborationStateError("INVALID_STATE_TRANSITION", "此串行项目尚未登记 SQLite 项目状态，无法确认 Main 对话的投递。");
     const record = await this.database().enqueueMainConversation(state.id, message, requestId, this.conversationRunning(state));
     if (record.status === "queued") this.wakeMainAssistance(state, true);
   }
@@ -1476,8 +1307,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
   }
 
   private bindConversationInbox(state: ProjectState, request: AgentRunRequest): void {
-    bindMainConversation(request, this.database(), () => this.conversationRunning(state) &&
-      (usesCollaborationScheduler(state) || state.currentAgent === "main" && state.activeInvocationId === request.invocationId),
+    bindMainConversation(request, this.database(), () => this.conversationRunning(state),
       undefined, () => this.#conversationTurns.add(request.invocationId));
   }
 
@@ -1599,8 +1429,8 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         worktreePath: inputs.workspacePath, runtimePath }) : { project: structuredClone(managementState), purpose: "workflow", agent: "main", kind: "main",
           permission: state.agents.main.permission, invocationId: main.invocationId, inboxPath: inputs.inboxPath, projectPath: inputs.projectPath,
           workspacePath: inputs.workspacePath, schemaPath: "", skillPaths: [], autoSkillPaths: [], availableSkillPaths: [], runtimePath, executionContext: context, sessionContinuity: "strict" };
-      const sessionKey = collaborationSessionKey("main", context, state.orchestration.schemaVersion === 3);
-      const retainedKey = isUserConversation(record) ? await prepareConversationSession(state, request, database) : sessionKey;
+      const sessionKey = "main";
+      const retainedKey = isUserConversation(record) ? prepareConversationSession(state, request) : sessionKey;
       const assertCurrent = async () => {
         this.assertWritable(); signal.throwIfAborted();
         const current = (await database.mainInbox(state.id)).find(item => item.id === record.id);
@@ -1679,8 +1509,6 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
   }
 
   private async applyMainConversationWorkflow(state: ProjectState, messageId: string, envelope: ControlActionEnvelope, inputs: InvocationInputs) {
-    const publish = usesCollaborationScheduler(state) ? () => this.applyWaitingWorkflowAdjustments(state) : this.#publishSerialWorkflow;
-    if (!publish) throw new Error("Main conversation requires the original serial workflow publisher");
     if (envelope.action.tool !== "apply_workflow" || !inputs.workflowAuthoringPath) throw new Error("Main conversation has no authorized workflow proposal");
     const database = this.database();
     const requestId = conversationWorkflowRequestId(envelope.invocationId);
@@ -1697,7 +1525,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         skillDefinitions: proposal.skillDefinitions ?? state.skillDefinitions ?? {}, mcpDefinitions: proposal.mcpDefinitions ?? state.mcpDefinitions ?? {} });
       await database.stageMainConversationWorkflow(messageId, envelope, current.version, { orchestration: proposal.orchestration, ...configuration });
     }
-    await publish(state.id);
+    await this.applyWaitingWorkflowAdjustments(state);
     const { record } = await this.getWorkflowAdjustmentSubmissionResult(state, requestId, Boolean(existing));
     return { requestId, status: record.status, currentVersion: record.currentVersion, ...(record.waitingReason ? { reason: record.waitingReason } : {}) };
   }
@@ -1711,67 +1539,11 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
   }
   async workflowGateRuns(projectId: string): Promise<GateRun[]> { return this.database().workflowGates(projectId); }
 
-  async decorateSerialWorkflowNotifications(state: ProjectState, request: AgentRunRequest): Promise<void> {
-    if (usesCollaborationScheduler(state)) return;
-    this.assertWritable();
-    const task = state.activeAgentExecution;
-    if (!task?.startedAt || task.agent !== request.agent || task.latestInvocationId !== request.invocationId ||
-      state.currentAgent !== request.agent || state.activeInvocationId !== request.invocationId)
-      throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Workflow notification requires the actual original running task");
-    const context: SerialWorkflowNotificationContext = { projectId: state.id, agentId: request.agent, invocationId: request.invocationId,
-      agentExecutionId: task.id, ...(request.kind === "main" ? { mainInvocationSeq: state.mainInvocationSeq } : {}) };
-    if ((await this.serialProjectStateEnabled(state))) {
-      const identity: SerialProjectStateInvocation = { projectId: state.id, agentId: request.agent,
-        invocationId: request.invocationId, executionId: task.id, kind: request.kind === "main" ? "main" : "worker" };
-      await this.database().bindSerialProjectStateInvocation(identity);
-      request.onProjectStateRequest = async input => this.requestSerialProjectState(state, identity, input);
-    }
-    if (request.agent === "main") await this.waitForMainAssistance(state);
-    if (state.orchestration.gates?.length) {
-      const journal = this.workflowGateJournal(state.id);
-      for (const id of state.pendingGateDeliveries ?? []) {
-        const run = await journal.read(id);
-        if (!run) throw new Error("Gate delivery lost its selected execution");
-        if (run.status !== "delivered") await journal.save({ ...run, version: run.version + 1, status: "delivered",
-          deliveredTo: { executionId: task.id, invocationId: request.invocationId, agentId: request.agent }, updatedAt: nowIso() }, run.version);
-      }
-      state.pendingGateDeliveries = undefined;
-      const active = state.activeWorkflowGate ? await journal.read(state.activeWorkflowGate.runId) : undefined;
-      if (state.activeWorkflowGate && !active) throw new Error("Active Gate execution is missing its retained original input");
-      const origin: GateOrigin = { projectId: state.id, executionId: task.id, sourceRunId: task.id,
-        nodeId: active?.gate.id ?? request.agent, agentId: request.agent, invocationId: request.invocationId,
-        workspacePath: request.workspacePath, workflowRevision: state.workflowRevision ?? 1, input: await workflowGateInput(request) };
-      state.workflowGateSource = origin;
-      await bindWorkflowGates(request, journal, origin, state.orchestration.routes,
-        active && state.activeWorkflowGate ? { run: active, stage: state.activeWorkflowGate.stage } : undefined);
-    }
-    request.onPrepareWorkflowAdjustmentInput = async input => {
-      this.assertWritable();
-      if (state.activeAgentExecution?.id !== context.agentExecutionId || state.activeInvocationId !== context.invocationId ||
-        state.currentAgent !== context.agentId || !["running", "pausing"].includes(state.status))
-        throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Original workflow input lost its live invocation authority");
-      const notification = await this.database().prepareSerialWorkflowAdjustmentInput(context, input.inputId, input.expectedSession);
-      if (!notification) return "";
-      const details = await input.publishContext?.(workflowAdjustmentContextSources(notification.facts));
-      return `${notification.text}${details ? `\n\n${details}` : ""}`;
-    };
-    request.onWorkflowAdjustmentInputReceived = async (event, session, inputId) => {
-      this.assertWritable();
-      await this.database().confirmSerialWorkflowAdjustmentInput(context, inputId, session, event);
-    };
-    bindMainAssistance(request, task.id, this.assistanceJournal(), async () => {
-      if (!request.onProjectStateRequest) throw new Error("Main assistance requires live task authority");
-      await request.onProjectStateRequest({ operation: "list" });
-    }, () => this.wakeMainAssistance(state, true));
-    if (request.agent === "main") this.bindConversationInbox(state, request);
-    this.wakeMainAssistance(state);
-  }
-
   async recoverProject(state: ProjectState): Promise<boolean> {
+    if (state.orchestration.schemaVersion !== 3 || !state.orchestration.scopedWorkflow) throw new Error(`Project ${state.id} requires offline Workflow v3 migration`);
     await this.database().closeMainConversations(state.id, "Main delivery outcome is unknown after restart",
       this.conversationRunning(state) ? { offeredOnly: true } : undefined);
     await this.recoverMainAssistance(state);
-    if (!usesCollaborationScheduler(state)) return false;
     this.#storage.trackCheckpoint(state);
     const savedProjectPause = hasUserWorkflowPause(state);
     if (["paused", "pausing"].includes(state.status) && !savedProjectPause) state.status = "retrying";
@@ -2018,7 +1790,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
 
   private async createProjectLocked(state: ProjectState): Promise<void> {
     const database = this.database();
-    if (!state.git || (state.git.enabled ? !state.git.initialization : state.orchestration.schemaVersion !== 3)) {
+    if (state.orchestration.schemaVersion !== 3 || !state.orchestration.scopedWorkflow || !state.git || (state.git.enabled && !state.git.initialization)) {
       throw new Error("Git collaboration state was not initialized by the orchestrator");
     }
     if (!(await database.getProjectState(state.id))) {
@@ -2029,12 +1801,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         // topology is the complete credential-free scheduling snapshot.
         workflowSnapshot: state.orchestration,
         git: state.git,
-        workerCapacity: state.orchestration.schemaVersion === 3
-          ? scopedWorkerCapacity(state.orchestration.scopedWorkflow)
-          : Math.max(
-              1,
-              ...(state.orchestration.collaborations ?? []).map((group) => group.memberAgentIds.length)
-            ),
+        workerCapacity: scopedWorkerCapacity(state.orchestration.scopedWorkflow),
         managementCapacity: 1,
         requestId: `create-${state.id}`,
         ...(state.formalStateProtocol === "project-state-v1" ? {
@@ -2138,12 +1905,8 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
   async submitWorkflowAdjustment(state: ProjectState, raw: unknown): Promise<WorkflowAdjustmentSubmissionResult> {
     const input = structuredClone(workflowAdjustmentSubmissionEnvelopeSchema.parse(raw)) as SubmitUserWorkflowAdjustmentInput;
     if (input.projectId !== state.id) throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Workflow adjustment project identity does not match");
-    if (!usesCollaborationScheduler(state) && !(await this.database().serialWorkflowAdjustmentCurrent(state.id)))
-      throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Workflow adjustments require registration by the original scheduler");
     const prepared = await this.database().prepareUserWorkflowAdjustment(input, this.workflowAdjustmentSeed(state));
     if (prepared.replay) return prepared.result;
-    if (!usesCollaborationScheduler(state) && prepared.proposal.orchestration.schemaVersion === 3)
-      throw new CollaborationStateError("UNSAFE_CONFIGURATION", "This project must retain its original scheduler");
     if (["completed", "cancelled", "archived", "archiving", "cancelling"].includes(state.status) || (await this.database().projectCancellationIntent(state.id)))
       throw new CollaborationStateError("INVALID_STATE_TRANSITION", "This project no longer accepts new workflow adjustments");
     if (!this.#validateWorkflowConfiguration) throw new CollaborationStateError("UNSAFE_CONFIGURATION", "Workflow adjustments require the existing server configuration validator");
@@ -2162,7 +1925,6 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     if (["completed", "cancelled", "archived", "archiving", "cancelling"].includes(state.status) || (await this.database().projectCancellationIntent(state.id)))
       throw new CollaborationStateError("INVALID_STATE_TRANSITION", "This project no longer accepts new workflow adjustments");
     const result = await this.database().submitUserWorkflowAdjustment(input, this.workflowAdjustmentSeed(state));
-    if (!usesCollaborationScheduler(state)) return result;
     await this.publishProjection(state, (await this.database().projectState(state.id)));
     await this.applyWaitingWorkflowAdjustments(state);
     return { ...result, revision: (await this.database().projectState(state.id)).stateRevision,
@@ -2172,13 +1934,9 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
   async withdrawWorkflowAdjustment(state: ProjectState, raw: unknown): Promise<WorkflowAdjustmentWithdrawalResult> {
     const input = withdrawWorkflowAdjustmentSchema.parse(raw);
     if (input.projectId !== state.id) throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Workflow withdrawal project identity does not match");
-    if (!usesCollaborationScheduler(state) && !(await this.database().serialWorkflowAdjustmentCurrent(state.id)))
-      throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Workflow withdrawal requires registration by the original scheduler");
     const result = await this.database().withdrawWorkflowAdjustment(input);
-    if (usesCollaborationScheduler(state)) {
-      if (!result.replay && result.withdrawn) await this.publishProjection(state, (await this.database().projectState(state.id)));
-      if (result.withdrawn) await this.resumeWorkflowAdjustmentDispatch(state);
-    }
+    if (!result.replay && result.withdrawn) await this.publishProjection(state, (await this.database().projectState(state.id)));
+    if (result.withdrawn) await this.resumeWorkflowAdjustmentDispatch(state);
     return result;
   }
 
@@ -2677,6 +2435,12 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
           reopened: reopensCompletedProject
         }
       });
+      const continuesMainDecision = state.status === "interrupted" && state.phase === "collaboration:main-route-required";
+      if (continuesMainDecision) {
+        state.status = "queued";
+        state.phase = "collaboration:user-input";
+        state.lastError = undefined;
+      }
       if (reopensCompletedProject) {
         state.status = "queued";
         state.phase = "collaboration:reopened";
@@ -2687,7 +2451,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
       }
       await this.publishProjection(state, (await this.database().projectState(state.id)));
       await this.saveState(state);
-      if (reopensCompletedProject) {
+      if (reopensCompletedProject || continuesMainDecision) {
         this.scheduleProjectAfterSettlingRun(state);
       } else if (runningFence) {
         await this.pauseProjectLocked(state);
@@ -3863,6 +3627,12 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     }
   }
 
+  async waitForIdle(projectId: string): Promise<void> {
+    while (this.#runs.has(projectId) || this.#lifecycleQueues.has(projectId)) {
+      await Promise.all([this.#runs.get(projectId), this.#lifecycleQueues.get(projectId)]);
+    }
+  }
+
   private scheduleProject(state: ProjectState): boolean {
     if (this.#shuttingDown || this.#runs.has(state.id) ||
       state.pauseRequest ||
@@ -3919,6 +3689,22 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         state.status = "retrying";
         state.phase = "collaboration:main-recovery-required";
         state.lastError = safeRuntimeError(error);
+        await this.saveState(state);
+        return;
+      }
+      if (error instanceof MainRouteDecisionRequiredError) {
+        await this.appendFailureAttempt(state, { scope: "scheduler", operation: `main-route.decision:${error.nodeRunId}`,
+          agentId: "main", nodeRunId: error.nodeRunId, error, errorCode: "MAIN_ROUTE_DECISION_MISSING",
+          retryable: false, startedAt: runStartedAt, metadata: { candidates: error.candidates } });
+        const currentRun = this.#runs.get(state.id);
+        if (await this.cancellationIsDurable(state.id) || state.pauseRequest ||
+          state.status === "queued" && currentRun && this.#runsWithAcceptedContinuation.has(currentRun)) return;
+        state.status = "interrupted";
+        state.phase = "collaboration:main-route-required";
+        state.interruptedAt = nowIso();
+        state.lastError = error.message;
+        finishWorkflowRecovery(state);
+        await this.publishProjection(state, await this.database().projectState(state.id));
         await this.saveState(state);
         return;
       }
@@ -6168,18 +5954,16 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
       }
     }
     if (node.kind === "collaboration") {
-      if (state.orchestration.schemaVersion === 3) {
-        const scoped = await this.scopedRuntime(state, signal);
-        const activated = await scoped.activate({ projectId: state.id,
-          groupRunId: stableRuntimeId("group", input.activationRequestId), groupId: node.groupId,
-          activationRequestId: input.activationRequestId, workflowRevision: state.workflowRevision ?? 1,
-          outer: { nodeRunId: stableRuntimeId("node", input.activationRequestId), inputSnapshotRef: input.inputSnapshotRef,
-            optionalTask: input.assignment, activatedByAgentId: input.activatedByAgentId,
-            ...(input.sourceNodeRunId ? { sourceNodeRunId: input.sourceNodeRunId } : {}),
-            ...(input.sourceAgentId ? { sourceAgentId: input.sourceAgentId } : {}) } });
-        await afterActivation?.();
-        await this.advanceScopedGroup(state, activated.groupRun, signal, scoped);
-      } else await this.runGroupNode(state, node, input, signal, afterActivation);
+      const scoped = await this.scopedRuntime(state, signal);
+      const activated = await scoped.activate({ projectId: state.id,
+        groupRunId: stableRuntimeId("group", input.activationRequestId), groupId: node.groupId,
+        activationRequestId: input.activationRequestId, workflowRevision: state.workflowRevision ?? 1,
+        outer: { nodeRunId: stableRuntimeId("node", input.activationRequestId), inputSnapshotRef: input.inputSnapshotRef,
+          optionalTask: input.assignment, activatedByAgentId: input.activatedByAgentId,
+          ...(input.sourceNodeRunId ? { sourceNodeRunId: input.sourceNodeRunId } : {}),
+          ...(input.sourceAgentId ? { sourceAgentId: input.sourceAgentId } : {}) } });
+      await afterActivation?.();
+      await this.advanceScopedGroup(state, activated.groupRun, signal, scoped);
       return;
     }
     let activeGate: GateRun | undefined;
@@ -6617,11 +6401,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         activationRequestId: `finish-${routeEmissionId}`
       });
       await this.publishProjection(state, (await database.projectState(state.id)));
-      state.status = "completed";
-      state.phase = "completed";
-      state.completedAt = new Date().toISOString();
-      state.lastError = undefined;
-      await this.saveState(state);
+      await this.completeProject(state);
       return;
     }
     await this.activateAndRunNode(state, decision.targetNodeId, {
@@ -7392,11 +7172,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         activationRequestId: `finish-${routeEmissionId}`
       });
       await this.publishProjection(state, (await database.projectState(state.id)));
-      state.status = "completed";
-      state.phase = "completed";
-      state.completedAt = new Date().toISOString();
-      state.lastError = undefined;
-      await this.saveState(state);
+      await this.completeProject(state);
       return;
     }
     await this.activateAndRunNode(state, target, {
@@ -10564,8 +10340,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
       await setNativeWait(waiting, "Experiment wait");
       await priorExperimentWait?.(waiting);
     };
-    if (request.executionContext && (state.orchestration.schemaVersion === 3 ||
-      (request.executionContext.role === "leader" && "routeScopeId" in request.executionContext))) {
+    if (request.executionContext) {
       const priorNativeOpened = request.onResidentNativeOpened;
       request.onResidentNativeOpened = async binding => {
         await priorNativeOpened?.(binding);
@@ -10575,40 +10350,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
           executionContext: request.executionContext!, session: binding.session });
       };
     }
-    const sessionKey = collaborationSessionKey(
-      request.agent,
-      request.executionContext,
-      state.orchestration.schemaVersion === 3
-    );
-    const context = request.executionContext;
-    const persisted = request.project.agentSessions?.[sessionKey];
-    if (state.orchestration.schemaVersion === 2 && context && persisted && validateSessionRef(persisted).valid) {
-      const leader = context.role === "leader";
-      const scopeId = leader
-        ? ("routeScopeId" in context ? context.routeScopeId : context.groupRunId)
-        : context.executionId;
-      const epoch = leader ? context.coordinatorEpoch : context.ownershipEpoch;
-      const original = scopeId ? (await this.database().recordedResidentSession({
-        projectId: state.id, sourceNodeRunId: context.nodeRunId,
-        scope: leader ? ("routeScopeId" in context ? "main-route" : "group-leader") : "member",
-        scopeId, agentId: request.agent, nativeId: persisted.nativeId, throughEpoch: epoch
-      })) : undefined;
-      if (original && original.harnessId === persisted.harnessId &&
-        original.adapterVersion === persisted.adapterVersion && original.durable === persisted.durable &&
-        (original.generation !== persisted.generation || original.createdAt !== persisted.createdAt)) {
-        // Old Harness projection could rebuild metadata around the same
-        // native ID. Prepare only a private request view from trusted S
-        // history; native open must still pass its ordinary Stop/epoch gates.
-        // Publish through the real native-session callback after open, never
-        // rewrite live state or replace the Agent's memory/business decisions.
-        request.project = structuredClone(request.project);
-        request.project.agentSessions![sessionKey] = { ...persisted,
-          generation: original.generation, createdAt: original.createdAt };
-        if (request.project.agentSessionMeta?.[sessionKey]) {
-          request.project.agentSessionMeta[sessionKey].generation = original.generation;
-        }
-      }
-    }
+    const sessionKey = request.agent;
     this.#invocationDispatcher?.decorate({ state, request, ...(execution ? { execution } : {}) });
     const receipts = (session: SessionRef) => controlResultReceipts(this.database(), {
       projectId: state.id, agentId: request.agent, invocationId: request.invocationId,
@@ -10927,16 +10669,8 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         ...lockedBaseRequest,
         project: structuredClone(state),
         invocationId: turn.invocationId,
-        ...(state.agentSessionIds?.[collaborationSessionKey(
-          lockedBaseRequest.agent,
-          lockedBaseRequest.executionContext,
-          state.orchestration.schemaVersion === 3
-        )]
-          ? { resumeThreadId: state.agentSessionIds[collaborationSessionKey(
-              lockedBaseRequest.agent,
-              lockedBaseRequest.executionContext,
-              state.orchestration.schemaVersion === 3
-            )] }
+        ...(state.agentSessionIds?.[lockedBaseRequest.agent]
+          ? { resumeThreadId: state.agentSessionIds[lockedBaseRequest.agent] }
           : {})
       };
       // The base callbacks capture its first invocation. Every turn gets a
@@ -11508,11 +11242,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         activationRequestId: `finish-${routeEmissionId}`
       });
       await this.publishProjection(state, (await database.projectState(state.id)));
-      state.status = "completed";
-      state.phase = "completed";
-      state.completedAt = new Date().toISOString();
-      state.lastError = undefined;
-      await this.saveState(state);
+      await this.completeProject(state);
       return { terminal: true };
     }
     return {
@@ -11898,9 +11628,6 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
       if (queued?.type === "user.input.queued" && queued.payload.inputId === input.id &&
         (!latestAttempt || queued.seq > latestAttempt.seq)) { newUserRequest = true; break; }
     }
-    // A new explicit User request admits an ordinary Main turn. Re-reading
-    // that same queued input cannot renew the ended task's repair allowance.
-    if (!newUserRequest && (await this.database().mainRouteControlRepairCount(state.id, sourceNodeRunId)) >= MAX_TASK_REPAIR_WAKEUPS) return undefined;
     const recoverySeed = await this.database().residentRecoverySeed({
       projectId: state.id,
       scope: "main-route",
@@ -11933,6 +11660,12 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         candidates,
         signal
       );
+    }
+    // New user input admits one ordinary turn. Restart alone cannot renew
+    // the original node's reminders, and cannot replace native stop recovery.
+    if (!newUserRequest && !recoverySeed &&
+      (await this.database().mainRouteControlRepairCount(state.id, sourceNodeRunId)) >= MAX_TASK_REPAIR_WAKEUPS) {
+      throw new MainRouteDecisionRequiredError(sourceNodeRunId, candidates);
     }
     try { await this.advanceTerminalPushObservations(state, signal); }
     catch (error) {
@@ -12096,9 +11829,9 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     // A retained session can recall an old rejection as if it happened again;
     // its prose is not a live tool receipt and cannot replace an assigned MCP.
     const currentFormalTools = [
-      ...(routeCandidates.length ? ["route_to_agent"] : []),
+      ...(routeCandidates.some(target => target !== "finish" || allowFinishRoute) ? ["route_to_agent"] : []),
       ...(allowUserIntervention ? ["request_user"] : []),
-      ...(allowWorkflowReconfiguration ? ["apply_workflow"] : []),
+      ...(sourceIsMain && allowWorkflowReconfiguration ? ["apply_workflow"] : []),
       ...(canComplete ? ["complete_project"] : [])
     ];
     const managementToolInstructions = (taskCompleted = false) => [
@@ -12123,6 +11856,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         ] : [])].join("\n\n")
     };
     let activeRouteTurn = turn;
+    let repairReservation: CollaborationEvent | undefined;
     let activeRouteTurnClosed = false;
     let routeResidentClosed = false;
     let nativeMainInvocation: string | undefined;
@@ -12203,7 +11937,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
           let result: AgentRunResult;
           let outcome: "completed" | "failed" | "cancelled" = "failed";
           try {
-            result = await this.submitNativeTurn(state, handle, submittedTurn);
+            result = await submitManagementTurn(this.submitNativeTurn(state, handle, submittedTurn), repairReservation, this.database());
             outcome = "completed";
           } finally {
             nativeMainInvocation = undefined;
@@ -12251,12 +11985,13 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
             reserve: async remaining => {
               const count = await this.database().mainRouteControlRepairCount(state.id, sourceNodeRunId);
               if (count >= MAX_TASK_REPAIR_WAKEUPS) return undefined;
-              await this.database().appendEvent({ projectId: state.id, nodeRunId: sourceNodeRunId, agentId: "main",
+              const reserved = await this.database().appendEvent({ projectId: state.id, nodeRunId: sourceNodeRunId, agentId: "main",
                 invocationId: repairInvocationId, coordinatorEpoch: attempt,
-                requestId: `main-control-repair-${sourceNodeRunId}-${turnInputId}-${count + 1}`,
+                requestId: `main-control-repair-${sourceNodeRunId}-${attempt}-${turnInputId}-${count + 1}`,
                 type: "main.route.mechanism_repair.requested",
                 payload: { attempt: count + 1, inputId: turnInputId, nativeInputId: `${turnInputId}:supervision:${count + 1}`,
                   previousInvocationId: completedTurn.invocationId, missing: remaining } });
+              repairReservation = reserved.event;
               return count + 1;
             },
             record: async (outcome, remaining, reason) => {
@@ -12269,6 +12004,10 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
           activeRouteTurn = { inputId: `${turnInputId}:supervision:${step.attempt}`, invocationId: repairInvocationId,
             prompt: [assignment, `Continue the same management task. Remaining facts: ${step.remaining.join("; ")}.`,
               ...managementToolInstructions((await this.mainRouteTaskCompleted(state.id, sourceNodeRunId, attempt, turnInputId))),
+              ...(missing.includes("formal Main orchestration action") ? [
+                "To advance the Workflow, submit your next decision through a currently authorized tool. A text handoff or finish_task alone leaves the Workflow here.",
+                ...(allowUserIntervention ? ["If progress genuinely depends on a User decision, call request_user with the specific question and why the answer is needed."] : [])
+              ] : []),
               "Preserve accepted actions and actual tool results. Do what you can and return the existing result and actual limitations if anything remains.",
               ...(accepted.length ? [`Accepted actions: ${JSON.stringify(accepted.map(fact => fact.action))}.`] : [])
             ].join("\n\n") };
@@ -12408,7 +12147,12 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     }
     const committed = await this.database().acceptedMainRouteActions({ projectId: state.id,
       nodeRunId: sourceNodeRunId, semanticInputHash: acceptedIdentity.semanticInputHash });
-    if (!committed.some(fact => fact.action.tool !== "select_display")) return undefined;
+    if (!committed.some(fact => fact.action.tool !== "select_display")) {
+      if ((await this.database().mainRouteControlRepairCount(state.id, sourceNodeRunId)) >= MAX_TASK_REPAIR_WAKEUPS) {
+        throw new MainRouteDecisionRequiredError(sourceNodeRunId, candidates);
+      }
+      return undefined;
+    }
     return this.finishMainRouteDecision({
       state,
       sourceNodeRunId,
@@ -12788,7 +12532,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
               "Main route_to_agent requires a non-empty assignment for an ordinary target"
             );
           }
-          if (action.tool === "publish_artifact") {
+          if (action.tool === "publish_artifact" && (state.git?.enabled || !sourceIsMain || action.replacesPath)) {
             throw new Error("Artifact publication has no member execution and merged-file source binding for this invocation");
           }
           if (action.tool === "select_display") {
@@ -12798,7 +12542,11 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
             candidateNodeIds: candidates, tasklessRouteNodeIds: tasklessRouteTargets, canComplete, allowFinishRoute, action };
           await this.database().revalidateMainRouteControl(authority);
           let completion: unknown;
-          if (action.tool === "finish_task") {
+          if (action.tool === "publish_artifact") {
+            const artifact = await this.#storage.registerWorkspaceArtifact(state, envelope);
+            await this.appendEvent(state, { type: "artifact.published", agent: "main", invocationId: turn.invocationId,
+              message: "Workspace artifact published: " + artifact.path, data: { artifactId: artifact.id, path: artifact.path, callId: envelope.callId } });
+          } else if (action.tool === "finish_task") {
             const taskId = mainRouteTaskCompletionKey(nodeRunId, routeEpoch, inputId);
             const receipt = await this.#storage.requestTaskCompletion(state, taskId, envelope);
             completion = receipt;
@@ -12881,11 +12629,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
 
   private async assertSessionCompatibleWorkflow(state: ProjectState, proposed: AgentOrchestrationTemplate, agents?: ProjectState["agents"]): Promise<void> {
     if (agents) await this.database().assertRetainedWorkflowSessionHarnesses(state.id, agents, state);
-    if (state.orchestration.schemaVersion === 3 && proposed.schemaVersion !== 3) throw new Error("A scoped project cannot downgrade to scope-specific sessions/checkouts");
-    if (state.orchestration.schemaVersion !== 3 && proposed.schemaVersion === 3 &&
-      [...Object.keys(state.agentSessionIds ?? {}), ...Object.keys(state.agentSessions ?? {})].length) {
-      throw new Error("Existing legacy native sessions have execution-specific folders/identities; a live v3 conversion cannot replace them. Retain the existing project/session and use v3 for new Git projects.");
-    }
+    if (proposed.schemaVersion !== 3 || !proposed.scopedWorkflow) throw new Error("Workflow proposals require a v3 graph");
   }
 
   private async readMainWorkflowProposal(
@@ -13307,6 +13051,14 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
       } catch (error) { this.loseWriterLease(error); }
     }
     if (this.#leaseError) throw new Error("Collaboration writer ownership was lost", { cause: this.#leaseError });
+  }
+
+  private async completeProject(state: ProjectState): Promise<void> {
+    state.status = "completed";
+    state.phase = "completed";
+    state.completedAt ??= nowIso();
+    state.lastError = undefined;
+    await this.appendEvent(state, { type: "project.completed", message: "Workflow reached its finish route" });
   }
 
   private async saveState(state: ProjectState): Promise<void> {

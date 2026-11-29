@@ -24,7 +24,7 @@ import { emptyProjectComputeUsage } from "../../src/core/inspire-compute-usage.j
 import { cloneAgentOrchestrationTemplate } from "../../src/core/agent-orchestration.js";
 import { mainAgentOrchestrationDocument } from "../../src/core/agent-orchestration-reconfiguration.js";
 import { credentialFreeAgentConfiguration } from "../../src/core/scoped-agent-configuration.js";
-import { defaultAgentConfigs, mergeAgentConfigs, normalizeAgentOrchestrationTemplate, normalizeNewGitOrchestration } from "../../src/core/validation.js";
+import { defaultAgentConfigs, mergeAgentConfigs, normalizeAgentOrchestrationTemplate } from "../../src/core/validation.js";
 import {
   CollaborationRuntimeCoordinator,
   deriveProjectRuntimeProjection,
@@ -1041,7 +1041,7 @@ describe("CollaborationRuntimeCoordinator", () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-completed-stop-recovery-")); temporaryRoots.push(root);
     const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
     const state = projectState("prj_46464646464646464646464646464646");
-    state.orchestration = normalizeNewGitOrchestration(state.orchestration); state.formalStateProtocol = "project-state-v1";
+    state.orchestration = normalizeAgentOrchestrationTemplate(state.orchestration); state.formalStateProtocol = "project-state-v1";
     state.git = { enabled: true, provider: "github", status: "ready", repository: repositoryFact("stopped-history") };
     state.mainInvocationSeq = 7;
     state.status = "paused"; state.phase = "collaboration:user-cancelled";
@@ -1078,7 +1078,7 @@ describe("CollaborationRuntimeCoordinator", () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-main-response-replay-")); temporaryRoots.push(root);
     const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
     const state = projectState("prj_45454545454545454545454545454545");
-    state.orchestration = normalizeNewGitOrchestration(state.orchestration);
+    state.orchestration = normalizeAgentOrchestrationTemplate(state.orchestration);
     state.formalStateProtocol = "project-state-v1";
     state.git = { enabled: true, provider: "github", status: "ready", repository: repositoryFact("main-replay") };
     await storage.createProject(state);
@@ -1915,7 +1915,7 @@ describe("CollaborationRuntimeCoordinator", () => {
         input: { source: "input", target: "main" }, routes: { main: [] },
         decisionPlans: { main: state.orchestration.decisionPlans.main! },
         termination: { ...state.orchestration.termination, agent: "main" } };
-      if (scoped) state.orchestration = normalizeNewGitOrchestration(state.orchestration);
+      if (scoped) state.orchestration = normalizeAgentOrchestrationTemplate(state.orchestration);
       state.agents = { main: { ...state.agents.main, sessionPersistence: true } };
       await storage.createProject(state);
       let releaseOpen!: () => void; const openGate = new Promise<void>(resolve => { releaseOpen = resolve; });
@@ -2311,7 +2311,7 @@ describe("CollaborationRuntimeCoordinator", () => {
       input: { source: "input", target: "main" }, routes: { main: [] },
       decisionPlans: { main: state.orchestration.decisionPlans.main! },
       termination: { ...state.orchestration.termination, agent: "main" } };
-    if (scoped) state.orchestration = normalizeNewGitOrchestration(state.orchestration);
+    if (scoped) state.orchestration = normalizeAgentOrchestrationTemplate(state.orchestration);
     state.agents = { main: state.agents.main }; await storage.createProject(state);
     let nativeStarted = false;
     let markStarted!: () => void; const started = new Promise<void>(resolve => {
@@ -2677,12 +2677,13 @@ describe("CollaborationRuntimeCoordinator", () => {
     } finally { await coordinator.shutdown(); }
   }, 15_000);
 
-  it.each(["missing_finish", "missing_decision", "new_user_input", "new_user_input_no_decision"] as const)(
+  it.each(["missing_finish", "missing_decision", "finish_only", "corrected_decision", "gateway_failure", "new_user_input", "new_user_input_no_decision"] as const)(
     "returns Main after three production supplements for %s and preserves its original allowance", async (mode) => {
       const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-main-bounded-native-")); temporaryRoots.push(root);
       const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
       const state = projectState("prj_40404040404040404040404040404040");
       state.orchestration = { ...state.orchestration, agents: [state.orchestration.agents.find((item) => item.name === "main")!],
+        allowUserIntervention: mode !== "finish_only", scopedWorkflow: { schemaVersion: 1, rootAgentIds: ["main"], groups: [] },
         input: { source: "input", target: "main" }, routes: { main: [] }, termination: { ...state.orchestration.termination, agent: "main" } };
       state.agents = { main: { ...state.agents.main, sessionPersistence: false } }; await storage.createProject(state);
       let turns = 0; let opens = 0; let closes = 0; const memories: string[] = [];
@@ -2697,71 +2698,106 @@ describe("CollaborationRuntimeCoordinator", () => {
           turns += 1; const fresh = await input.turnRequestFactory({ baseRequest: input.request, turn });
           if (turns === 1) await fresh.request.onDurableSessionStarted?.(lease.session, lease.session.nativeId);
           else expect(fresh.request.resumeThreadId).toBe(lease.session.nativeId);
-          if (repairAfterResume) {
+          if (mode === "gateway_failure" && turns === 4) {
+            throw new HarnessRuntimeError("MODEL_PROVIDER_FAILED", "Gateway returned HTTP 502", { httpStatus: 502 }, { source: "gateway" });
+          }
+          if (mode === "gateway_failure" && turns === 5) return { handoff: "Recovered session still owes a decision" };
+          if (repairAfterResume || mode === "corrected_decision" && turns === 4 || mode === "gateway_failure" && turns === 6) {
+            if (repairAfterResume) expect(turn.prompt).toContain(mode === "missing_finish"
+              ? "Accept the result and complete the project" : "New explicit User request");
             if (mode === "new_user_input_no_decision") return { handoff: "New request returned without a formal choice" };
             const authority = await input.controlAuthorityFactory!({ request: fresh.request, turn });
             const service = new ControlActionService({ projectId: state.id, agent: "main", invocationId: turn.invocationId,
               stateVersion: authority.control.stateVersion, capability: authority.control.capability,
               capabilityHash: authority.control.capabilityHash, stagingPath: authority.control.stagingPath, revalidate: authority.revalidate });
             const actions = [await service.stage(authority.control.capability, "resumed-main-finish", {
-              tool: "finish_task", summary: "Finished my original task", memory: "Main's own resumed memory"
+              tool: "finish_task", summary: "Finished my original task"
             })];
-            if (mode === "missing_decision" || mode === "new_user_input") actions.push(await service.stage(authority.control.capability, "resumed-main-choice", {
-              tool: "request_user", message: "Main's resumed choice", rationale: "Agent chose after explicit Resume"
-            }));
+            actions.push(await service.stage(authority.control.capability, "resumed-main-choice", mode === "new_user_input"
+              ? { tool: "request_user", message: "Main's resumed choice", rationale: "Main needs the user's decision" }
+              : { tool: "complete_project", rationale: "Main verified the requested result" }));
             return { handoff: "Agent repaired the original task after explicit Resume", controlActions: actions };
           }
-          if (turns === 1 && mode === "missing_finish") {
+          if (turns === 1 && (mode === "missing_finish" || mode === "finish_only")) {
             const authority = await input.controlAuthorityFactory!({ request: fresh.request, turn });
             const service = new ControlActionService({ projectId: state.id, agent: "main", invocationId: turn.invocationId,
               stateVersion: authority.control.stateVersion, capability: authority.control.capability,
               capabilityHash: authority.control.capabilityHash, stagingPath: authority.control.stagingPath, revalidate: authority.revalidate });
-            const envelope = await service.stage(authority.control.capability, "held-main-user-choice",
-              { tool: "request_user", message: "Main's retained choice", rationale: "Agent chose" });
+            const envelope = await service.stage(authority.control.capability, "held-main-choice", mode === "finish_only"
+              ? { tool: "finish_task", summary: "Main finished its work without choosing a route" }
+              : { tool: "request_user", message: "Main's retained choice", rationale: "Agent chose" });
             return { handoff: "Agent returned before finishing", controlActions: [envelope] };
+          }
+          if (turns > 1 && mode !== "missing_finish") {
+            expect(turn.prompt).toContain("A text handoff or finish_task alone");
+            expect(turn.prompt.includes("call request_user with the specific question")).toBe(mode !== "finish_only");
           }
           return { handoff: "Still no required mechanism tools" };
         }, async pause() {}, async resume() {}, async probe() { return lease; }, async close() { closes += 1; } };
       } } as unknown as HarnessRuntimeResidentAdapter;
       const coordinator = new CollaborationRuntimeCoordinator({ storage, serviceId: `main-bounded-${mode}`, hostId: "host-test",
-        gitFactory: (options) => happyGitFake(options, [], true, false, memories),
+        gitFactory: (options) => ({ ...happyGitFake(options, [], true, false, memories),
+          async prepareAgentManagementWorkspace(agentId: string) {
+            const directory = path.join(storage.projectDir(state.id), "git-worktrees", "agents", agentId);
+            await fs.mkdir(directory, { recursive: true }); return directory;
+          } }),
         residentLauncher: createProductionCollaborationResidentLauncher(native, adapter) });
       if (coordinator instanceof CollaborationRuntimeCoordinator) liveCoordinators.push(coordinator);
       await coordinator.initialize();
       try {
         await coordinator.createProject(state, { enabled: true, provider: "github" });
-        await waitFor(async () => (await coordinator.database().eventsAfter(state.id, 0, 2000)).some(event => event.type === "main.route.supervision.finished"));
-        await waitFor(() => closes === 1);
-        expect(turns).toBe(4); expect(opens).toBe(1); expect(memories).toEqual([]);
+        await waitFor(async () => (await coordinator.database().eventsAfter(state.id, 0, 2000)).some(event => event.type === "main.route.supervision.finished"))
+          .catch(error => { throw new Error(`${state.phase}: ${state.lastError}; Main turns: ${turns}`, { cause: error }); });
+        const gatewayFailure = mode === "gateway_failure";
+        await waitFor(() => closes === (gatewayFailure ? 2 : 1));
+        expect(turns).toBe(gatewayFailure ? 6 : 4); expect(opens).toBe(closes); expect(memories).toEqual([]);
         expect((await coordinator.database().projectState(state.id)).frozen).toBe(false);
         const events = await coordinator.database().eventsAfter(state.id, 0, 2000);
-        expect(events.filter(event => event.type === "main.route.mechanism_repair.requested")).toHaveLength(3);
-        expect(events.filter(event => event.type === "main.route.task_completion.committed")).toEqual([]);
-        expect(state.lastError).toBeUndefined();
-        if (mode === "missing_finish") {
+        const repairs = events.filter(event => event.type === "main.route.mechanism_repair.requested");
+        expect(repairs.map(event => event.payload.attempt)).toEqual(gatewayFailure ? [1, 2, 3, 3] : [1, 2, 3]);
+        if (gatewayFailure) expect(events.filter(event => event.type === "main.repair.gateway_failed")).toMatchObject([{
+          invocationId: repairs[2]!.invocationId, payload: { reservationEventId: repairs[2]!.eventId, errorCode: "MODEL_PROVIDER_FAILED" }
+        }]);
+        expect(events.filter(event => event.type === "main.route.task_completion.committed")).toHaveLength(mode === "finish_only" || mode === "corrected_decision" || gatewayFailure ? 1 : 0);
+        if (mode === "corrected_decision" || gatewayFailure) {
+          await coordinator.waitForIdle(state.id);
+          expect(state.status).toBe("completed");
+          expect(state.userIntervention).toBeUndefined();
+        } else if (mode === "missing_finish") {
           await waitFor(() => state.userIntervention?.status === "pending");
           expect(state.userIntervention?.message).toBe("Main's retained choice");
           expect((await coordinator.database().eventsAfter(state.id, 0, 2000)).filter(event => event.type === "main.route.response.committed")).toHaveLength(1);
+          repairAfterResume = true;
+          await coordinator.respondToUserIntervention(state, { message: "Accept the result and complete the project" });
+          await coordinator.waitForIdle(state.id);
+          expect(turns).toBe(5);
+          expect(state.status).toBe("completed");
         } else {
+          await coordinator.waitForIdle(state.id);
+          expect(await coordinator.projectReadModel(state)).toMatchObject({ status: "interrupted", phase: "collaboration:main-route-required" });
+          expect(state.userIntervention).toBeUndefined();
           const nodeRunId = (await coordinator.database().projectState(state.id)).nodeRuns[0]!.id;
           expect((await coordinator.database().mainRouteControlRepairCount(state.id, nodeRunId))).toBe(3);
           repairAfterResume = true;
           await coordinator.recoverProject(state);
           await coordinator.resumeProject(state);
-          await new Promise(resolve => setTimeout(resolve, 40));
+          await coordinator.waitForIdle(state.id);
           expect(turns).toBe(4); expect(opens).toBe(1);
           expect((await coordinator.database().mainRouteControlRepairCount(state.id, nodeRunId))).toBe(3);
           if (mode === "new_user_input" || mode === "new_user_input_no_decision") {
             const request = { message: "New explicit User request after the previous task returned", mode: "wait" as const, requestId: "new-user-request" };
             await coordinator.addProjectUserInput(state, request);
-            await waitFor(() => closes === 2);
+            await coordinator.waitForIdle(state.id);
+            expect(closes).toBe(2);
+            expect((await coordinator.database().projectState(state.id)).activeNodeRunId).toBe(nodeRunId);
             expect(turns).toBe(5); expect(opens).toBe(2);
             const afterInput = await coordinator.database().eventsAfter(state.id, 0, 2000);
             expect(afterInput.filter(event => event.type === "main.route.mechanism_repair.requested")).toHaveLength(3);
             if (mode === "new_user_input") await waitFor(() => state.userIntervention?.status === "pending");
             else {
+              expect(state.status).toBe("interrupted");
               await coordinator.recoverProject(state); await coordinator.resumeProject(state);
-              await new Promise(resolve => setTimeout(resolve, 40));
+              await coordinator.waitForIdle(state.id);
               expect(turns).toBe(5); expect(opens).toBe(2);
               expect((await coordinator.database().mainRouteControlRepairCount(state.id, nodeRunId))).toBe(3);
             }
@@ -3268,7 +3304,7 @@ describe("CollaborationRuntimeCoordinator", () => {
       const storage = new ProjectStorage(root, new EventHub());
       await storage.initialize();
       const state = projectState("prj_33333333333333333333333333333333");
-      if (version === 3) state.orchestration = normalizeNewGitOrchestration(state.orchestration);
+      if (version === 3) state.orchestration = normalizeAgentOrchestrationTemplate(state.orchestration);
       state.status = "paused";
       state.phase = phase;
       state.lastError = "fixture requires an explicit recovery decision";
@@ -3388,7 +3424,7 @@ describe("CollaborationRuntimeCoordinator", () => {
     temporaryRoots.push(root);
     const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
     const state = projectState("prj_35353535353535353535353535353535");
-    if (version === 3) state.orchestration = normalizeNewGitOrchestration(state.orchestration);
+    if (version === 3) state.orchestration = normalizeAgentOrchestrationTemplate(state.orchestration);
     state.status = "running"; state.phase = "collaboration:running";
     state.agentSessionIds = { idea: "original-pausing-native-session" };
     state.agentSessions = { idea: { schemaVersion: 1, harnessId: "codex", adapterVersion: "4", generation: 0,
@@ -4694,7 +4730,7 @@ describe("CollaborationRuntimeCoordinator", () => {
       decisionPlans: { main: state.orchestration.decisionPlans.main! },
       routes: { main: [{ target: "finish", kind: "strong" }] },
       termination: { ...state.orchestration.termination, agent: "main", condition: "Main confirms completion" } };
-    if (version === 3) state.orchestration = normalizeNewGitOrchestration(state.orchestration);
+    if (version === 3) state.orchestration = normalizeAgentOrchestrationTemplate(state.orchestration);
     state.agents = { main: state.agents.main };
     const message = mode === "long" ? `Original requirement ${"retain the original task. ".repeat(220)} Full original ending.`
       : "Keep the original checker and task; this is an engineering clarification.";

@@ -27,7 +27,7 @@
 
 ## 引擎与工作区
 
-共享文件科研流程使用 `git: {"enabled":false}`，orchestration.schemaVersion 可显式为 2；main 内核直接承载该模式。v3 必须 Git-on；Git-off 不接受协作组。
+共享文件科研流程使用 `git: {"enabled":false}`。工作流使用 v3，两种 Git 模式均支持协作组。
 
 Git-on 使用 `git:{"enabled":true,"repositoryName":"实际仓库名","repositoryVisibility":"private"}` 与 v3 scopedWorkflow，或由内核规范化支持的 v2 图。它会真实创建 GitHub 仓库/PR、隔离 worktree，需部署 Git 凭据与明确的任务授权。依赖共享目录的状态机不能只开 Git 就迁移；各组要重新定义依赖、汇合和文件集成，只有任务需要时采用。包内 examples/main-runtime/workflow.json 是 v3 参考。
 

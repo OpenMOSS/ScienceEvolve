@@ -15,6 +15,10 @@ import {
 export const mapCodexOfficialEvent: OfficialEventMapper = (event) => {
   const type = eventString(event.type) ?? "unknown";
   const item = eventRecord(event.item);
+  if (type === "assistant.delta" && typeof event.delta === "string" && event.delta.length) {
+    return [{ kind: "assistant.delta", sourceType: type, itemId: requiredCallId(event.itemId), message: event.delta }];
+  }
+  if (type === "reasoning.activity") return [{ kind: "activity", sourceType: type }];
   if (type === "thread.started" || type === "turn.started" || type === "turn.completed") {
     const usage = type === "turn.completed"
       ? normalizedUsage(event.usage, "responses")

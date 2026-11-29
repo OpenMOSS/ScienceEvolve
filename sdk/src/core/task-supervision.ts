@@ -1,7 +1,25 @@
-import { HarnessRuntimeError, isSessionResumeFailure } from "./harness-runtime/errors.js";
+import { HarnessRuntimeError, isSessionResumeFailure, transientHarnessFailure } from "./harness-runtime/errors.js";
+import type { CollaborationEvent } from "./collaboration-state/contracts.js";
+import type { CollaborationStateStore } from "./collaboration-state/database-worker.js";
 import { redactTrace } from "./utils.js";
 
 export const MAX_TASK_REPAIR_WAKEUPS = 3;
+
+/** A gateway interruption releases only the reservation for this submission. */
+export async function submitManagementTurn<T>(submission: Promise<T>, reservation: CollaborationEvent | undefined,
+  database: Pick<CollaborationStateStore, "appendEvent">): Promise<T> {
+  try { return await submission; }
+  catch (error) {
+    const failure = transientHarnessFailure(error);
+    if (reservation?.agentId === "main" && (failure?.code === "MODEL_PROVIDER_FAILED" || failure?.code === "PROTOCOL_ROUTE_FAILED")) {
+      const { projectId, nodeRunId, invocationId, coordinatorEpoch, eventId } = reservation;
+      await database.appendEvent({ projectId, nodeRunId, invocationId, coordinatorEpoch, agentId: "main",
+        type: "main.repair.gateway_failed", requestId: `main-repair-gateway-failed:${eventId}`,
+        payload: { reservationEventId: eventId, errorCode: failure.code } });
+    }
+    throw error;
+  }
+}
 
 export interface TaskSupervisionResult<T> {
   value: T;

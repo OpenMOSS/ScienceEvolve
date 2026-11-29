@@ -10,7 +10,6 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { AgentRunRequest, ControlAction, TraceSink } from "./types.js";
 import type { SessionRef } from "./harness-runtime/contracts.js";
-import { collaborationSessionKey } from "./internal/shared/collaboration-session-key.js";
 import { redactTrace } from "./utils.js";
 import { inspireWorkloadLedgerPath, registrationFromCreateArgs, type InspireWorkloadRegistration } from "./inspire-workload-registry.js";
 import { readStagedControlActions } from "./orchestration-control-bridge.js";
@@ -206,7 +205,7 @@ function within(candidate: string, root: string): boolean { const relative = pat
 function ownerFor(request: AgentRunRequest): { owner: string; taskId: string } {
   const context = request.executionContext;
   const taskId = request.taskSessionId ?? (context && "executionId" in context ? context.executionId : undefined) ??
-    `${collaborationSessionKey(request.agent, context, request.project.orchestration.schemaVersion === 3)}:${context?.nodeRunId ?? request.project.activeAgentExecution?.id ?? request.invocationId}`;
+    `${request.agent}:${context?.nodeRunId ?? request.project.activeAgentExecution?.id ?? request.invocationId}`;
   return { owner: `${request.agent}\0${taskId}`, taskId };
 }
 export function siiStatus(payload: unknown, kind: Kind): { status: string; raw: string; evidence: unknown } {

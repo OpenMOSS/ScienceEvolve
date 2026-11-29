@@ -119,6 +119,39 @@ describe("Main assistance in the active native turn", () => {
   });
 });
 
+describe("Codex resident handoff", () => {
+  const final = { id: "answer", type: "agentMessage", phase: "final_answer", text: "Verified result." };
+  const progress = { id: "plan", type: "agentMessage", phase: "commentary", text: "I will verify it." };
+  const user = { id: "user", type: "userMessage", content: [{ type: "text", text: "Original assignment." }] };
+
+  it.each([
+    { name: "standalone item", streamed: [progress, final], summary: [], expected: final.text },
+    { name: "terminal summary", streamed: [progress], summary: [user, progress, final], expected: final.text },
+    { name: "progress only", streamed: [progress], summary: [user, progress], expected: undefined },
+    { name: "blank final", streamed: [final], summary: [{ ...final, text: " \n" }], expected: undefined }
+  ])("returns only this turn's final assistant text ($name)", async ({ streamed, summary, expected }) => {
+    const child = await fakeNative("codex-app-server", `
+      const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
+      require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+        const q = JSON.parse(line), threadId = 'codex-thread';
+        if (q.method === 'initialize') return send({id:q.id,result:{}});
+        if (q.method === 'thread/start') return send({id:q.id,result:{thread:{id:threadId}}});
+        if (q.method === 'thread/unsubscribe') return send({id:q.id,result:{}});
+        if (q.method !== 'turn/start') return;
+        const id = q.params.clientUserMessageId;
+        send({id:q.id,result:{turn:{id}}});
+        for (const item of ${JSON.stringify(streamed)}) send({method:'item/completed',params:{threadId,turnId:id,item}});
+        send({method:'turn/completed',params:{threadId,turn:{id,status:'completed',items:${JSON.stringify(summary)}}}});
+      });`);
+    const driver = await ResidentNativeDriver.open({ child, session: session("codex", "pending:fixture"),
+      codec: codexAppServerCodec({ cwd: process.cwd(), model: "fixture", sandbox: "read-only" }),
+      turnAuthority: inertAuthority(), ownershipEpoch: 1 });
+    try {
+      expect((await driver.submit(turn(1))).handoff).toBe(expected);
+    } finally { await driver.close(); }
+  });
+});
+
 describe("DSH native history surface", () => {
   it.each(["previous-turn", "current-turn"] as const)("keeps DSH compaction surface replacements out of current result attribution (%s)", async mode => {
     const child = await fakeNative("dsh-sdk-json-rpc", dshHistoricalSurfaceSource(mode));

@@ -9,6 +9,7 @@ import { createMainSdkClient } from "../src/main-client.js";
 import { createMainApplicationRuntime } from "../src/main-runtime.js";
 import { harnessCatalogRegistry, toPublicHarnessDescriptor } from "../src/core/harness-runtime/registry.js";
 import type { AgentRunner } from "../src/core/types.js";
+import { agentFixtureMainDecision } from "./main-core/helpers/agent-git-native-fixture.js";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -33,13 +34,16 @@ function workflow() {
 }
 function actualKernelApi(onRun?: (request: Parameters<AgentRunner["run"]>[0]) => Promise<void>) {
   const runner: AgentRunner = { harnessCatalog: async () => harnessCatalogRegistry.list().map((descriptor) => toPublicHarnessDescriptor(descriptor, { available: true })),
-    run: async (request) => { await onRun?.(request); return { handoff: "CLI fixture completion", controlActions: [{ projectId: request.project.id, agent: request.agent,
-      invocationId: request.invocationId, callId: `${request.invocationId}-complete`, stateVersion: request.control!.stateVersion,
-      capabilityHash: request.control!.capabilityHash, receivedAt: new Date().toISOString(),
-      action: { tool: "complete_project", rationale: "CLI fixture acceptance satisfied" } }] }; } };
+    run: async () => { throw new Error("Unexpected workflow exec"); } };
   return { ...mainApi, createMainResearchSdk: async ({ dataDir }) => {
     const runtime = await createMainApplicationRuntime({ dataDir, skillRoots: [], internal: { runner,
-      residentLauncher: { open: async () => { throw new Error("Git-off fixture must not open resident"); } } } });
+      residentLauncher: {
+        async open() { throw new Error("Unexpected worker in Main-only fixture"); },
+        async decideRoute(input) {
+          await onRun?.(input.open.request);
+          return agentFixtureMainDecision(input, { targetNodeId: "finish", decisionRequestId: "cli-complete", output: "CLI fixture acceptance satisfied" });
+        }
+      } } });
     return createMainSdkClient(runtime);
   } };
 }
@@ -238,7 +242,7 @@ describe("main CLI transport with actual main Git-off kernel/SQLite, simulated A
     expect(await runMainCli(["workflow", "validate", file], new Map([["engine", "main"]]), {
       api: { ...mainApi, createMainResearchSdk: create }, ...out
     })).toBe(0);
-    expect(out.entries()[0].schemaVersion).toBe(2); expect(create).not.toHaveBeenCalled();
+    expect(out.entries()[0].schemaVersion).toBe(3); expect(create).not.toHaveBeenCalled();
   });
   it("requires explicit absolute dataDir and refuses legacy-only flags before opening data", async () => {
     const root = await directory(); const create = vi.fn(); const services = { api: { ...mainApi, createMainResearchSdk: create }, ...output() };

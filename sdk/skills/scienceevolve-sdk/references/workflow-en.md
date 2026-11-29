@@ -27,7 +27,7 @@ Prompts do not grant unsupported capabilities. Codex Git-off workspace still has
 
 ## Engine and workspace
 
-Shared-directory research uses `git: {"enabled":false}` and optionally orchestration.schemaVersion: 2, directly supported by main. v3 requires Git-on; Git-off rejects collaboration groups.
+Shared-directory research uses `git: {"enabled":false}`. Workflows use v3 in both Git modes, including collaboration groups.
 
 Git-on uses `git:{"enabled":true,"repositoryName":"ACTUAL_NAME","repositoryVisibility":"private"}` plus v3 scopedWorkflow, or supported v2 normalization. It creates real GitHub repositories/PRs and isolated worktrees, requiring credentials and task authorization. Shared-directory state machines cannot migrate by flipping Git alone; redefine group dependencies, joins, and file integration only when needed. See packaged examples/main-runtime/workflow.json.
 

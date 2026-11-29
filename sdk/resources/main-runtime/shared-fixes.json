@@ -292,6 +292,7 @@
     "harness-runtime-contract.ts",
     "harness-runtime.test.ts",
     "helpers/agent-git-native-fixture.ts",
+    "helpers/codex-app-server-fixture.ts",
     "helpers/legacy-writer-fixture.ts",
     "helpers/merged-tree.ts",
     "helpers/pause-writer-crash.ts",

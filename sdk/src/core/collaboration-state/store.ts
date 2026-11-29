@@ -9,9 +9,10 @@ import { MAX_TASK_REPAIR_WAKEUPS } from "../task-supervision.js";
 import type { WorkflowReplayConfigurationHistory } from "../workflow-replay.js";
 import { agentGitDeliveryStatus, agentGitFactsSynchronized, type AgentGitDeliveryStatus } from "../agent-git-delivery.js";
 import path from "node:path";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { WriterOwner, type WriterOwnerAttachment } from "./writer-owner.js";
-import { acquireOwnerEpoch, assertOwnerProtocol, initializeOwnerDatabase, writerCommitUnconfirmed } from "./owner-protocol.js";
+import { acquireOwnerEpoch, assertOwnerProtocol, beginWriterTransaction, initializeOwnerDatabase, writerCommitUnconfirmed } from "./owner-protocol.js";
 import { isDeepStrictEqual } from "node:util";
 import { ZodError } from "zod";
 import { deriveProjectRuntimeProjection } from "../project-runtime-projection.js";
@@ -247,6 +248,11 @@ const ACTIVE_EXECUTION_STATUSES = [
 
 const TERMINAL_PULL_REQUEST_STATUSES = new Set(["merged", "closed"]);
 const RETAINED_WORKTREE_WARNING_THRESHOLD = 100;
+// Pending reservations remain charged across restart until their own gateway failure is recorded.
+const CHARGEABLE_MAIN_REPAIR = `NOT EXISTS (SELECT 1 FROM project_events failure
+  WHERE failure.project_id = repair.project_id
+    AND failure.request_id = 'main-repair-gateway-failed:' || repair.event_id
+    AND failure.event_type = 'main.repair.gateway_failed')`;
 const RETAINED_WORKTREE_CAPACITY_WARNING =
   "保留 worktree 数量已达到提醒阈值；系统不会自动删除或清理。";
 
@@ -1273,11 +1279,23 @@ interface MutationResult<T> {
   revision: number;
 }
 
+type InitializedDomain = { domain: ProjectStateDomain; initialView?: ProjectStateDocument };
+
+function publishInitialView(publish?: (document: ProjectStateDocument) => void) {
+  return publish && ((created?: InitializedDomain) => { if (created?.initialView) publish(created.initialView); });
+}
+
 interface MutationDiagnostics {
   operation: string;
-  projectId: string;
+  projectId?: string;
   documentName?: string;
   timings?: Record<string, number>;
+}
+
+/** Only the dedicated database Worker waits for locks on behalf of its FIFO requests. */
+export interface WriterQueueContext {
+  operation?: string;
+  waitForLock(): void;
 }
 
 export class CollaborationStateDatabase {
@@ -1300,12 +1318,13 @@ export class CollaborationStateDatabase {
     },
     private readonly lease: WriterLeaseToken,
     private readonly owner: WriterOwner,
-    health: DatabaseHealth
+    health: DatabaseHealth,
+    private readonly writeQueue?: WriterQueueContext
   ) {
     this.health = health;
   }
 
-  static open(input: CollaborationStateOpenOptions): CollaborationStateDatabase {
+  static open(input: CollaborationStateOpenOptions, writeQueue?: WriterQueueContext): CollaborationStateDatabase {
     if (input.topology !== "single-host") {
       throw new CollaborationStateError(
         "UNSAFE_CONFIGURATION",
@@ -1404,16 +1423,16 @@ export class CollaborationStateDatabase {
       if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new CollaborationStateError("UNSAFE_CONFIGURATION", "Writer acquisition time must be a nonnegative safe integer");
       if (fresh) {
         if (input.writerLease) throw new CollaborationStateError("WRITER_LEASE_STALE", "Cannot attach a token to a new writer database");
-        lease = initializeOwnerDatabase(database, owner, identity, nowMs);
+        lease = initializeOwnerDatabase(database, owner, identity, nowMs, writeQueue?.waitForLock);
       } else if (input.writerLease) {
         if (input.writerLease.serviceId !== serviceId || input.writerLease.instanceId !== instanceId || input.writerLease.hostId !== hostId)
           throw new CollaborationStateError("WRITER_LEASE_STALE", "Attached connection identity does not match the writer token");
         lease = assertOwnerProtocol(database, owner, input.writerLease);
       } else {
-        lease = acquireOwnerEpoch(database, owner, identity, nowMs);
+        lease = acquireOwnerEpoch(database, owner, identity, nowMs, writeQueue?.waitForLock);
       }
       const health = CollaborationStateDatabase.verifyPragmas(database, journal);
-      return new CollaborationStateDatabase(database, normalizedOptions, lease, owner, health);
+      return new CollaborationStateDatabase(database, normalizedOptions, lease, owner, health, writeQueue);
     } catch (error) {
       try { database.close(); owner.close(); }
       catch (cleanup) { throw new AggregateError([error, cleanup], "Writer startup failed and resource cleanup was not confirmed"); }
@@ -1540,30 +1559,92 @@ export class CollaborationStateDatabase {
     }
   }
 
-  private immediate<T>(work: () => T, diagnostics?: MutationDiagnostics): T {
+  private reportLockContention(phase: string, error: unknown, diagnostics?: MutationDiagnostics): void {
+    const sqlite = error as { code?: string; errcode?: number } | null;
+    if (sqlite?.code !== "ERR_SQLITE_ERROR" || typeof sqlite.errcode !== "number" || (sqlite.errcode & 0xff) !== 5) return;
+    try {
+      let locks: Array<{ kind: string; mode: string; pid: number; start: string; end: string }> | null = null;
+      let lockCount: number | undefined;
+      if (process.platform === "linux") {
+        const { device, inode } = this.owner.binding().database, dev = BigInt(device);
+        // /proc/locks uses Linux major:minor in hexadecimal and inode in decimal.
+        const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & 0xfffff000n);
+        const minor = (dev & 0xffn) | ((dev >> 12n) & 0xffffff00n);
+        const key = `${major.toString(16).padStart(2, "0")}:${minor.toString(16).padStart(2, "0")}:${inode}`;
+        try {
+          const held = readFileSync("/proc/locks", "utf8").split("\n").filter(row => row.includes(key))
+            .map(row => row.trim().split(/\s+/)).filter(([, kind, , , , identity]) => (kind === "POSIX" || kind === "OFDLCK") && identity === key);
+          lockCount = held.length;
+          locks = held.slice(0, 16).map(([, kind, , mode, pid, , start, end]) => ({ kind, mode, pid: Number(pid), start, end }));
+        } catch { /* A restricted /proc is unknown, not an empty lock set. */ }
+      }
+      console.warn("Collaboration SQLite lock contention", { timestamp: new Date(this.options.now()).toISOString(),
+        phase, sqliteCode: sqlite.errcode, inTransaction: this.database.isTransaction, epoch: this.lease.epoch, writerPid: process.pid,
+        ...(diagnostics && { operation: diagnostics.operation }), ...(diagnostics?.projectId && { projectId: diagnostics.projectId }),
+        ...(diagnostics?.documentName && { documentName: diagnostics.documentName }),
+        visibleFileLocks: locks, visibleFileLockCount: lockCount });
+    } catch { /* Diagnostics cannot replace the SQLite error or change the writer outcome. */ }
+  }
+
+  private commitMutation(diagnostics?: MutationDiagnostics): void {
+    try { this.database.exec("COMMIT"); }
+    catch (error) {
+      this.reportLockContention("COMMIT", error, diagnostics);
+      const sqlite = error as { code?: string; errcode?: number } | null;
+      // Plain SQLITE_BUSY can leave this exact transaction open while a reader drains.
+      // Allow one more busy-timeout window; never rerun work or its publication callback.
+      if (sqlite?.code !== "ERR_SQLITE_ERROR" || sqlite.errcode !== 5 || !this.database.isTransaction) throw error;
+      this.assertLeaseHeld();
+      try { this.database.exec("COMMIT"); }
+      catch (retryError) { this.reportLockContention("COMMIT retry", retryError, diagnostics); throw retryError; }
+    }
+  }
+
+  private immediate<T>(work: () => T, diagnostics?: MutationDiagnostics, publishView?: (value: T) => void, projectId?: string): T {
     this.assertOpen();
-    this.owner.assertHeld();
+    const queue = this.writeQueue;
+    if (!diagnostics && queue?.operation) diagnostics = { operation: queue.operation, ...(projectId && { projectId }) };
+    const begin = queue || publishView ? "BEGIN EXCLUSIVE" : "BEGIN IMMEDIATE";
     const started = performance.now();
     let beganAt: number | undefined;
     let committed: boolean | null = false;
     let began = false;
     let workMs = 0, commitMs = 0;
     try {
-      this.database.exec("BEGIN IMMEDIATE"); began = true;
+      // Queued writes obtain exclusivity before running SQL or invoking a publication callback.
+      beginWriterTransaction(this.database, this.owner, begin, queue && (error => {
+        this.reportLockContention(begin, error, diagnostics);
+        queue.waitForLock();
+      }));
+      began = true;
       beganAt = performance.now();
       this.assertLeaseHeld();
       const workStarted = performance.now();
       let value: T;
-      try { value = work(); } finally { workMs = performance.now() - workStarted; }
-      this.assertLeaseHeld();
+      try {
+        value = work();
+        if (publishView) {
+          this.assertLeaseHeld();
+          const publishing = performance.now();
+          try { publishView(value); }
+          finally { if (diagnostics?.timings) diagnostics.timings.publishMs = performance.now() - publishing; }
+        }
+      } finally { workMs = performance.now() - workStarted; }
+      try { this.assertLeaseHeld(); }
+      catch (error) {
+        // A successful publication may already be visible. SQL rollback alone cannot undo it.
+        if (publishView) this.owner.fence(error);
+        throw error;
+      }
       const commitStarted = performance.now();
-      try { this.database.exec("COMMIT"); }
+      try { this.commitMutation(diagnostics); }
       catch (error) { committed = null; throw writerCommitUnconfirmed(this.owner, error); }
       finally { commitMs = performance.now() - commitStarted; }
       committed = true;
       return value;
     } catch (error) {
       if (began) this.rollbackAfterFailure();
+      else this.reportLockContention(begin, error, diagnostics);
       throw error;
     } finally {
       const durationMs = performance.now() - started;
@@ -1598,7 +1679,8 @@ export class CollaborationStateDatabase {
     projectId: string,
     expectedRevision: number | undefined,
     work: (head: HeadRow) => MutationValue<T>,
-    diagnostics?: MutationDiagnostics
+    diagnostics?: MutationDiagnostics,
+    publishView?: (value: T) => void
   ): MutationResult<T> {
     return this.immediate(() => {
       const head = this.head(projectId);
@@ -1617,7 +1699,7 @@ export class CollaborationStateDatabase {
         throw new StaleProjectRevisionError(projectId, head.revision, actual);
       }
       return { value: mutation.value, revision: head.revision + 1 };
-    }, diagnostics);
+    }, diagnostics, publishView && (result => publishView(result.value)), projectId);
   }
 
   private isoNow(): string {
@@ -1688,10 +1770,10 @@ export class CollaborationStateDatabase {
         UPDATE project_heads SET revision = 1, updated_at = ?
         WHERE project_id = ? AND revision = 0
       `).run(timestamp, projectId);
-      if (input.formalState) this.initializeProjectStateDomainInTransaction(this.head(projectId), {
-        projectId, scheduler: projectScheduler({ git: input.git, orchestration: input.formalState.checkpoint.orchestration }), ...input.formalState
-      });
-    });
+      if (input.formalState) return this.initializeProjectStateDomainInTransaction(this.head(projectId), {
+        projectId, scheduler: projectScheduler({ git: input.git, orchestration: input.formalState.checkpoint.orchestration }), checkpoint: input.formalState.checkpoint
+      }).value;
+    }, undefined, publishInitialView(input.formalState?.publishView));
     return this.projectState(projectId);
   }
 
@@ -3707,10 +3789,11 @@ export class CollaborationStateDatabase {
   }): number {
     this.assertOpen();
     if (scope) {
-      const history = this.database.prepare(`SELECT event_type, payload_json FROM project_events
+      const history = this.database.prepare(`SELECT event_type, payload_json FROM project_events repair
         WHERE project_id=? AND agent_id=? AND json_extract(payload_json,'$.groupRunId')=?
           AND json_extract(payload_json,'$.purpose')=?
           AND event_type IN ('scoped.management.mechanism_repair.requested','scoped.management.round.completed')
+          AND ${CHARGEABLE_MAIN_REPAIR}
         ORDER BY seq`).all(projectId, scope.agentId, scope.groupRunId, scope.purpose) as Row[];
       let count = 0;
       for (const row of history) {
@@ -3729,8 +3812,9 @@ export class CollaborationStateDatabase {
       }
       return count;
     }
-    const row = this.database.prepare(`SELECT count(*) AS count FROM project_events
+    const row = this.database.prepare(`SELECT count(*) AS count FROM project_events repair
       WHERE project_id = ? AND event_type = 'scoped.management.mechanism_repair.requested'
+        AND ${CHARGEABLE_MAIN_REPAIR}
         AND json_extract(payload_json, '$.repairScopeKey') = ?
         AND seq > (SELECT coalesce(max(seq), 0) FROM project_events
           WHERE project_id = ? AND event_type = 'scoped.management.round.completed'
@@ -11481,7 +11565,9 @@ export class CollaborationStateDatabase {
       const routeHasRequiredInput = input.action.tool !== "route_to_agent" ||
         Boolean(input.action.assignment?.trim()) ||
         input.tasklessRouteNodeIds?.includes(input.action.target) === true;
-      const targetValid = input.action.tool === "finish_task" || input.action.tool === "request_user"
+      const targetValid = input.action.tool === "publish_artifact"
+        ? !input.accepted && systemMain && JSON.parse(head.git_state_json).enabled === false
+        : input.action.tool === "finish_task" || input.action.tool === "request_user"
         ? true
         : input.action.tool === "complete_project"
         ? systemMain && input.canComplete && input.candidateNodeIds.includes("finish")
@@ -16748,9 +16834,10 @@ export class CollaborationStateDatabase {
   mainRouteControlRepairCount(projectId: string, nodeRunId: string): number {
     this.assertOpen();
     this.requiredNode(nodeRunId, projectId);
-    const row = this.database.prepare(`SELECT count(*) AS count FROM project_events
+    const row = this.database.prepare(`SELECT count(*) AS count FROM project_events repair
       WHERE project_id = ? AND node_run_id = ? AND agent_id = 'main'
         AND event_type = 'main.route.mechanism_repair.requested'
+        AND ${CHARGEABLE_MAIN_REPAIR}
         AND seq > (SELECT coalesce(max(seq), 0) FROM project_events
           WHERE project_id = ? AND node_run_id = ? AND agent_id = 'main'
             AND event_type = 'main.route.response.committed')`)
@@ -17695,15 +17782,16 @@ export class CollaborationStateDatabase {
    * Opening the service never registers or migrates an existing project. */
   initializeProjectStateDomain(input: { projectId: string; scheduler: ProjectStateDomain["scheduler"]; checkpoint: ProjectState;
     publishView?: (document: ProjectStateDocument) => void }): ProjectStateDomain {
-    return this.mutateProject(input.projectId, undefined, head => this.initializeProjectStateDomainInTransaction(head, input)).value;
+    return this.mutateProject(input.projectId, undefined, head => this.initializeProjectStateDomainInTransaction(head, input),
+      undefined, publishInitialView(input.publishView)).value.domain;
   }
 
   private initializeProjectStateDomainInTransaction(head: HeadRow, input: { projectId: string; scheduler: ProjectStateDomain["scheduler"];
-    checkpoint: ProjectState; publishView?: (document: ProjectStateDocument) => void }): MutationValue<ProjectStateDomain> {
+    checkpoint: ProjectState }): MutationValue<InitializedDomain> {
     const prior = this.projectStateDomain(input.projectId);
     if (prior) {
       if (prior.scheduler !== input.scheduler) throw new CollaborationStateError("IDEMPOTENCY_CONFLICT", "Project state scheduler cannot change");
-      return { changed: false, value: prior };
+      return { changed: false, value: { domain: prior } };
     }
     const state = input.checkpoint;
     const git = parseJson<ProjectGitState>(head.git_state_json, { enabled: false, status: "disabled" });
@@ -17730,8 +17818,7 @@ export class CollaborationStateDatabase {
       ts: createdAt, type: "project.state.domain.initialized", payload: { object: { kind: "project", id: input.projectId }, domain,
         executionIds: state.activeAgentExecution ? [state.activeAgentExecution.id] : [], checkpointVersion: documents.get("project.checkpoint")!.version,
         ledgerVersion: documents.get("sii.ledger")!.version, ...(state.activeAgentExecution ? { execution: state.activeAgentExecution } : {}) } });
-    input.publishView?.(documents.get("project.checkpoint")!);
-    return { changed: true, value: domain };
+    return { changed: true, value: { domain, initialView: documents.get("project.checkpoint")! } };
   }
 
   writeProjectStateDocument(projectId: string, name: ProjectStateDocumentName, value: unknown, expectedVersion: string,
@@ -17748,13 +17835,12 @@ export class CollaborationStateDatabase {
           throw new CollaborationStateError("WORKFLOW_ADJUSTMENT_CONFLICT", "Workflow authority changed during serial persistence; retry the current formal version");
         this.assertRetainedWorkflowSessionHarnesses(projectId, current.snapshot.agents, prepared.saved);
       }
-      return this.commitProjectStateDocument(head, prepared, publishView);
-    }, { operation: "project-state-document", projectId, documentName: name, timings: prepared.timings }).value;
+      return this.commitProjectStateDocument(head, prepared);
+    }, { operation: "project-state-document", projectId, documentName: name, timings: prepared.timings }, publishView).value;
   }
 
-  private writeProjectStateDocumentInTransaction(head: HeadRow, name: ProjectStateDocumentName, value: unknown, expectedVersion: string,
-    publishView?: (document: ProjectStateDocument) => void): MutationValue<ProjectStateDocument> {
-    return this.commitProjectStateDocument(head, this.prepareProjectStateDocument(String(head.project_id), name, value, expectedVersion), publishView);
+  private writeProjectStateDocumentInTransaction(head: HeadRow, name: ProjectStateDocumentName, value: unknown, expectedVersion: string): MutationValue<ProjectStateDocument> {
+    return this.commitProjectStateDocument(head, this.prepareProjectStateDocument(String(head.project_id), name, value, expectedVersion));
   }
 
   private prepareProjectStateDocument(projectId: string, name: ProjectStateDocumentName, value: unknown, expectedVersion: string) {
@@ -17808,8 +17894,7 @@ export class CollaborationStateDatabase {
     return { prior, document, saved, json, unchanged, changes, execution, previousExecution, executionIds, experimentIds, timings };
   }
 
-  private commitProjectStateDocument(head: HeadRow, prepared: ReturnType<CollaborationStateDatabase["prepareProjectStateDocument"]>,
-    publishView?: (document: ProjectStateDocument) => void): MutationValue<ProjectStateDocument> {
+  private commitProjectStateDocument(head: HeadRow, prepared: ReturnType<CollaborationStateDatabase["prepareProjectStateDocument"]>): MutationValue<ProjectStateDocument> {
     const { prior, document, saved, json, unchanged, changes, execution, previousExecution, executionIds, experimentIds, timings } = prepared;
     const { projectId, name } = document;
     // The prepared bytes are immutable, but their CAS and invocation authority
@@ -17819,7 +17904,7 @@ export class CollaborationStateDatabase {
     if (current.version !== prior.version) projectStateError("STALE_STATE_VERSION", "Authoritative project document changed", {
       projectId, name, expectedVersion: prior.version, actualVersion: current.version });
     if (name === "serial.invocation" && saved !== null) this.assertSerialStateInvocation(saved);
-    if (unchanged) { publishView?.(prior); return { changed: false, value: prior }; }
+    if (unchanged) return { changed: false, value: prior };
     const previous = prior.value as ProjectState;
     if (name === "project.checkpoint" && (saved.archivedAt && !previous.archivedAt || saved.pauseRequest && !previous.pauseRequest ||
       saved.status !== previous.status && (["completed", "cancelled", "pausing", "cancelling", "paused"].includes(saved.status) ||
@@ -17842,12 +17927,6 @@ export class CollaborationStateDatabase {
           version: document.version, changes, executionIds, experimentIds,
           ...(execution && !isDeepStrictEqual(previousExecution, execution) ? { execution } : {}) } });
     } finally { timings.auditMs = performance.now() - auditStarted; }
-    // View publication is synchronous inside the same writer fence. A failed
-    // view write rolls this mutation back; readers still use the database.
-    if (publishView) {
-      const publishStarted = performance.now();
-      try { publishView(document); } finally { timings.publishMs = performance.now() - publishStarted; }
-    }
     return { changed: true, value: document };
   }
 

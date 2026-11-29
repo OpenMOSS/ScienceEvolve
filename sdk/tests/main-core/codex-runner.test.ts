@@ -1,3 +1,4 @@
+import { codexAppServerFixture } from "./helpers/codex-app-server-fixture.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -326,6 +327,8 @@ if (process.argv[2] === "debug" && process.argv[3] === "models") {
   console.log(JSON.stringify({ models: [{ slug: "fixture-model", use_responses_lite: false, tool_mode: null }] }));
   process.exit(0);
 }
+${codexAppServerFixture}
+const prompt = await openCodexTurn("thread_api_error");
 import fs from "node:fs";
 const message = JSON.stringify({
   error: {
@@ -335,13 +338,7 @@ const message = JSON.stringify({
     type: "upstream_error"
   }
 });
-const events = [
-  { type: "thread.started", thread_id: "thread_api_error" },
-  { type: "turn.started" },
-  { type: "error", message },
-  { type: "turn.failed", error: { message } }
-];
-fs.writeSync(1, events.map((event) => JSON.stringify(event)).join("\\n") + "\\n");
+rpcNotify("turn/completed", { turn: { id: rpcTurnId, status: "failed", error: { message: message } } });
 process.exit(1);
 `,
       "utf8"
@@ -397,14 +394,10 @@ if (process.argv[2] === "debug" && process.argv[3] === "models") {
   console.log(JSON.stringify({ models: [{ slug: "fixture-model", use_responses_lite: false, tool_mode: null }] }));
   process.exit(0);
 }
+${codexAppServerFixture}
+const prompt = await openCodexTurn("thread_schema_error");
 import fsSync from "node:fs";
-const events = [
-  {type:"thread.started",thread_id:"thread_schema_error"},
-  {type:"turn.started"},
-  {type:"error",error:{code:"invalid_json_schema",message:"Invalid schema for response_format 'codex_output_schema': Missing 'compilationAssessment'"}},
-  {type:"turn.failed",error:{message:"invalid_json_schema"}}
-];
-fsSync.writeSync(1, events.map((event) => JSON.stringify(event)).join("\\n") + "\\n");
+rpcNotify("turn/completed", { turn: { id: rpcTurnId, status: "failed", error: { message: "invalid_json_schema" } } });
 process.exit(1);
 `,
       "utf8"
@@ -477,9 +470,10 @@ if (process.argv[2] === "debug" && process.argv[3] === "models") {
   console.log(JSON.stringify({ models: [{ slug: "fixture-model", use_responses_lite: false, tool_mode: null }] }));
   process.exit(0);
 }
+${codexAppServerFixture}
+const prompt = await openCodexTurn("thread_fake");
 import fs from "node:fs";
 const args = process.argv.slice(2);
-const prompt = fs.readFileSync(0, "utf8");
 fs.writeFileSync(${JSON.stringify(credentialCapturePath)}, JSON.stringify({
   host: process.env.MOSS_API_KEY ?? null,
   route: process.env.SCIENCEEVOLVE_GATEWAY_API_KEY ?? null,
@@ -490,6 +484,7 @@ fs.writeFileSync(${JSON.stringify(credentialCapturePath)}, JSON.stringify({
 const summary = JSON.stringify({
   args,
   secretVisible: Boolean(process.env.SCIENCEEVOLVE_TEST_SECRET),
+  ephemeral: rpcOpen.params.ephemeral,
   promptClosed: prompt.includes("inbox"),
   home: process.env.HOME,
   codexHome: process.env.CODEX_HOME,
@@ -505,17 +500,15 @@ const result = {
   markdown: ${JSON.stringify(WORKER_MARKDOWN)},
   recommendation: "Continue through main."
 };
-const events = [
-  {type:"thread.started",thread_id:"thread_fake"},
-  {type:"turn.started"},
-  {type:"item.completed",item:{type:"reasoning",text:JSON.stringify({access_token:"nested-runner-secret",detail:"x".repeat(25000)})}},
-  {type:"item.completed",item:{id:"item_progress",type:"agent_message",text:JSON.stringify({summary:"正在核验实验输入。",markdown:${JSON.stringify(WORKER_MARKDOWN)},recommendation:""})}},
-  {type:"item.started",item:{id:"item_tool",type:"command_execution",command:"npm test",status:"in_progress"}},
-  {type:"item.completed",item:{id:"item_tool",type:"command_execution",command:"npm test",status:"completed"}},
-  {type:"item.completed",item:{type:"agent_message",text:JSON.stringify(result)}},
-  {type:"turn.completed",usage:{input_tokens:10,output_tokens:5}}
-];
-fs.writeSync(1, events.map((event) => JSON.stringify(event)).join("\\n") + "\\n");
+rpcNotify("item/completed", { item: { type: "reasoning", text: JSON.stringify({access_token:"nested-runner-secret",detail:"x".repeat(25000)}) } });
+rpcNotify("item/completed", { item: { id: "item_progress", type: "agentMessage", text: JSON.stringify({summary:"正在核验实验输入。",markdown:${JSON.stringify(WORKER_MARKDOWN)},recommendation:""}) } });
+rpcNotify("item/started", { item: { id: "item_tool", type: "commandExecution", command: "npm test" } });
+await completeCodexTurn([
+  { id: "item_tool", type: "commandExecution", command: "npm test", status: "completed" }
+], undefined, [{ id: "answer", type: "agentMessage", text: JSON.stringify(result) }], [{
+  method: "thread/tokenUsage/updated", params: { tokenUsage: Object.fromEntries(["total", "last"].map(key =>
+    [key, { totalTokens: 15, inputTokens: 10, cachedInputTokens: 2, outputTokens: 5, reasoningOutputTokens: 0 }])) }
+}]);
 await new Promise((resolve) => setTimeout(resolve, 20));
 fs.writeSync(2, "api_key=runner-super-secret-token\\n");
 `,
@@ -629,6 +622,7 @@ fs.writeSync(2, "api_key=runner-super-secret-token\\n");
     const summary = JSON.parse(summaryPayload.summary) as {
       args: string[];
       secretVisible: boolean;
+      ephemeral: boolean;
       promptClosed: boolean;
       home: string;
       codexHome: string;
@@ -665,12 +659,11 @@ fs.writeSync(2, "api_key=runner-super-secret-token\\n");
     expect(summary.projectRoot).toBe(projectPath);
     expect(summary.roleWorkspace).toBe(workspace);
     expect(summary.args).toContain("--strict-config");
-    expect(summary.args).toContain("--ephemeral");
+    expect(summary.ephemeral).toBe(true);
     const goalsFlag = summary.args.indexOf("goals");
     expect(goalsFlag).toBe(-1);
     expect(summary.args).toContain("skip_host_skill_discovery");
-    expect(summary.args).toContain("--ignore-user-config");
-    expect(summary.args).toContain("--ignore-rules");
+    expect(summary.args.slice(-3)).toEqual(["app-server", "--listen", "stdio://"]);
     expect(summary.args).not.toContain('windows.sandbox="elevated"');
     expect(summary.args.join(" ")).not.toContain("--disable multi_agent");
     expect(summary.args).toContain("skills.include_instructions=false");
@@ -679,7 +672,7 @@ fs.writeSync(2, "api_key=runner-super-secret-token\\n");
     );
     expect(summary.args).not.toContain("shell_tool");
     expect(summary.args.slice(summary.args.indexOf("-s"), summary.args.indexOf("-s") + 2)).toEqual(["-s", "danger-full-access"]);
-    expect(summary.args).toContain("--search");
+    expect(summary.args).toContain('web_search="live"');
     expect(summary.args.join(" ")).not.toContain("model_reasoning_effort");
     expect(summary.args).toContain('service_tier="fast"');
     const serializedArgs = summary.args.join(" ");
@@ -789,7 +782,9 @@ fs.writeSync(2, "api_key=runner-super-secret-token\\n");
       path.join(runtime, "codex-events.jsonl"),
       "utf8"
     );
-    expect(rawTrace).toContain("turn.completed");
+    expect(rawTrace.split("\n").filter(Boolean).map(line => JSON.parse(line))).toContainEqual({
+      type: "turn.completed", usage: { total_tokens: 15, input_tokens: 10, cached_input_tokens: 2, output_tokens: 5 }
+    });
     expect(rawTrace).not.toContain("x".repeat(25_000));
     expect(rawTrace).toContain('"type":"reasoning","redacted":true');
     expect(rawTrace).not.toContain("nested-runner-secret");
@@ -1034,24 +1029,19 @@ if (process.argv[2] === "debug" && process.argv[3] === "models") {
   console.log(JSON.stringify({ models: [{ slug: "fixture-model", use_responses_lite: false, tool_mode: null }] }));
   process.exit(0);
 }
+${codexAppServerFixture}
+const prompt = await openCodexTurn("thread_project_main");
 import fs from "node:fs";
 const args = process.argv.slice(2);
-for await (const _chunk of process.stdin) {}
 const result = {
-  assessment: JSON.stringify({args}),
+  assessment: JSON.stringify({args, threadMethod: rpcOpen.method, threadParams: rpcOpen.params}),
   nextAgent: "execution",
   message: "Run the next evidence-producing experiment.",
   rationale: "The project still needs experimental evidence.",
   successCriteria: ["Record a reproducible result."],
   display: null
 };
-const events = [
-  {type:"thread.started",thread_id:"thread_project_main"},
-  {type:"turn.started"},
-  {type:"item.completed",item:{type:"agent_message",text:JSON.stringify(result)}},
-  {type:"turn.completed",usage:{input_tokens:10,output_tokens:5}}
-];
-fs.writeSync(1, events.map((event) => JSON.stringify(event)).join("\\n") + "\\n");
+await completeCodexTurn([{ id: "answer", type: "agentMessage", text: JSON.stringify(result) }], { input_tokens: 10, output_tokens: 5 });
 await new Promise((resolve) => setTimeout(resolve, 20));
 `,
       "utf8"
@@ -1104,12 +1094,10 @@ await new Promise((resolve) => setTimeout(resolve, 20));
     expect(firstArgs).not.toContain("--ephemeral");
     expect(firstArgs).not.toContain("goals");
     expect(firstArgs).not.toContain("shell_tool");
-    expect(firstArgs).toContain("--search");
+    expect(firstArgs).toContain('web_search="live"');
     expect(firstArgs.find((arg) => arg.startsWith("mcp_servers="))).toContain('"openfars-web"');
     expect(firstArgs).not.toContain('windows.sandbox="elevated"');
-    expect(firstArgs[firstArgs.indexOf("exec") + 1]).toBe(
-      "--ignore-user-config"
-    );
+    expect(JSON.parse(JSON.parse(first.handoff!).assessment)).toMatchObject({ threadMethod: "thread/start", threadParams: { ephemeral: false } });
 
     const second = await runner.run(
       {
@@ -1134,11 +1122,7 @@ await new Promise((resolve) => setTimeout(resolve, 20));
       new AbortController().signal
     );
     const secondArgs = JSON.parse(JSON.parse(second.handoff!).assessment).args as string[];
-    expect(secondArgs.slice(secondArgs.indexOf("exec"), secondArgs.indexOf("exec") + 2)).toEqual([
-      "exec",
-      "resume"
-    ]);
-    expect(secondArgs).toContain("thread_project_main");
+    expect(JSON.parse(JSON.parse(second.handoff!).assessment)).toMatchObject({ threadMethod: "thread/resume", threadParams: { threadId: "thread_project_main" } });
     expect(secondArgs).not.toContain("--ephemeral");
     expect(secondArgs).not.toContain("goals");
     expect(secondArgs).not.toContain("--color");
@@ -1231,10 +1215,11 @@ if (process.argv[2] === "debug" && process.argv[3] === "models") {
   console.log(JSON.stringify({ models: [{ slug: "fixture-model", use_responses_lite: false, tool_mode: null }] }));
   process.exit(0);
 }
+${codexAppServerFixture}
+const prompt = await openCodexTurn("thread_inspire");
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync, writeSync } from "node:fs";
 import path from "node:path";
-for await (const _chunk of process.stdin) {}
 const inspireHome = path.join(process.env.HOME, ".inspire");
 const currentPath = path.join(inspireHome, "current");
 const accountAlias = existsSync(currentPath) ? readFileSync(currentPath, "utf8").trim() : null;
@@ -1283,13 +1268,7 @@ const result = {
   markdown: ${JSON.stringify(EXECUTION_MARKDOWN)},
   recommendation: "Continue through main."
 };
-const events = [
-  {type:"thread.started",thread_id:"thread_inspire"},
-  {type:"turn.started"},
-  {type:"item.completed",item:{type:"agent_message",text:JSON.stringify(result)}},
-  {type:"turn.completed",usage:{input_tokens:1,output_tokens:1}}
-];
-writeSync(1, events.map((event) => JSON.stringify(event)).join("\\n") + "\\n");
+await completeCodexTurn([{ id: "answer", type: "agentMessage", text: JSON.stringify(result) }], { input_tokens: 10, output_tokens: 5 });
 await new Promise((resolve) => setTimeout(resolve, 20));
 `,
       "utf8"
@@ -1424,7 +1403,7 @@ await new Promise((resolve) => setTimeout(resolve, 20));
       "sandbox_workspace_write.network_access=true"
     );
     expect(summary.args).not.toContain("shell_tool");
-    expect(summary.args).toContain("--search");
+    expect(summary.args).toContain('web_search="live"');
     expect(summary.inspireWorkspaceRoot).toBe(root);
     expect(summary.projectRoot).toBe(projectPath);
     expect(summary.roleWorkspace).toBe(workspace);
@@ -1549,7 +1528,8 @@ if (process.argv[2] === "debug" && process.argv[3] === "models") {
   console.log(JSON.stringify({ models: [{ slug: "fixture-model", use_responses_lite: false, tool_mode: null }] }));
   process.exit(0);
 }
-for await (const _chunk of process.stdin) {}
+${codexAppServerFixture}
+const prompt = await openCodexTurn("thread_orphan");
 console.error("orphan-ready");
 setInterval(() => {}, 1000);
 `,
@@ -1652,6 +1632,8 @@ if (process.argv[2] === "debug" && process.argv[3] === "models") {
   console.log(JSON.stringify({ models: [{ slug: "fixture-model", use_responses_lite: false, tool_mode: null }] }));
   process.exit(0);
 }
+${codexAppServerFixture}
+const prompt = await openCodexTurn("thread_natural");
 import fs from "node:fs";
 const context = JSON.parse(process.env.SCIENCEEVOLVE_CONTROL_CONTEXT);
 fs.writeFileSync(context.stagingPath, JSON.stringify([{
@@ -1675,12 +1657,8 @@ fs.writeFileSync(context.stagingPath + ".args", JSON.stringify({
   forwardsControlCapability: mcpConfig.includes("SCIENCEEVOLVE_CONTROL_CAPABILITY"),
   capabilityInArgs: args.some((arg) => arg.includes(process.env.SCIENCEEVOLVE_CONTROL_CAPABILITY))
 }));
-const events = [
-  {type:"thread.started",thread_id:"thread_natural"},
-  {type:"item.completed",item:{type:"agent_message",text:message}},
-  {type:"turn.completed",usage:{input_tokens:2,output_tokens:3}}
-];
-fs.writeSync(1, events.map((event) => JSON.stringify(event)).join("\\n") + "\\n");
+await completeCodexTurn([{ id: "answer", type: "agentMessage", text: message }], { input_tokens: 10, output_tokens: 5 });
+
 `,
       "utf8"
     );
@@ -1745,7 +1723,7 @@ fs.writeSync(1, events.map((event) => JSON.stringify(event)).join("\\n") + "\\n"
     temporaryRoots.push(root);
     const executable = path.join(root, "codex.mjs");
     const captured = path.join(root, "mcp-config.txt");
-    await fs.writeFile(executable, `#!/usr/bin/env node\nimport fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(captured)}, process.argv.find(a=>a.startsWith('mcp_servers=')));\nconsole.log(JSON.stringify({type:'thread.started',thread_id:'sii-policy-thread'}));\nconsole.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'Policy fixture finished.'}}));\nconsole.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}}));\n`, { mode: 0o700 });
+    await fs.writeFile(executable, `#!/usr/bin/env node\nimport fs from 'node:fs';\n${codexAppServerFixture}\nawait openCodexTurn("sii-policy-thread");\nfs.writeFileSync(${JSON.stringify(captured)}, process.argv.find(a=>a.startsWith('mcp_servers=')));\nawait completeCodexTurn([{id:"answer", type:"agentMessage",text:"Policy fixture finished."}]);\n`, { mode: 0o700 });
     const project = testProject();
     const url = "http://127.0.0.1:49111/sii/trusted-test";
     project.agents.idea!.mcpServers = [{ name: "scienceevolve-sii", url }];
@@ -1771,8 +1749,9 @@ if (process.argv[2] === "debug" && process.argv[3] === "models") {
   console.log(JSON.stringify({ models: [{ slug: "fixture-model", use_responses_lite: false, tool_mode: null }] }));
   process.exit(0);
 }
+${codexAppServerFixture}
+const prompt = await openCodexTurn("thread_terminal");
 import fs from "node:fs";
-const prompt = fs.readFileSync(0, "utf8");
 const context = JSON.parse(process.env.SCIENCEEVOLVE_CONTROL_CONTEXT);
 const inboxMatch = prompt.includes("本轮直接消息：");
 const inbox = prompt;
@@ -1797,12 +1776,8 @@ fs.writeFileSync(context.stagingPath + ".prompt", JSON.stringify({
   noSocketFallback: !prompt.includes("socket.socket"),
   capabilityValueInPrompt: prompt.includes(process.env.SCIENCEEVOLVE_CONTROL_CAPABILITY)
 }));
-const events = [
-  {type:"thread.started",thread_id:"thread_terminal"},
-  {type:"item.completed",item:{type:"agent_message",text:"Project completion committed."}},
-  {type:"turn.completed",usage:{input_tokens:2,output_tokens:3}}
-];
-fs.writeSync(1, events.map((event) => JSON.stringify(event)).join("\\n") + "\\n");
+await completeCodexTurn([{ id: "answer", type: "agentMessage", text: "Project completion committed." }], { input_tokens: 10, output_tokens: 5 });
+
 `,
       "utf8"
     );
@@ -1895,6 +1870,7 @@ function createTestCodexRunner(
         adapterVersion: "1",
         generation: request.project.agentSessionMeta?.[request.agent]?.generation ?? 0,
         nativeId: request.resumeThreadId ?? request.invocationId,
+        ...(request.resumeThreadId ? { resumedAt: "2026-09-16T01:00:00.000Z" } : {}),
         durable,
         createdAt: "2026-09-16T00:00:00.000Z"
       };

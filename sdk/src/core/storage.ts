@@ -653,6 +653,9 @@ ${rolePrompts ? `## Role prompts\n\n${rolePrompts}\n` : ""}
 
   async loadState(projectId: string): Promise<ProjectState> {
     const value = await this.readStateSnapshot(projectId);
+    if (isRecord(value) && isRecord(value.orchestration) && value.orchestration.schemaVersion !== 3) {
+      throw new Error(`Project ${projectId} requires offline Workflow v3 migration`);
+    }
     if (!isCurrentMainProjectState(value)) {
       throw new IncompatibleProjectStateError(projectId);
     }
@@ -3391,7 +3394,7 @@ export class IncompatibleProjectStateError extends Error {
   }
 }
 
-function isCurrentMainProjectState(value: unknown): value is ProjectState {
+export function isCurrentMainProjectState(value: unknown): value is ProjectState {
   if (!isRecord(value)) return false;
   const orchestration = value.orchestration;
   const configs = value.agents;
@@ -3434,87 +3437,13 @@ function isCurrentMainProjectState(value: unknown): value is ProjectState {
   const configuredNames = new Set(names);
   if (configuredNames.size !== names.length) return false;
 
-  const scoped = orchestration.schemaVersion === 3;
-  let scopedOuterNames: string[] | undefined;
-  if (scoped) {
-    if (!isRecord(value.git) || typeof value.git.enabled !== "boolean") return false;
-    try {
-      scopedOuterNames = workflowOuterNodeIds(normalizeAgentOrchestrationTemplate(orchestration));
-    } catch {
-      return false;
-    }
-  }
-
-  const rawCollaborations = orchestration.collaborations;
-  if (
-    (orchestration.schemaVersion !== undefined && orchestration.schemaVersion !== 2 && !scoped) ||
-    ((orchestration.schemaVersion === 2 || scoped) && !Array.isArray(rawCollaborations)) ||
-    (rawCollaborations !== undefined && !Array.isArray(rawCollaborations))
-  ) {
+  if (orchestration.schemaVersion !== 3 || !isRecord(value.git) || typeof value.git.enabled !== "boolean") return false;
+  let children: string[];
+  try {
+    children = workflowOuterNodeIds(normalizeAgentOrchestrationTemplate(orchestration)).filter(id => id !== "main");
+  } catch {
     return false;
   }
-  const collaborations = Array.isArray(rawCollaborations)
-    ? rawCollaborations
-    : [];
-  // Versioned groups must never reinterpret an unversioned historical state.
-  if (collaborations.length > 0 && orchestration.schemaVersion !== 2 && !scoped) {
-    return false;
-  }
-  const groupIds = new Set<string>();
-  for (const group of collaborations) {
-    if (
-      !isRecord(group) ||
-      typeof group.id !== "string" ||
-      group.id.length === 0 ||
-      typeof group.displayName !== "string" ||
-      group.displayName.trim().length === 0 ||
-      (group.renamePolicy !== "editable" && group.renamePolicy !== "locked") ||
-      !Array.isArray(group.memberAgentIds) ||
-      groupIds.has(group.id) ||
-      configuredNames.has(group.id)
-    ) {
-      return false;
-    }
-    groupIds.add(group.id);
-  }
-
-  const groupByMember = new Map<string, string>();
-  for (const group of collaborations) {
-    const members = (group as Record<string, unknown>).memberAgentIds as unknown[];
-    const localMembers = new Set<string>();
-    for (const member of members) {
-      if (
-        typeof member !== "string" ||
-        member === "main" ||
-        groupIds.has(member) ||
-        !configuredNames.has(member) ||
-        localMembers.has(member) ||
-        (!scoped && groupByMember.has(member))
-      ) {
-        return false;
-      }
-      localMembers.add(member);
-      groupByMember.set(member, (group as Record<string, unknown>).id as string);
-    }
-    if (!scoped && localMembers.size < 2) return false;
-  }
-
-  const emittedGroups = new Set<string>();
-  const children: string[] = scopedOuterNames?.filter((name) => name !== "main") ?? [];
-  for (const name of names) {
-    if (scoped) break;
-    if (name === "main") continue;
-    const groupId = groupByMember.get(name);
-    if (groupId) {
-      if (!emittedGroups.has(groupId)) {
-        emittedGroups.add(groupId);
-        children.push(groupId);
-      }
-    } else {
-      children.push(name);
-    }
-  }
-  if (!scoped && emittedGroups.size !== groupIds.size) return false;
   const outerNames = new Set(["main", ...children]);
 
   if (value.archivedAgentSessions !== undefined && !validArchivedWorkflowAgentSessions(value.archivedAgentSessions)) return false;
@@ -3583,7 +3512,7 @@ function isCurrentMainProjectState(value: unknown): value is ProjectState {
     return false;
   }
 
-  if (collaborations.length > 0) {
+  {
     if (
       !isRecord(orchestration.input) ||
       typeof orchestration.input.target !== "string" ||
@@ -3600,11 +3529,7 @@ function isCurrentMainProjectState(value: unknown): value is ProjectState {
   }
 
   for (const [source, routes] of Object.entries(orchestration.routes)) {
-    if (
-      collaborations.length > 0 || scoped
-        ? !outerNames.has(source)
-        : !configuredNames.has(source)
-    ) {
+    if (!outerNames.has(source)) {
       return false;
     }
     if (!Array.isArray(routes)) return false;
@@ -3617,7 +3542,6 @@ function isCurrentMainProjectState(value: unknown): value is ProjectState {
         return false;
       }
       if (
-        collaborations.length > 0 &&
         edge.target !== "finish" &&
         !outerNames.has(edge.target)
       ) {

@@ -100,7 +100,7 @@ try {
 } finally { await sdk.close(); }
 ```
 
-- validateMainWorkflowConfig uses main validation. Git-on v2 normalizes to v3; v3/Git-off and Git-off groups are rejected, without fallback. Outer preset schemaVersion: 2 differs from orchestration.schemaVersion: 3.
+- Creation normalizes workflows to v3. Both Git modes support groups. Git controls workspace and PR delivery. Preset envelopes retain schemaVersion 2.
 - Prompts, Skills/MCP, and scoped graphs follow main. Unknown SDK-only fields error rather than disappear. Relative Skills resolve from JSON location; in-memory inputs require absolute baseDir.
 - JSON contains no gatewayId, gatewaySnapshot, gatewaySource, or key. gatewayBindings.agents overrides the defaultGatewayId per Agent; reasoning remains gatewayReasoningOption.
 - harnesses() is asynchronous. Paths accept absolute native executables/JS CLIs, with packaged pi. Old executable+args is not falsely accepted after dropping args.
@@ -161,9 +161,7 @@ Four Harnesses support API-key env/profile import through read-only native reade
 
 Import edits no native config/auth, runs no shell helper/probe, and fabricates no successful record. It saves keys to private dataDir, without live binding or OAuth-only import. Native ordinary/resident routes use separate profile aliases, not auth.tokens extraction.
 
-Main already supports Git-off v2 batch Loops and capability-bound Evolver. Actual SQLite/kernel tests covered two-batch golden call order/counters/events, pause/reopen without replaying committed iterations, Main/Worker prompt and batch-size updates, session refresh, reopen after completion, and rejection of locked permissions without partial commit. Disabled Evolver exposes no authority. No old Loop engine was copied or exact gateway probing weakened. Test Agents/upstreams/package smoke are deterministic doubles, not real-model acceptance.
-
-Examples were explicitly migrated to Git-off/v2/empty collaborations, dropping old gatewaySource/reasoningEffort while preserving roles/models/Harnesses/instructions/routes/Loops/completion. Reasoning must be deployed and tested through actual modelReasoning/options or trusted native profiles; do not invent IDs. This does not migrate user-owned old files or turn Git-on v3 groups into in-place execution. Default is main; old state still needs its original release.
+The loader converts flat example configurations to v3 before starting the project. Git-off projects use the workspace delivery path. Git-enabled projects use worktrees and pull requests. Existing project checkpoints require [offline workflow migration](workflow-v3-migration.md).
 
 ## Local validation scope
 

@@ -10,14 +10,14 @@ const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true }))); });
 const session: SessionRef = { schemaVersion: 1, harnessId: "codex", nativeId: "01a1220c-aaa6-78c1-b64b-de7b3ef8b27f",
   adapterVersion: "1", generation: 1, durable: true, createdAt: "2026-10-09T19:03:37.899Z" };
-async function fixture() {
+async function fixture(source = "exec") {
   const projectPath = await fs.mkdtemp(path.join(os.tmpdir(), "codex-input-history-")); roots.push(projectPath);
   const workspacePath = path.join(projectPath, "workspaces"); await fs.mkdir(workspacePath);
   const home = codexNativeSessionHome(projectPath, "experimenter");
   const directory = path.join(home, "sessions", "2026", "10", "09"); await fs.mkdir(directory, { recursive: true });
   const file = path.join(directory, `rollout-2026-10-09T19-03-37-${session.nativeId}.jsonl`);
   const notification = "SII system notification (actual-result-batch). " + "complete-known-result-".repeat(2200);
-  const meta = { timestamp: session.createdAt, type: "session_meta", payload: { id: session.nativeId, cwd: workspacePath, source: "exec" } };
+  const meta = { timestamp: session.createdAt, type: "session_meta", payload: { id: session.nativeId, cwd: workspacePath, source } };
   const user = { timestamp: "2026-10-09T19:03:38.899Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: `Original instruction\n${notification}\nOriginal task` }] } };
   const write = async (rows: unknown[] = [meta, user], finalNewline = true) => fs.writeFile(file, rows.map(row => JSON.stringify(row)).join("\n") + (finalNewline ? "\n" : ""));
   await write();
@@ -25,8 +25,8 @@ async function fixture() {
     input: { projectPath, workspacePath, agentId: "experimenter", session, notification } };
 }
 
-it("reads the complete exact native user row and records its real byte offset and digest without writing the rollout", async () => {
-  const f = await fixture(); const bytes = await fs.readFile(f.file);
+it.each(["exec", "vscode"])("reads the exact user row, byte offset and digest from a %s rollout without writing it", async source => {
+  const f = await fixture(source); const bytes = await fs.readFile(f.file);
   const proof = await readCodexNativeNotification(f.input);
   expect(proof).toEqual({ session, history: { relativePath: path.relative(f.home, f.file), byteOffset: Buffer.byteLength(JSON.stringify(f.meta) + "\n"),
     sha256: createHash("sha256").update(JSON.stringify(f.user)).digest("hex"), nativeTimestamp: f.user.timestamp } });

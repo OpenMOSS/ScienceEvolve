@@ -24,7 +24,6 @@ import { isDeepStrictEqual } from "node:util";
 import { isTerminalPushObservationScope } from "../internal/terminal-push-observation.js";
 import { isTerminalPushCoordinationScope } from "../internal/terminal-push-coordination.js";
 import { assertWorktreeClosingRequest } from "../internal/worktree-closing.js";
-import { collaborationSessionKey } from "../internal/shared/collaboration-session-key.js";
 import { CONTROL_DRAIN_TIMEOUT_MS, controlRequestTimeoutMs } from "../control-request-lifetime.js";
 import { redactTrace } from "../utils.js";
 import type { SiiMcpBinding } from "../sii-experiments.js";
@@ -536,6 +535,8 @@ class FacadeResidentHandle implements HarnessRuntimeResidentHandle {
       let notification = this.#broker.siiEnabled ? await this.#broker.waitForExperiments(undefined) : undefined;
       let experimentNotice = Boolean(notification);
       let round = 0;
+      let inputId = input.inputId;
+      let actionsBeforeReminder: ControlActionEnvelope[] | undefined;
       for (;;) {
         this.#assertOpen();
         while ((await this.#runtime.probeResident(this.#nextAuthority())).state === "paused") {
@@ -544,16 +545,28 @@ class FacadeResidentHandle implements HarnessRuntimeResidentHandle {
           this.#assertOpen();
         }
         if (notification && experimentNotice) await this.#broker.beginExperimentResume();
-        const current = { ...input, inputId: `${input.inputId}${round ? `:sii:${round}` : ""}`, prompt: notification ?? input.prompt,
+        const current = { ...input, inputId, prompt: notification ?? input.prompt,
           ...(notification ? { nativeNotice: notification } : {}) };
         const result = await this.#submitWithRecovery(current);
         notification = this.#broker.siiEnabled ? await this.#broker.waitForExperiments(result.handoff) : undefined;
         experimentNotice = Boolean(notification);
         if (!notification) {
+          if (!result.handoff?.trim() && !actionsBeforeReminder) {
+            actionsBeforeReminder = result.controlActions ?? [];
+            inputId = `${input.inputId}:handoff-reminder`;
+            notification = "上一轮交接正文为空。请根据本轮已有结果补充一句交接说明，无需重复已执行的操作。";
+            continue;
+          }
           await this.#broker.remindExperimentState();
-          await this.#broker.clearExperimentWait(); return result;
+          await this.#broker.clearExperimentWait();
+          const retained = actionsBeforeReminder;
+          if (!retained?.length) return result;
+          const newActions = (result.controlActions ?? []).filter(action => !retained.some(
+            prior => prior.invocationId === action.invocationId && prior.callId === action.callId));
+          return { ...result, controlActions: [...retained, ...newActions] };
         }
         round += 1;
+        inputId = `${input.inputId}:sii:${round}`;
       }
     } finally { this.#logicalSubmit = false; }
   }
@@ -1991,7 +2004,7 @@ function assertOpenInputAuthority(input: HarnessRuntimeResidentOpenInput): void 
   }
   const coordinatorScope = input.controlScope?.role === "receipt-coordinator" ? input.controlScope : undefined;
   if (coordination !== undefined || coordinatorScope !== undefined) {
-    const sessionKey = collaborationSessionKey(input.request.agent, context, input.request.project.orchestration.schemaVersion === 3);
+    const sessionKey = input.request.agent;
     if (!isTerminalPushCoordinationScope(coordination) ||
       !isDeepStrictEqual(coordination, coordinatorScope?.terminalPushCoordination) ||
       coordination.coordinatorEpoch !== coordinatorScope?.coordinatorEpoch ||

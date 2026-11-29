@@ -1,9 +1,12 @@
+import { codexAppServerFixture } from "./helpers/codex-app-server-fixture.js";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CollaborationStateDatabase } from "../../src/core/collaboration-state/store.js";
 import { cloneAgentOrchestrationTemplate } from "../../src/core/agent-orchestration.js";
+import { operationPayloadHash } from "../../src/core/collaboration-git/operation.js";
+import { workflowAdjustmentChanges } from "../../src/core/workflow-adjustments.js";
 import { mergeAgentConfigs } from "../../src/core/validation.js";
 import { HarnessRuntimeFacade } from "../../src/core/harness-runtime/runtime.js";
 import type { AgentRunRequest, ProjectState } from "../../src/core/types.js";
@@ -37,7 +40,7 @@ if (harness === "codex" && args[0] === "debug" && args[1] === "models") {
   process.exit(0);
 }
 const emit = value => process.stdout.write(JSON.stringify(value) + "\\n");
-const capture = prompt => {
+const capture = (prompt, open) => {
   const workflowUpdates = [];
   for (const line of prompt.split("\\n").filter(line => line.startsWith("Context index: "))) {
     const index = JSON.parse(fs.readFileSync(line.slice("Context index: ".length), "utf8"));
@@ -46,7 +49,7 @@ const capture = prompt => {
     const list = JSON.parse(fs.readFileSync(path.join(index.baseDirectory, source.list.path), "utf8"));
     for (const entry of list.entries) workflowUpdates.push(JSON.parse(fs.readFileSync(path.join(list.baseDirectory, entry.detail.path), "utf8")));
   }
-  fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ prompt, args, workflowUpdates }));
+  fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ prompt, args, open, workflowUpdates }));
 };
 if (args.includes("--help") || args.includes("--version")) { console.log("Controlled native fixture 1.0"); process.exit(0); }
 if (harness === "dsh") {
@@ -78,25 +81,26 @@ if (harness === "dsh") {
       emit({ jsonrpc: "2.0", method: "session.status", params: { sessionId, status: "idle" } });
     }
   });
+ } else if (harness === "codex") {
+  ${codexAppServerFixture}
+  const prompt = await openCodexTurn("e7994308-34ed-4e5a-9319-8261cbd0744c");
+  capture(prompt, rpcOpen);
+  const handoff = rpcOpen.method === "thread/start" && initialCodexHandoff !== null ? initialCodexHandoff : "Original native handoff.";
+  await completeCodexTurn([
+    ...(echo ? [{ id: "original-user-input", type: "userMessage", content: [{ type: "text", text: prompt }] }] : []),
+    { id: "progress", type: "agentMessage", phase: "commentary", text: "Checking the original request." },
+    ...(handoff ? [{ id: "original-answer", type: "agentMessage", phase: "final_answer", text: handoff }] : [])
+  ]);
 } else {
-  process.stdin.setEncoding("utf8");
-  let wire = ""; for await (const chunk of process.stdin) wire += chunk;
-  const prompt = wire;
-  capture(prompt);
-  if (harness === "codex") {
-    emit({ type: "thread.started", thread_id: "e7994308-34ed-4e5a-9319-8261cbd0744c" });
-    if (echo) emit({ type: "item.completed", item: { id: "original-user-input", type: "user_message", content: [{ type: "text", text: prompt }] } });
-    const handoff = !args.includes("resume") && initialCodexHandoff !== null ? initialCodexHandoff : "Original native handoff.";
-    emit({ type: "item.completed", item: { id: "original-answer", type: "agent_message", text: handoff } });
-    emit({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 3 } });
-  } else {
+    process.stdin.setEncoding("utf8");
+    let prompt = ""; for await (const chunk of process.stdin) prompt += chunk;
+    capture(prompt);
     const file = args[args.indexOf("--session") + 1];
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: "original-pi-session", timestamp: new Date().toISOString(), cwd: process.cwd() }) + "\\n");
     emit({ type: "session", id: "original-pi-session" });
     if (echo) emit({ type: "message_end", message: { role: "user", content: [{ type: "text", text: prompt }] } });
     emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Original native handoff." }] } });
-  }
 }
 `, { mode: 0o700 });
   return { executable, capture };
@@ -109,7 +113,10 @@ async function fixture(harness: Harness, large = false, echo = true, initialCode
     runtimePath = join(projectPath, "runtime", invocationId), inboxPath = join(projectPath, "messages", `0001_${invocationId}_to_main.md`);
   await Promise.all([mkdir(workspacePath, { recursive: true }), mkdir(runtimePath, { recursive: true }), mkdir(join(projectPath, "messages"), { recursive: true })]);
   await Promise.all([writeFile(inboxPath, "Original Main assignment.\n"), writeFile(join(workspacePath, "Memory.md"), "Original persistent memory.\n")]);
-  const orchestration = cloneAgentOrchestrationTemplate(), agents = mergeAgentConfigs(undefined, orchestration);
+  const orchestration = cloneAgentOrchestrationTemplate();
+  orchestration.schemaVersion = 2;
+  delete orchestration.scopedWorkflow;
+  const agents = mergeAgentConfigs(undefined, orchestration);
   const database = CollaborationStateDatabase.open({ databasePath: join(root, "state.sqlite"), serviceId: "serial-native-test", hostId: "test", topology: "single-host" }); databases.push(database);
   database.createProject({ projectId, workflowRevision: 1, workflowSnapshot: orchestration, workerCapacity: 1, git: { enabled: false, status: "disabled" } });
   database.initializeScopedConfiguration(projectId, { agents, skillDefinitions: {}, mcpDefinitions: {} }); database.initializeSerialWorkflowJournal(projectId);
@@ -117,11 +124,17 @@ async function fixture(harness: Harness, large = false, echo = true, initialCode
   for (let index = 0; index < (large ? 8 : 1); index++) {
     const current = database.workflowAdjustmentCurrent(projectId), proposal = structuredClone(current.snapshot), requestId = `original-change-${index}`;
     proposal.agents.idea.instructions = `Original role update ${index}`;
-    database.submitUserWorkflowAdjustment({ projectId, requestId, base: current.version, proposal,
-      explanation: large ? `原始说明${index}` + "界\\\"\n".repeat(4990) : "Original explanation" });
-    const prepared = database.prepareSerialWorkflowAdjustmentPublication(projectId, requestId);
-    if (!prepared.ready) throw new Error("Controlled original configuration must be ready");
-    database.publishSerialWorkflowAdjustment(projectId, requestId, prepared.validationToken, { sessions: { agents }, waitingReason: () => undefined });
+    // Replay a submission already accepted by the historical serial scheduler.
+    const explanation = large ? `原始说明${index}` + "界\\\"\n".repeat(4990) : "Original explanation";
+    const submission = { projectId, requestId, base: current.version, baseSnapshot: current.snapshot,
+      source: { kind: "user" }, submittedAt: new Date().toISOString(), proposal, explanation,
+      changes: workflowAdjustmentChanges(current.snapshot, proposal) };
+    database.appendEvent({ projectId, type: "workflow.adjustment.submitted", workflowRevision: current.version.revision,
+      requestId: "workflow-adjustment-submission:" + operationPayloadHash(requestId), payload: { protocol: "workflow-adjustment-v1",
+        submission, snapshotHash: operationPayloadHash(submission), proofHash: operationPayloadHash({ projectId, requestId, base: current.version, proposal, explanation }) } });
+    database.appendEvent({ projectId, type: "workflow.adjustment.transitioned", workflowRevision: current.version.revision,
+      requestId: "workflow-adjustment-applied:" + operationPayloadHash(requestId), payload: { protocol: "workflow-adjustment-v1",
+        transition: { requestId, status: "applied", at: submission.submittedAt, appliedVersion: current.version } } });
   }
   const project = { id: projectId, agents: { main: { ...agents.main, harness, model: "fixture-model", gatewayId: "gwy_fixture",
     gatewaySnapshot: { id: "gwy_fixture", name: "Fixture Gateway", url: "https://gateway.example.test/v1", apiKey: "fixture-secret",
@@ -173,8 +186,7 @@ describe("Ordinary workflow notification input through the actual built-in proce
     expect(captured).not.toContain(details[0]!.record.explanation);
     expect(captured.includes(full)).toBe(true);
     expect(actual.nativeId).not.toMatch(/^pending:/); expect(actual).toEqual(f.actualSessions.at(-1));
-    if (harness === "codex") expect(f.prepared[0]!.expectedSession).toBeUndefined();
-    else expect(f.prepared[0]!.expectedSession?.nativeId).toBe(actual.nativeId);
+    expect(f.prepared[0]!.expectedSession?.nativeId).toBe(actual.nativeId);
     expect(f.receiptEvents()).toHaveLength(8);
     expect(f.database.prepareSerialWorkflowAdjustmentInput(f.context, "next-legitimate-input", actual)).toBeUndefined();
     expect(f.database.projectState(f.context.projectId).executions).toEqual([]);
@@ -187,8 +199,8 @@ describe("Ordinary workflow notification input through the actual built-in proce
     expect(result.handoff).toBe("Original native handoff.");
     expect(f.nativeInputs).toHaveLength(2);
     expect(captured.prompt.trim()).toBe("上一轮没有交回结果说明。请根据刚才的工具结果，简短说明已完成什么、还有什么待做。");
-    expect(captured.args).toContain("resume");
-    expect(captured.args).toContain(result.threadId);
+    expect(captured.open.method).toBe("thread/resume");
+    expect(captured.open.params.threadId).toBe(result.threadId);
     expect(new Set(f.actualSessions.map(session => session.nativeId))).toEqual(new Set([result.threadId]));
     expect(f.receiptEvents()).toHaveLength(1);
   }, 15_000);
@@ -208,7 +220,7 @@ describe("Ordinary workflow notification input through the actual built-in proce
     expect(captured.prompt.trim()).toBe("上一轮还没有提交下一步决定。请根据刚才的判断，用本轮可用的流程工具提交决定。");
     expect(supplement).not.toHaveBeenCalled();
     expect(f.actualSessions.at(-1)?.nativeId).toBe(session.nativeId);
-    if (harness === "codex") expect(captured.args).toContain("resume");
+    if (harness === "codex") expect(captured.open.method).toBe("thread/resume");
     else expect(captured.args[captured.args.indexOf("--session") + 1]).toBe(session.nativeId);
   }, 15_000);
 
@@ -245,7 +257,7 @@ describe("Ordinary workflow notification input through the actual built-in proce
     expect(captured.prompt).toContain("original-worker-task");
     expect(captured.prompt).toContain("empty final handoff");
     expect(f.actualSessions.at(-1)?.nativeId).toBe(original.nativeId);
-    if (harness === "codex") expect(captured.args).toContain("resume");
+    if (harness === "codex") expect(captured.open.method).toBe("thread/resume");
     else expect(captured.args[captured.args.indexOf("--session") + 1]).toBe(original.nativeId);
   }, 15_000);
 

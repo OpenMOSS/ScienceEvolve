@@ -3,8 +3,9 @@ import { SLEEP_TOOL_TIMEOUT_SEC } from "./sleep-tool-contract.js";
 import { isExplainerMcp } from "./internal/shared/explainer-tools.js";
 import { createWriteStream, promises as fs } from "node:fs";
 import os from "node:os";
+import { parse as parseToml } from "smol-toml";
 import path from "node:path";
-import readline from "node:readline";
+import { codexAppServerCodec, JsonLineConnection } from "./harness-runtime/resident-native-driver.js";
 import { once } from "node:events";
 import { StringDecoder } from "node:string_decoder";
 import type {
@@ -63,9 +64,7 @@ import {
   AgentRequestConfigurationError
 } from "./agent-errors.js";
 import {
-  HarnessEventStreamError,
-  HarnessRuntimeError,
-  SessionResumeError
+  HarnessRuntimeError
 } from "./harness-runtime/errors.js";
 import { stageSelectedSkills } from "./harness-runtime/skill-staging.js";
 import { deriveInvocationSessionPolicy } from "./internal/shared/invocation-session-policy.js";
@@ -281,33 +280,43 @@ export class CodexRunner {
       );
     }
     const resumeMain = persistentSession && Boolean(request.resumeThreadId);
-    const execArgs = resumeMain
-      ? [
-          "exec",
-          "resume",
-          "--ignore-user-config",
-          "--ignore-rules",
-          "--skip-git-repo-check",
-          "--json",
-          request.resumeThreadId!,
-          "-"
-        ]
-      : [
-          "exec",
-          ...(!persistentSession ? ["--ephemeral"] : []),
-          "--ignore-user-config",
-          "--ignore-rules",
-          "--skip-git-repo-check",
-          "--json",
-          "--color",
-          "never",
-          "-"
-        ];
+    const mcpConfig = tomlMcpServersConfig(
+      configuredMcpServers,
+      workspaceServer ? {
+        command: workspaceServer.command,
+        args: workspaceServer.args,
+        env: {
+          SCIENCEEVOLVE_PROJECT_ID: request.project.id,
+          SCIENCEEVOLVE_INVOCATION_ID: request.invocationId,
+          SCIENCEEVOLVE_AGENT_NAME: request.agent,
+          SCIENCEEVOLVE_APPEND_ROOT: request.workspacePath,
+          [PUBLISHED_ARTIFACT_MANIFEST_ENV]: path.join(
+            request.runtimePath,
+            PUBLISHED_ARTIFACT_MANIFEST_FILENAME
+          )
+        }
+      } : undefined,
+      hasFixedMcp ? FIXED_MCP_TOKEN_ENV_VAR : undefined,
+      orchestrationControl
+        ? {
+            command: orchestrationControl.command,
+            args: orchestrationControl.args
+          }
+        : undefined,
+      agentConfig.webSearch && agentConfig.gatewaySnapshot
+        ? {
+            url: `${agentConfig.gatewaySnapshot.url.replace(/\/$/, "")}/web-mcp`,
+            tokenEnvVar: "SCIENCEEVOLVE_GATEWAY_API_KEY"
+          }
+        : undefined,
+      request.siiMcp?.url,
+      sleepServer
+    );
     const args = [
-      "--strict-config",
+      ...(!nativeProfileHome ? ["--strict-config"] : []),
       ...(nativeProfileHome ? ["-c", 'model_provider="openai"'] : []),
       "--disable", "skill_search",
-    "--enable", "skip_host_skill_discovery",
+      "--enable", "skip_host_skill_discovery",
       ...(executionYolo
         ? ["--dangerously-bypass-approvals-and-sandbox"]
         : ["-a", "never", "-s", effectiveSandbox]),
@@ -333,45 +342,14 @@ export class CodexRunner {
       ...(gatewayModelCatalog ? ["-c", `model_catalog_json=${JSON.stringify(gatewayModelCatalog)}`] : []),
       "-c",
       "skills.bundled.enabled=false",
-    "-c", "skills.include_instructions=false",
+      "-c", "skills.include_instructions=false",
       "-c",
       tomlSkillConfig(skillConfig),
       "-c",
-      tomlMcpServersConfig(
-        configuredMcpServers,
-        workspaceServer ? {
-          command: workspaceServer.command,
-          args: workspaceServer.args,
-          env: {
-            SCIENCEEVOLVE_PROJECT_ID: request.project.id,
-            SCIENCEEVOLVE_INVOCATION_ID: request.invocationId,
-            SCIENCEEVOLVE_AGENT_NAME: request.agent,
-            SCIENCEEVOLVE_APPEND_ROOT: request.workspacePath,
-            [PUBLISHED_ARTIFACT_MANIFEST_ENV]: path.join(
-              request.runtimePath,
-              PUBLISHED_ARTIFACT_MANIFEST_FILENAME
-            )
-          }
-        } : undefined,
-        hasFixedMcp ? FIXED_MCP_TOKEN_ENV_VAR : undefined,
-        orchestrationControl
-          ? {
-              command: orchestrationControl.command,
-              args: orchestrationControl.args
-            }
-          : undefined,
-        agentConfig.webSearch && agentConfig.gatewaySnapshot
-          ? {
-              url: `${agentConfig.gatewaySnapshot.url.replace(/\/$/, "")}/web-mcp`,
-              tokenEnvVar: "SCIENCEEVOLVE_GATEWAY_API_KEY"
-            }
-          : undefined,
-        request.siiMcp?.url,
-        sleepServer
-      ),
+      mcpConfig,
       ...(agentConfig.model ? ["-m", agentConfig.model] : []),
-      ...(agentConfig.webSearch ? ["--search"] : []),
-      ...execArgs
+      "-c", `web_search=${agentConfig.webSearch ? '"live"' : '"disabled"'}`,
+      "app-server", "--listen", "stdio://"
     ];
 
     await onTrace("status", `Starting Codex process for ${request.agent}`, {
@@ -455,7 +433,7 @@ export class CodexRunner {
         ...harnessExecutableLaunch(harnessExecutable, args),
         cwd: request.workspacePath,
         env: invocationEnvironment,
-        eventFormat: "jsonl",
+        eventFormat: "json-rpc",
         session: this.invocationSession,
         rawLogLimitBytes: MAX_RAW_TRACE_BYTES
       }, {
@@ -476,354 +454,187 @@ export class CodexRunner {
       traceFile.on("error", captureLogStreamError);
       stderrFile.on("error", captureLogStreamError);
 
-    let cancellationRequested: boolean = signal.aborted;
+      let stderr = "";
+      let threadId: string | undefined;
+      let lastAgentMessage: string | undefined;
+      let lastMessageId: unknown;
+      let usage: Record<string, unknown> | undefined;
+      let completedEvent: Record<string, unknown> | undefined;
+      let rawTraceBytes = 0;
+      let rawTraceTruncated = false;
 
-    const abort = () => {
-      cancellationRequested = true;
-    };
-    signal.addEventListener("abort", abort, { once: true });
-    if (signal.aborted) abort();
-    let exitObserved = false;
-
-    let stderr = "";
-    let threadId: string | undefined;
-    let turnCompleted = false;
-    let turnFailed = false;
-    let failureEventDetails = "";
-    let protocolError: Error | undefined;
-    let lastAgentMessage: string | undefined;
-    let rawTraceBytes = 0;
-    let rawTraceTruncated = false;
-
-    const rejectOfficialIdentity = (error: Error): void => {
-      protocolError ??= error;
-      // Identity is the trust boundary for a durable Codex invocation.  Do
-      // not allow a mismatched resume to keep executing tools or emitting
-      // canonical events while we wait for the process to exit naturally.
-      rawProcess.forceTerminate();
-    };
-
-    const writeRawTrace = async (line: string) => {
-      if (rawTraceTruncated) return;
-      // Keep the bounded operational event log used by workload backfills,
-      // but structurally remove hidden reasoning/thinking before disk I/O.
-      const redactedLine = `${redactTrace(sanitizeCodexEventForLog(line))}\n`;
-      const byteLength = Buffer.byteLength(redactedLine);
-      if (rawTraceBytes + byteLength > MAX_RAW_TRACE_BYTES) {
-        const marker = `${JSON.stringify({
-          type: "scienceevolve.log_truncated",
-          maxBytes: MAX_RAW_TRACE_BYTES
-        })}\n`;
-        if (
-          rawTraceBytes + Buffer.byteLength(marker) <=
-          MAX_RAW_TRACE_BYTES
-        ) {
-          await writeStreamWithBackpressure(traceFile, marker);
-          rawTraceBytes += Buffer.byteLength(marker);
-        }
-        rawTraceTruncated = true;
-        return;
-      }
-      await writeStreamWithBackpressure(traceFile, redactedLine);
-      rawTraceBytes += byteLength;
-    };
-
-    const lineReader = readline.createInterface({
-      input: child.stdout,
-      crlfDelay: Infinity
-    });
-    const stdoutTask = (async () => {
-      for await (const line of lineReader) {
-        await writeRawTrace(line);
-        let event: Record<string, unknown>;
-        try {
-          event = JSON.parse(line) as Record<string, unknown>;
-        } catch (error) {
-          protocolError = new HarnessEventStreamError(
-            harness,
-            "Invalid official JSON event",
-            { cause: error instanceof Error ? error : undefined }
-          );
-          rawProcess.forceTerminate();
-          await onTrace(
-            "output",
-            truncateTrace(`Codex protocol error: ${redactTrace(line)}`)
-          );
-          break;
-        }
-        if (event.type === "thread.started") {
-          const reportedThreadId = typeof event.thread_id === "string"
-            ? event.thread_id.trim()
-            : "";
-          if (!reportedThreadId || reportedThreadId.startsWith("pending:")) {
-            rejectOfficialIdentity(request.resumeThreadId
-              ? new SessionResumeError(harness, request.resumeThreadId, {
-                  cause: new Error(
-                    "Codex reported an invalid official thread identity while resuming"
-                  )
-                })
-              : new HarnessRuntimeError(
-                  "HARNESS_CONTRACT_VIOLATION",
-                  "Codex reported an invalid official thread identity",
-                  { harnessId: harness },
-                  { source: "adapter" }
-                ));
-          } else if (threadId && threadId !== reportedThreadId) {
-            rejectOfficialIdentity(request.resumeThreadId
-              ? new SessionResumeError(harness, request.resumeThreadId, {
-                  cause: new Error("Codex emitted inconsistent thread identities while resuming")
-                })
-              : new HarnessRuntimeError(
-                  "HARNESS_CONTRACT_VIOLATION",
-                  "Codex emitted inconsistent official thread identities",
-                  { harnessId: harness },
-                  { source: "adapter" }
-                ));
-          } else if (
-            request.resumeThreadId &&
-            request.resumeThreadId !== reportedThreadId
+      const writeRawTrace = async (line: string) => {
+        if (rawTraceTruncated) return;
+        // Keep the bounded operational event log used by workload backfills,
+        // but structurally remove hidden reasoning/thinking before disk I/O.
+        const redactedLine = `${redactTrace(sanitizeCodexEventForLog(line))}\n`;
+        const byteLength = Buffer.byteLength(redactedLine);
+        if (rawTraceBytes + byteLength > MAX_RAW_TRACE_BYTES) {
+          const marker = `${JSON.stringify({
+            type: "scienceevolve.log_truncated",
+            maxBytes: MAX_RAW_TRACE_BYTES
+          })}\n`;
+          if (
+            rawTraceBytes + Buffer.byteLength(marker) <=
+            MAX_RAW_TRACE_BYTES
           ) {
-            rejectOfficialIdentity(new SessionResumeError(
-              harness,
-              request.resumeThreadId,
-              {
-                cause: new Error(
-                  `Codex resumed an unexpected thread: received ${reportedThreadId}`
-                )
-              }
-            ));
-          } else {
-            threadId = reportedThreadId;
-            await request.onThreadStarted?.(reportedThreadId);
+            await writeStreamWithBackpressure(traceFile, marker);
+            rawTraceBytes += Buffer.byteLength(marker);
           }
-        }
-        if (protocolError) break;
-
-        if (
-          persistentSession &&
-          !threadId &&
-          (event.type === "turn.started" ||
-            event.type === "turn.completed" ||
-            event.type === "item.started" ||
-            event.type === "item.updated" ||
-            event.type === "item.completed")
-        ) {
-          rejectOfficialIdentity(
-            resumeMain && request.resumeThreadId
-              ? new SessionResumeError(harness, request.resumeThreadId, {
-                  cause: new Error(
-                    "Codex emitted work events before confirming the resumed thread identity"
-                  )
-                })
-              : new HarnessRuntimeError(
-                  "HARNESS_CONTRACT_VIOLATION",
-                  "Codex emitted work events before an official thread identity",
-                  { harnessId: harness },
-                  { source: "adapter" }
-                )
-          );
-          break;
-        }
-
-        // Only validated official frames cross into the canonical bridge.
-        await request.onOfficialHarnessEvent?.(event);
-        if (event.type === "turn.completed") {
-          turnCompleted = true;
-        }
-        if (event.type === "error" || event.type === "turn.failed") {
-          failureEventDetails = `${failureEventDetails}${failureEventDetails ? "\n" : ""}${JSON.stringify(event)}`.slice(
-            -30_000
-          );
-        }
-        if (event.type === "turn.failed") {
-          turnFailed = true;
-        }
-        const activity = codexActivitySignal(event);
-        if (activity) request.onModelActivity?.(activity);
-        const item =
-          event.item && typeof event.item === "object"
-            ? (event.item as Record<string, unknown>)
-            : undefined;
-        if (
-          event.type === "item.completed" &&
-          item?.type === "agent_message" &&
-          typeof item.text === "string"
-        ) {
-          lastAgentMessage = item.text;
-        }
-        const trace = describeCodexEvent(event, {
-          usageScope: persistentSession ? "thread" : "turn",
-          threadId
-        });
-        if (trace) {
-          await onTrace(
-            trace.kind,
-            truncateTrace(redactTrace(trace.message)),
-            trace.data
-          );
-        }
-      }
-    })();
-
-    const stderrTask = (async () => {
-      let pending = "";
-      let capturedCharacters = 0;
-      let captureTruncated = false;
-      const decoder = new StringDecoder("utf8");
-      const flushLine = async (line: string) => {
-        const text = redactTrace(line);
-        await writeStreamWithBackpressure(stderrFile, `${text}\n`);
-        stderr = `${stderr}${text}\n`.slice(-30_000);
-        if (text) {
-          await onTrace("stderr", truncateTrace(text));
-        }
-      };
-      const capture = async (raw: string) => {
-        const remaining = MAX_STDERR_CHARACTERS - capturedCharacters;
-        if (remaining <= 0) {
-          captureTruncated = true;
+          rawTraceTruncated = true;
           return;
         }
-        const captured = raw.slice(0, remaining);
-        capturedCharacters += captured.length;
-        if (captured.length < raw.length) captureTruncated = true;
-        pending += captured;
-
-        let newlineIndex = pending.indexOf("\n");
-        while (newlineIndex >= 0) {
-          const line = pending.slice(0, newlineIndex).replace(/\r$/, "");
-          pending = pending.slice(newlineIndex + 1);
-          await flushLine(line);
-          newlineIndex = pending.indexOf("\n");
-        }
+        await writeStreamWithBackpressure(traceFile, redactedLine);
+        rawTraceBytes += byteLength;
       };
 
-      for await (const chunk of child.stderr) {
-        await capture(decoder.write(chunk as Buffer));
-      }
-      await capture(decoder.end());
-      if (pending) await flushLine(pending);
-      if (captureTruncated) {
-        await flushLine(
-          `[stderr capture truncated after ${MAX_STDERR_CHARACTERS} characters]`
-        );
-      }
-    })();
+      type InvocationTurn = { inputId: string; invocationId: string; prompt: string };
+      const codec = codexAppServerCodec<InvocationTurn>({
+        cwd: request.workspacePath, model: agentConfig.model, sandbox: effectiveSandbox,
+        mcpServerNames: Object.keys(parseToml(mcpConfig).mcp_servers as object),
+        ...(nativeProfileHome ? { modelProvider: "openai" } : agentConfig.gatewaySnapshot ? { modelProvider: "openfars_gateway" } : {})
+      });
+      const recordEvent = async (event: Record<string, unknown>) => {
+        await writeRawTrace(JSON.stringify(event));
+        await request.onOfficialHarnessEvent?.(event);
+        const activity = codexActivitySignal(event);
+        if (activity) request.onModelActivity?.(activity);
+        const trace = describeCodexEvent(event, { usageScope: persistentSession ? "thread" : "turn", threadId });
+        if (trace) await onTrace(trace.kind, truncateTrace(redactTrace(trace.message)), trace.data);
+      };
+      const connection = new JsonLineConnection<InvocationTurn>(child, async frame => {
+        const params = frame.params as Record<string, unknown> | undefined;
+        if (!params || params.threadId !== threadId || typeof frame.method !== "string") return;
+        if (frame.method === "thread/tokenUsage/updated") {
+          const totals = (params.tokenUsage as { total: Record<string, number> }).total;
+          usage = { input_tokens: totals.inputTokens, cached_input_tokens: totals.cachedInputTokens,
+            output_tokens: totals.outputTokens, total_tokens: totals.totalTokens };
+          return;
+        }
+        if (frame.method === "turn/completed") {
+          const turn = params.turn as { status: string; items?: Array<Record<string, unknown>> };
+          const final = turn.items?.filter(item => item.type === "agentMessage" && item.phase !== "commentary").at(-1);
+          if (turn.status === "completed" && final && typeof final.text === "string" &&
+            (final.id !== lastMessageId || final.text !== lastAgentMessage)) {
+            lastAgentMessage = final.text;
+            await recordEvent({ type: "item.completed", item: { ...final, type: "agent_message" } });
+          }
+        }
+        const event = codexInvocationEvent(frame.method, params);
+        if (!event) return;
+        const item = event.item as Record<string, unknown> | undefined;
+        if (event.type === "item.completed" && item?.type === "agent_message" && item.phase !== "commentary" && typeof item.text === "string") {
+          lastAgentMessage = item.text;
+          lastMessageId = item.id;
+        }
+        if (event.type === "turn.completed") completedEvent = event;
+        else await recordEvent(event);
+      }, undefined, codec.protocol);
+      void exitPromise.catch(error => connection.fail(error));
 
-    let outputError: Error | undefined;
-    const outputTasks = Promise.all([stdoutTask, stderrTask]).catch((error) => {
-      outputError = error as Error;
-      rawProcess.forceTerminate();
-    });
+      const stderrTask = (async () => {
+        let pending = "";
+        let capturedCharacters = 0;
+        let captureTruncated = false;
+        const decoder = new StringDecoder("utf8");
+        const flushLine = async (line: string) => {
+          const text = redactTrace(line);
+          await writeStreamWithBackpressure(stderrFile, `${text}\n`);
+          stderr = `${stderr}${text}\n`.slice(-30_000);
+          if (text) {
+            await onTrace("stderr", truncateTrace(text));
+          }
+        };
+        const capture = async (raw: string) => {
+          const remaining = MAX_STDERR_CHARACTERS - capturedCharacters;
+          if (remaining <= 0) {
+            captureTruncated = true;
+            return;
+          }
+          const captured = raw.slice(0, remaining);
+          capturedCharacters += captured.length;
+          if (captured.length < raw.length) captureTruncated = true;
+          pending += captured;
 
-    try {
-      if (!signal.aborted) {
+          let newlineIndex = pending.indexOf("\n");
+          while (newlineIndex >= 0) {
+            const line = pending.slice(0, newlineIndex).replace(/\r$/, "");
+            pending = pending.slice(newlineIndex + 1);
+            await flushLine(line);
+            newlineIndex = pending.indexOf("\n");
+          }
+        };
+
+        for await (const chunk of child.stderr) {
+          await capture(decoder.write(chunk as Buffer));
+        }
+        await capture(decoder.end());
+        if (pending) await flushLine(pending);
+        if (captureTruncated) {
+          await flushLine(
+            `[stderr capture truncated after ${MAX_STDERR_CHARACTERS} characters]`
+          );
+        }
+      })();
+
+      const stderrDone = stderrTask.catch(error => { connection.fail(error); throw error; });
+      void stderrDone.catch(() => undefined);
+      try {
+        const session = await codec.initialize(connection, this.invocationSession);
+        threadId = session.nativeId;
+        await request.onThreadStarted?.(threadId);
+        await recordEvent({ type: "thread.started", thread_id: threadId });
+        await codec.settleIdle?.(connection, session);
+        connection.assertQuiescent("before Codex invocation");
         const configuredMandate = agentConfig.instructions.trim() +
           (!explainer && !this.options.workflowPromptPrepared ? `\n\n${selectedSkillInstructions(stagedSkillPaths)}` : "");
         const nativePrompt = explainer || this.options.workflowPromptPrepared
           ? `${configuredMandate}\n`
-          : `${configuredMandate}\n\n项目入口：${request.projectPath}\n\n本轮直接消息：\n来源：OpenFARS\n内容：${await fs.readFile(request.inboxPath, "utf8")}\n`;
+          : `${configuredMandate}\n\n项目入口：${request.projectPath}\n\n本轮直接消息：\n来源：ScienceEvolve\n内容：${await fs.readFile(request.inboxPath, "utf8")}\n`;
         const actualInput = request.prepareNativeInput ? await request.prepareNativeInput(nativePrompt) : nativePrompt;
         signal.throwIfAborted();
-        child.stdin.end(actualInput);
+        const turn = { inputId: request.invocationId, invocationId: request.invocationId, prompt: actualInput };
+        await codec.submit(connection, session, turn);
+        await connection.settleCompletionTail(codec.completionTail, session, turn);
+        if (completedEvent) await recordEvent({ ...completedEvent, ...(usage ? { usage } : {}) });
+        await codec.close(connection, session);
+        child.stdin.end();
+        const exit = await exitPromise;
+        await stderrDone;
+        if (signal.aborted) throw new AgentInterruptedError("Agent invocation was cancelled");
+        if (exit.code !== 0) throw new HarnessRuntimeError("HARNESS_PROCESS_EXITED", "Codex app-server exited before a clean shutdown",
+          { harnessId: harness, exitCode: exit.code, signal: exit.signal }, { source: "process" });
+        if (!lastAgentMessage?.trim()) {
+          throw new HarnessRuntimeError(
+            "HARNESS_CONTRACT_VIOLATION",
+            "Codex completed without a final agent message",
+            { harnessId: harness, reason: "missing-natural-language-handoff" },
+            { source: "adapter" }
+          );
+        }
+
+        const controlActions = request.control
+          ? await readControlActions(request.control.stagingPath)
+          : [];
+        return {
+          handoff: lastAgentMessage,
+          ...(controlActions.length ? { controlActions } : {}),
+          threadId
+        };
+      } catch (error) {
+        rawProcess.forceTerminate();
+        await exitPromise.catch(() => undefined);
+        await stderrDone;
+        if (signal.aborted) throw new AgentInterruptedError("Agent invocation was cancelled");
+        if (logStreamError) throw logStreamError;
+        throw classifiedAgentApiError(error instanceof Error ? error.message : String(error), stderr) ?? error;
       }
-      const exit = await exitPromise;
-      exitObserved = true;
-      await outputTasks;
+    } finally {
       traceFile.end();
       stderrFile.end();
       await Promise.all([finished(traceFile), finished(stderrFile)]);
-
-      if (outputError) throw outputError;
-      if (logStreamError) throw logStreamError;
-      if (cancellationRequested || signal.aborted) {
-        throw new AgentInterruptedError("Agent invocation was cancelled");
-      }
-      const failureDetails = `${failureEventDetails}\n${stderr}`;
-      // Official stream failures and identity mismatches are authoritative
-      // even when fail-fast termination also produces a non-zero exit.
-      if (protocolError) throw protocolError;
-      if (exit.code !== 0) {
-        const message =
-          `Codex exited with code ${exit.code ?? "null"}${exit.signal ? ` (${exit.signal})` : ""}${stderr ? `: ${stderr.trim()}` : ""}`;
-        throw (
-          classifiedAgentApiError(message, failureDetails) ??
-          new HarnessRuntimeError(
-            "HARNESS_PROCESS_EXITED",
-            "Codex process exited before completing the invocation",
-            { harnessId: harness, exitCode: exit.code, signal: exit.signal },
-            { source: "process", cause: new Error(message) }
-          )
-        );
-      }
-      if (persistentSession && !threadId) {
-        if (resumeMain && request.resumeThreadId) {
-          throw new SessionResumeError(harness, request.resumeThreadId, {
-            cause: new Error(
-              "Codex completed a resumed durable invocation without thread.started"
-            )
-          });
-        }
-        throw new HarnessRuntimeError(
-          "HARNESS_CONTRACT_VIOLATION",
-          "Codex completed a new durable invocation without an official thread identity",
-          { harnessId: harness },
-          { source: "adapter" }
-        );
-      }
-      if (turnFailed || !turnCompleted) {
-        const message = turnFailed
-          ? "Codex reported turn.failed"
-          : `Codex exited without a turn.completed event${failureDetails.trim() ? `: ${redactTrace(failureDetails).trim().slice(-4_000)}` : ""}`;
-        throw (
-          classifiedAgentApiError(message, failureDetails) ??
-          new HarnessRuntimeError(
-            turnFailed ? "MODEL_PROVIDER_FAILED" : "HARNESS_CONTRACT_VIOLATION",
-            turnFailed
-              ? "Codex reported that the model turn failed"
-              : "Codex exited without an official turn completion",
-            { harnessId: harness },
-            { source: turnFailed ? "gateway" : "adapter", cause: new Error(message) }
-          )
-        );
-      }
-      if (!lastAgentMessage?.trim()) {
-        throw new HarnessRuntimeError(
-          "HARNESS_CONTRACT_VIOLATION",
-          "Codex completed without a final agent message",
-          { harnessId: harness, reason: "missing-natural-language-handoff" },
-          { source: "adapter" }
-        );
-      }
-
-      const controlActions = request.control
-        ? await readControlActions(request.control.stagingPath)
-        : [];
-      return {
-        handoff: lastAgentMessage,
-        ...(controlActions.length ? { controlActions } : {}),
-        threadId
-      };
-      } finally {
-        if (
-          !exitObserved &&
-          child.exitCode === null &&
-          child.signalCode === null
-        ) {
-          rawProcess.forceTerminate();
-          await Promise.race([exitPromise, delay(2_000)]);
-        }
-        signal.removeEventListener("abort", abort);
-        lineReader.close();
-        if (!traceFile.closed) traceFile.end();
-        if (!stderrFile.closed) stderrFile.end();
-      }
-    } finally {
-      if (!traceFile.closed && !traceFile.writableEnded) traceFile.end();
-      if (!stderrFile.closed && !stderrFile.writableEnded) stderrFile.end();
     }
   }
-
 }
 
 async function finished(stream: NodeJS.WritableStream): Promise<void> {
@@ -902,10 +713,6 @@ async function prepareNatureFigureWorkspace(
     mode: 0o600
   });
   return configPath;
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function tomlSkillConfig(
@@ -1022,6 +829,9 @@ function codexActivitySignal(
   event: Record<string, unknown>
 ): AgentActivitySignal | undefined {
   const eventType = typeof event.type === "string" ? event.type : "";
+  if (eventType === "assistant.delta" || eventType === "reasoning.activity") return {
+    kind: "model", phase: "delta", source: "harness", deltaKind: eventType === "assistant.delta" ? "visible-text" : "reasoning"
+  };
   const item =
     event.item && typeof event.item === "object"
       ? (event.item as Record<string, unknown>)
@@ -1185,6 +995,26 @@ export function describeCodexEvent(
     message: `${type}: ${itemType}`,
     data: { itemType }
   };
+}
+
+/** Project app-server notifications into the item format used by the trace and workload backfill. */
+function codexInvocationEvent(method: string, params: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (method === "turn/started") return { type: "turn.started" };
+  if (method === "turn/completed") {
+    const turn = params.turn as Record<string, unknown>;
+    return turn.status === "completed" ? { type: "turn.completed", usage: turn.usage }
+      : { type: "turn.failed", error: turn.error };
+  }
+  if (method === "item/agentMessage/delta") return { type: "assistant.delta", itemId: params.itemId, delta: params.delta };
+  if (method.startsWith("item/reasoning/") && method.endsWith("Delta")) return { type: "reasoning.activity" };
+  if (method === "error") return { type: "error", error: params.error };
+  if (method !== "item/started" && method !== "item/updated" && method !== "item/completed") return undefined;
+  const item = params.item as Record<string, unknown> | undefined;
+  if (!item || typeof item.type !== "string") return undefined;
+  const type = item.type === "collabAgentToolCall" ? "collab_tool_call" : item.type.replace(/[A-Z]/g, letter => "_" + letter.toLowerCase());
+  return { type: method.replace("/", "."), item: { ...item, type,
+    ...(item.exitCode !== undefined ? { exit_code: item.exitCode } : {}),
+    ...(item.aggregatedOutput !== undefined ? { aggregated_output: item.aggregatedOutput } : {}) } };
 }
 
 function sanitizeCodexEventForLog(line: string): string {

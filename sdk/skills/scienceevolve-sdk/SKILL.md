@@ -25,7 +25,7 @@ scievolve start ./workflow.json ./research_proposal.txt \
 
 1. 区分 **Task** 与 **research workflow**。Task 是被研究/优化的对象及其执行反馈；workflow 负责研究决策。Task 内部有 Agent 不等于要增加 workflow 节点。MetaHarness 改 Task harness，co-scientist 改假设，普通单层迭代保持 `allowMainReconfiguration: false`。仅需修改研究流程本身时启用 Evolver。
 2. 确定目标、输入来源、修改范围、真实工具/模型、预算、验收证据和停止条件。每批 maxIterations 不等于总预算。沿用用户已指定的选择；不同模型家族评审不能统一覆盖成一个模型。
-3. 读 [workflow 合同](references/workflow.md)。明确选择 Git-off v2 共享目录或 Git-on v3 隔离协作，不因引擎名 main 就强制 Git-on。依赖共享 Python 状态、候选池和 Task Git 的现有科研例使用 Git-off；切成 v3 必须重新处理所有文件交接。
+3. 读 [workflow 合同](references/workflow.md)。使用 v3 工作流。依赖共享文件的项目关闭 Git，需要独立工作树和 PR 交付的项目开启 Git。
 4. 按职责划分角色，为每个角色写输入/操作/输出/失败与交接规则，使 instructions、routes、decisionPlans、termination 一致。复制整个具名方法目录，保留相对 Skills 与上游资产；不要只复制 JSON。
 5. 填入实际 model、harness、权限与显式能力列表。当前 main 的脚本沿用宿主统一启动环境；新配置省略 proxy，旧字段在规范化时忽略。网络要求在宿主部署中配置。
 6. 模型认证在部署中绑定。思考策略使用 `gatewayReasoningOption`，对应模型的 option 必须配置并精确探测；不要继续写会被 main 归并丢弃的旧 reasoningEffort。Codex 原生 OAuth 不要求 API key，但与网关思考选项互斥，Git-off 原生 exec 不继承用户 config 推理设置。不能声称它保留原 high/xhigh。

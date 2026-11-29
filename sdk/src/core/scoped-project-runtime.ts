@@ -13,7 +13,7 @@ import type { CollaborationResidentHandle, CollaborationResidentLauncher, Collab
   CollaborationControlAuthorityFactory, CollaborationExecutionInputBuilder } from "./collaboration-runtime.js";
 import type { CollaborationStateStore as CollaborationStateDatabase } from "./collaboration-state/database-worker.js";
 import { CollaborationStateError } from "./collaboration-state/errors.js";
-import type { ScopedExecutionRecord, ScopedGroupRunRecord, ScopedLeaderActionInput } from "./collaboration-state/contracts.js";
+import type { CollaborationEvent, ScopedExecutionRecord, ScopedGroupRunRecord, ScopedLeaderActionInput } from "./collaboration-state/contracts.js";
 import type { GitExecutionAuthority, GitHubPullRequestFact, GitHubRepositoryFact } from "./collaboration-git/contracts.js";
 import type { SynchronizedPullRequestFact } from "./collaboration-git/facade.js";
 import { ProjectStorage } from "./storage.js";
@@ -42,7 +42,7 @@ import { createR11GatewayFetch } from "./acceptance-r11.js";
 import type { WorkflowAdjustmentPublication } from "./workflow-adjustments.js";
 import { sameDurableSession } from "./control-result-receipts.js";
 import { GitInputError } from "./collaboration-git/errors.js";
-import { MAX_TASK_REPAIR_WAKEUPS, superviseTask, supervisionError, supervisionHandoff } from "./task-supervision.js";
+import { MAX_TASK_REPAIR_WAKEUPS, submitManagementTurn, superviseTask, supervisionError, supervisionHandoff } from "./task-supervision.js";
 
 export interface ScopedProjectRuntimeDependencies {
   database: CollaborationStateDatabase;
@@ -1300,6 +1300,7 @@ export class ScopedProjectRuntime {
       };
       const initial = await d.submit(handle, { inputId, invocationId, prompt: assignment });
       retain(initial);
+      let repairReservation: CollaborationEvent | undefined;
       const supervised = await superviseTask({ key: `${d.state.id}:management:${repairScopeKey}`, value: initial,
         signal: d.signal, inspect: async () => [...(await missing()), ...await handle!.supervisionActions?.() ?? []]
           .filter((value): value is string => typeof value === "string"),
@@ -1308,17 +1309,18 @@ export class ScopedProjectRuntime {
           await d.database.assertScopedLeaderAuthority(identity);
           const count = await d.database.scopedManagementRepairCount(d.state.id, repairScopeKey, repairScope);
           if (count >= MAX_TASK_REPAIR_WAKEUPS) return undefined;
-          await d.database.appendEvent({ projectId: d.state.id, agentId, invocationId, coordinatorEpoch: claim.coordinatorEpoch,
-            requestId: `scoped-management-repair:${repairScopeKey}:${count + 1}`, type: "scoped.management.mechanism_repair.requested",
+          const reserved = await d.database.appendEvent({ projectId: d.state.id, agentId, invocationId, coordinatorEpoch: claim.coordinatorEpoch,
+            requestId: `scoped-management-repair:${repairScopeKey}:${invocationId}:${count + 1}`, type: "scoped.management.mechanism_repair.requested",
             payload: { ...repairScope, repairScopeKey, attempt: count + 1, missing: absent } });
+          repairReservation = reserved.event;
           return count + 1;
         },
         invoke: async (attempt, absent) => {
-          return d.submit(handle!, { inputId: `${inputId}:supervision:${attempt}`, invocationId,
+          return submitManagementTurn(d.submit(handle!, { inputId: `${inputId}:supervision:${attempt}`, invocationId,
             prompt: [assignment, `Continue this management task in the same session. Remaining facts: ${absent.join("; ")}.`,
               `Accepted actions: ${sources.list("management-staged-actions", "Accepted actions", retainedActions.filter(entry => entry.action.tool !== "finish_task").map(entry => entry.action))}.`,
               "Preserve the accepted choices and actual tool results. Do what you can and return the existing result and actual limitations if anything remains."
-            ].join("\n\n") });
+            ].join("\n\n") }), repairReservation, d.database);
         },
         accept: retain,
         record: async (outcome, absent, reason) => {

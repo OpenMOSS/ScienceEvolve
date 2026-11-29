@@ -54,7 +54,8 @@ describe("all shipped Git-off examples use the main loader", () => {
     expect(JSON.stringify(raw)).not.toContain("<dataDir>/projects/<projectId>/workspaces/");
     expect(raw.git).toEqual({ enabled: false });
     const loaded = await loadMainWorkflowConfig(file);
-    expect(loaded.orchestration).toMatchObject({ schemaVersion: 2, collaborations: [] });
+    expect(loaded.orchestration).toMatchObject({ schemaVersion: 3, collaborations: [],
+      scopedWorkflow: { schemaVersion: 1, rootAgentIds: loaded.orchestration.agents.map(agent => agent.name), groups: [] } });
     expect(validateMainWorkflowConfig(loaded)).toEqual(loaded);
     const bound = bindMainWorkflowConfig(loaded, { harness: "codex", model: "fixture" });
     for (const agent of Object.values(bound.agents)) {
