@@ -507,6 +507,16 @@ describe("agent configuration defaults", () => {
     expect(agents.idea).not.toHaveProperty("reasoningEffort");
   });
 
+  it.each(["responses", "chat-completions"] as const)("restores Pi's recorded %s source on a Responses gateway", source => {
+    const gatewayId = "gwy_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const restored = mergeAgentConfigs({ main: { harness: "pi", gatewayId, gatewaySnapshot: {
+      id: gatewayId, name: "Pi gateway", url: "https://gateway.example.test/v1", apiKey: "fixture-only",
+      models: [DEFAULT_AGENT_MODEL], defaultModel: DEFAULT_AGENT_MODEL, protocol: "responses", nativeProtocol: source
+    } } } as never, DEFAULT_AGENT_ORCHESTRATION_TEMPLATE, { restoreRuntimeState: true });
+    expect(restored.main.gatewaySnapshot).toMatchObject({ nativeProtocol: source, protocol: "responses",
+      routeMode: source === "responses" ? "direct" : "proxy" });
+  });
+
   it("removes known legacy gateway fields while restoring persisted runtime state", () => {
     const gatewayId = "gwy_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const legacy = structuredClone(mergeAgentConfigs(undefined)) as unknown as Record<string, Record<string, unknown>>;

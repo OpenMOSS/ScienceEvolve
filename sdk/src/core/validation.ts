@@ -868,7 +868,10 @@ export function mergeAgentConfigs(
         const candidateHarness = typeof restoredHarness === "string" && HARNESS_ID_PATTERN.test(restoredHarness)
           ? restoredHarness
           : DEFAULT_HARNESS_ID;
-        const nativeProtocol: AgentProtocol = nativeProtocolForHarness(candidateHarness) ??
+        // Restore the recorded wire format. A Pi executable may have used either
+        // its portable default or the gateway's native format for this project.
+        const matchingProtocol = candidateProtocol && candidateProtocol === legacyNativeProtocol ? candidateProtocol : undefined;
+        const nativeProtocol: AgentProtocol = nativeProtocolForHarness(candidateHarness, matchingProtocol) ??
           (AGENT_PROTOCOLS.includes(legacyNativeProtocol as AgentProtocol)
             ? legacyNativeProtocol as AgentProtocol
             : candidateProtocol ?? "responses");

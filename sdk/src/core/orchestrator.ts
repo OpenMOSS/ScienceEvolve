@@ -36,6 +36,7 @@ import {
 import {
   harnessCatalogRegistry,
   harnessSupportsNativeProfile,
+  selectModelProtocol,
   toPublicHarnessDescriptor
 } from "./harness-runtime/registry.js";
 import { DEFAULT_AGENT_ORCHESTRATION_TEMPLATE, agentTemplateFor, loopIterationCount } from "./agent-orchestration.js";
@@ -865,7 +866,7 @@ export class Orchestrator {
           config.model,
           config.gatewayReasoningOption
         );
-        const nativeProtocol = harnessInfo?.nativeProtocol;
+        const nativeProtocol = harnessInfo && selectModelProtocol(harnessInfo, lockedSnapshot.protocol);
         if (!nativeProtocol) {
           reject(definition.name, `${definition.name} Agent 的 Harness 缺少 native protocol`);
           continue;
@@ -891,7 +892,7 @@ export class Orchestrator {
           ...lockedSnapshot,
           nativeProtocol,
           routeMode,
-          ...(routeDirection ? { routeDirection } : {}),
+          routeDirection,
           deliveryMode: matchingTest?.deliveryMode ?? lockedSnapshot.deliveryMode,
           ...(matchingTest?.testedAt ? { testedAt: matchingTest.testedAt } : {})
         } });
@@ -957,7 +958,7 @@ export class Orchestrator {
         continue;
       }
       if (!harnessInfo?.available) continue;
-      const nativeProtocol = harnessInfo.nativeProtocol;
+      const nativeProtocol = selectModelProtocol(harnessInfo, protocol);
       const routeMode = nativeProtocol === protocol ? "direct" : "proxy";
       const routeDirection = routeMode === "proxy"
         ? `${nativeProtocol}->${protocol}` as `${AgentProtocol}->${AgentProtocol}`

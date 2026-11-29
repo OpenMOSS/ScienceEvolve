@@ -178,11 +178,15 @@ export async function prepareAdapterRuntime(
       { source: "adapter" }
     );
   }
+  const sourceProtocol = route.sourceProtocol;
   const routedGateway = {
     ...originalGateway,
-    url: route.baseUrl,
+    url: sourceProtocol === "anthropic-messages"
+      ? route.baseUrl.replace(/\/v1\/?$/, "")
+      : route.baseUrl,
     apiKey: route.token,
-    protocol: descriptor.nativeProtocol
+    protocol: sourceProtocol,
+    nativeProtocol: sourceProtocol
   };
   const common = agentEnvironment(
     home,
@@ -201,7 +205,7 @@ export async function prepareAdapterRuntime(
     request.control,
     routedGateway,
     descriptor.id,
-    descriptor.nativeProtocol
+    sourceProtocol
   );
   delete common.CODEX_HOME;
   const environment = buildInvocationEnvironment({

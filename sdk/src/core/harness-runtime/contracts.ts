@@ -45,6 +45,8 @@ export interface HarnessDescriptor {
   label: string;
   adapterVersion: string;
   nativeProtocol: HarnessProtocol;
+  /** Protocols this adapter can emit directly for one invocation. */
+  supportedProtocols?: readonly HarnessProtocol[];
   purposes: readonly HarnessPurpose[];
   /** False keeps a legacy Adapter runnable while excluding it from new selections. */
   selectable?: boolean;
@@ -445,6 +447,8 @@ export interface HarnessAdapter {
   /** CLI compatibility only; the workspace mirror remains the canonical input. */
   readonly requiresInlineInbox?: boolean;
   resolveExecutable(): Promise<string | undefined>;
+  /** Restrict the declared model APIs to those verified for the installed CLI. */
+  modelProtocols?(executable: string | undefined): Promise<readonly HarnessProtocol[]>;
   fingerprint(executable: string): Promise<string>;
   run(context: HarnessAdapterContext): Promise<AgentRunResult>;
   cleanupInterrupted?(invocationId: string, runtimePath: string): Promise<void>;

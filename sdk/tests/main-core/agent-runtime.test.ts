@@ -782,6 +782,19 @@ describe("global gateway library", () => {
     expect(matrix.gateway.tests).toHaveLength(16);
   });
 
+  it.each(["responses", "chat-completions"] as const)("probes and caches the selected Pi %s route", async source => {
+    const probe = successfulSmokeProbe();
+    probe.sourceProtocol = async () => source;
+    const registry = await store(successfulResponsesProbeForTest, undefined, probe);
+    const gateway = await registry.create({ ...gatewayInput });
+    const result = await registry.testHarness(gateway.id, "pi", gateway.defaultModel);
+    expect(result).toMatchObject({ harness: "pi", status: "passed", nativeProtocol: source, protocol: "responses",
+      routeMode: source === "responses" ? "direct" : "proxy" });
+    expect(await registry.harnessCombinationPassed(gateway.id, "pi", gateway.defaultModel)).toBe(true);
+    probe.sourceProtocol = async () => source === "responses" ? "chat-completions" : "responses";
+    expect(await registry.harnessCombinationPassed(gateway.id, "pi", gateway.defaultModel)).toBe(false);
+  });
+
   it("requires a real Adapter smoke result in addition to a passed protocol route", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(successfulResponsesProbeForTest);
     const failingSmoke = successfulSmokeProbe();

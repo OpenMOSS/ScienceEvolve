@@ -15,6 +15,7 @@ import net, { type Server as NetServer, type Socket } from "node:net";
 import path from "node:path";
 import { AgentContextSources } from "../agent-context-index.js";
 import type { AgentContextIndex } from "../agent-context-index.js";
+import type { AgentProtocol } from "../agent-runtime.js";
 import { agentContextWindow, fitContextInjection, contextReplacements } from "../context-injection-budget.js";
 import { protectWindowsRuntimeFile } from "./windows-resident.js";
 import readline from "node:readline";
@@ -89,7 +90,8 @@ export function residentControlRequestTimeoutMs(request: Record<string, unknown>
 export type ResidentGatewayRouteFactory = (
   request: AgentRunRequest,
   onTrace: TraceSink,
-  signal: AbortSignal
+  signal: AbortSignal,
+  sourceProtocol: AgentProtocol
 ) => Promise<InvocationModelRoute>;
 
 export interface ResidentControlRevalidationInput {
@@ -160,8 +162,8 @@ export function createProductionHarnessRuntimeResidentAdapter(
 ): HarnessRuntimeResidentAdapter {
   return new HarnessRuntimeResidentAdapter({
     runtime,
-    routeFactory: (request, onTrace, signal) =>
-      runtime.openResidentTurnGatewayRoute(request, onTrace, signal),
+    routeFactory: (request, onTrace, signal, sourceProtocol) =>
+      runtime.openResidentTurnGatewayRoute(request, onTrace, signal, sourceProtocol),
     ...overrides
   });
 }
@@ -381,15 +383,19 @@ export class HarnessRuntimeResidentAdapter {
     if (!harnessId) {
       throw adapterError(`Agent ${input.request.agent} has no locked resident Harness`);
     }
-    const protocol = this.#options.runtime.nativeProtocol(harnessId);
-    if (!protocol) throw adapterError(`Harness ${harnessId} has no native protocol`);
-
     const request: AgentRunRequest = {
       ...input.request,
       ...(input.request.worktreeClosing ? { worktreeClosing: structuredClone(input.request.worktreeClosing) } : {}),
       project: structuredClone(input.request.project),
       executionContext: structuredClone(context)
     };
+    const config = request.project.agents[request.agent];
+    const targetProtocol = config.gatewaySnapshot?.protocol;
+    if (!targetProtocol && !config.nativeCodexProfileId) throw adapterError(`Resident Agent ${request.agent} requires a Gateway protocol`);
+    const protocol = targetProtocol
+      ? await this.#options.runtime.sourceProtocol(harnessId, targetProtocol)
+      : this.#options.runtime.nativeProtocol(harnessId);
+    if (!protocol) throw adapterError(`Harness ${harnessId} has no native protocol`);
     const model = request.project.agents[request.agent]?.model;
     if (!model) throw adapterError(`Agent ${request.agent} has no locked resident model`);
     const controlTemplate = deriveControlTemplate(request, input.controlScope);
@@ -411,7 +417,11 @@ export class HarnessRuntimeResidentAdapter {
         "Resident control authority factory requires an explicit server-owned control scope"
       );
     }
-    const gatewayFrontdoor = await StableGatewayFrontdoor.open(protocol, model);
+    const gatewayFrontdoor = await StableGatewayFrontdoor.open(
+      protocol,
+      targetProtocol ?? protocol,
+      model
+    );
     let controlFrontdoor: StableControlFrontdoor | undefined;
     try {
       controlFrontdoor = controlTemplate
@@ -893,12 +903,17 @@ class StableTurnAuthorityBroker implements ResidentTurnAuthorityBroker {
       route = await this.#options.routeFactory(
         request,
         runtime.onTrace,
-        controller.signal
+        controller.signal,
+        this.#options.gatewayFrontdoor.route.sourceProtocol
       );
       assertInvocationRoute(route);
       // Bounded supplements retain their invocation and native Session, but
       // each submitted input owns a new native event/call sequence.
-      const frameSink = this.#options.runtime.createResidentTurnFrameSink(request, input.inputId);
+      const frameSink = this.#options.runtime.createResidentTurnFrameSink(
+        request,
+        input.inputId,
+        "nativeCodexProfileHome" in route ? undefined : route.sourceProtocol
+      );
       const context = this.#promptContext;
       if (!context) throw adapterError("Resident prompt context was not prepared");
       const sources = new AgentContextSources();
@@ -1349,8 +1364,13 @@ class StableTurnAuthorityBroker implements ResidentTurnAuthorityBroker {
 }
 
 class StableGatewayFrontdoor {
-  readonly route: { baseUrl: string; token: string };
-  readonly #protocol: string;
+  readonly route: {
+    baseUrl: string;
+    token: string;
+    sourceProtocol: AgentProtocol;
+    targetProtocol: AgentProtocol;
+  };
+  readonly #protocol: AgentProtocol;
   readonly #model: string;
   readonly #server: HttpServer;
   readonly #sockets = new Set<Socket>();
@@ -1359,17 +1379,29 @@ class StableGatewayFrontdoor {
   #closed = false;
   #closeComplete = false;
 
-  private constructor(protocol: string, model: string, server: HttpServer, port: number) {
+  private constructor(
+    protocol: AgentProtocol,
+    targetProtocol: AgentProtocol,
+    model: string,
+    server: HttpServer,
+    port: number
+  ) {
     this.#protocol = protocol;
     this.#model = model;
     this.#server = server;
     this.route = {
       baseUrl: `http://127.0.0.1:${port}/v1`,
-      token: randomUUID().replaceAll("-", "")
+      token: randomUUID().replaceAll("-", ""),
+      sourceProtocol: protocol,
+      targetProtocol
     };
   }
 
-  static async open(protocol: string, model: string): Promise<StableGatewayFrontdoor> {
+  static async open(
+    protocol: AgentProtocol,
+    targetProtocol: AgentProtocol,
+    model: string
+  ): Promise<StableGatewayFrontdoor> {
     let frontdoor!: StableGatewayFrontdoor;
     const server = createHttpServer((request, response) => {
       void frontdoor.#handle(request, response);
@@ -1386,13 +1418,16 @@ class StableGatewayFrontdoor {
       await closeHttp(server, new Set());
       throw adapterError("Resident Gateway frontdoor did not receive a loopback address");
     }
-    frontdoor = new StableGatewayFrontdoor(protocol, model, server, address.port);
+    frontdoor = new StableGatewayFrontdoor(protocol, targetProtocol, model, server, address.port);
     return frontdoor;
   }
 
   rotate(route: InvocationGatewayRoute | undefined): void {
     if (this.#closed && route) throw adapterError("Resident Gateway frontdoor is closed");
     if (route) assertLoopbackRoute(route.baseUrl);
+    if (route && route.sourceProtocol !== this.#protocol) {
+      throw adapterError("Resident turn selected a different source protocol; reopen the resident Harness");
+    }
     this.#current = route;
   }
 

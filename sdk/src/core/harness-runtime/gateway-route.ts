@@ -10,9 +10,12 @@ import {
 import type { AgentRunRequest, TraceSink } from "../types.js";
 import type { HarnessDescriptor } from "./contracts.js";
 import { HarnessRuntimeError } from "./errors.js";
+import { selectModelProtocol } from "./registry.js";
 import { agentContextWindow, assertInjectionBudget, type InjectionBudget } from "../context-injection-budget.js";
 
 export interface GatewayRouteOptions {
+  /** Resident Pi has already bound its model format at process launch. */
+  sourceProtocol?: AgentProtocol;
   protocolProxyFactory?: typeof startProtocolProxy;
   /** Inactivity deadline for one provider request on the invocation route. */
   protocolProxyTimeoutMs?: number;
@@ -73,10 +76,15 @@ export async function openInvocationModelRoute(
     resetFailure() {}, async close() {} };
 }
 
-export function modelRouteBinding(route: InvocationModelRoute): ModelRouteBinding {
+export function modelRouteBinding(route: InvocationModelRoute): AdapterModelRoute {
   return "nativeCodexProfileHome" in route
     ? { nativeCodexProfileHome: route.nativeCodexProfileHome, authorityId: route.authorityId }
-    : { baseUrl: route.baseUrl, token: route.token };
+    : {
+        baseUrl: route.baseUrl,
+        token: route.token,
+        sourceProtocol: route.sourceProtocol,
+        targetProtocol: route.targetProtocol
+      };
 }
 
 /** Every Harness, including same-protocol invocations, crosses this usage boundary. */
@@ -96,8 +104,8 @@ export async function openInvocationGatewayRoute(
       { source: "gateway" }
     );
   }
-  const sourceProtocol = descriptor.nativeProtocol as AgentProtocol;
   const targetProtocol = gateway.protocol;
+  const sourceProtocol = options.sourceProtocol ?? selectModelProtocol(descriptor, targetProtocol);
   let proxy: ProtocolProxy;
   let contextBudget: InjectionBudget | undefined;
   try {

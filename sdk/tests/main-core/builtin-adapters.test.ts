@@ -78,8 +78,12 @@ if (sessionPath) {
 const inspireProbe = process.env.SCIENCEEVOLVE_AGENT_PERMISSION === "compute"
   ? spawnSync("inspire", ["job", "create", "--name", "pi-compute-probe", "--workspace", "fixture", "--group", "H200", "--quota", "1,1,1", "--nodes", "1", "--command", "true"], { encoding: "utf8" })
   : null;
+const models = JSON.parse(fs.readFileSync(path.join(process.env.PI_CODING_AGENT_DIR, "models.json"), "utf8"));
 fs.appendFileSync(${JSON.stringify(capture)}, JSON.stringify({
   args,
+  agentProtocol: process.env.SCIENCEEVOLVE_AGENT_PROTOCOL ?? null,
+  providerApi: models.providers.openfars.api,
+  providerBaseUrl: models.providers.openfars.baseUrl,
   prompt,
   inboxPath,
   memoryPath,
@@ -1350,6 +1354,14 @@ child.on("exit", code => process.exit(code ?? 1));
     expect(captures.every(({ args }) =>
       args.includes("--mode") && args.includes("json") && args.includes("--print")
     )).toBe(true);
+    expect(captures.map((capture) => ({
+      agentProtocol: capture.agentProtocol,
+      providerApi: capture.providerApi,
+      providerBaseUrl: capture.providerBaseUrl
+    }))).toEqual([
+      { agentProtocol: "chat-completions", providerApi: "openai-completions", providerBaseUrl: "http://127.0.0.1:43198/v1" },
+      { agentProtocol: "chat-completions", providerApi: "openai-completions", providerBaseUrl: "http://127.0.0.1:43198/v1" }
+    ]);
     expect(captures[0]?.args).toContain("--session");
     expect(captures[0]?.args).not.toContain("--no-session");
     expect(captures[1]?.args).toContain("--no-session");

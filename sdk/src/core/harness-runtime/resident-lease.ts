@@ -135,7 +135,7 @@ export interface ResidentScopeOpenRequest {
   request: HarnessAdapterRequest;
   spec: InvocationSpec;
   session: SessionRef;
-  launchRoute: import("./gateway-route.js").ModelRouteBinding;
+  launchRoute: import("./gateway-route.js").AdapterModelRoute;
   /** Canonical v3 workspace verified by the host during input staging. */
   projectWorkspace?: string;
   filesystemAuthority: FilesystemAuthority;
@@ -165,7 +165,7 @@ export interface PrepareResidentScopeRequest {
   request: AgentRunRequest;
   /** Required only for leader management; delivery inputs are staged here. */
   inputs?: InvocationInputs;
-  launchRoute: import("./gateway-route.js").ModelRouteBinding;
+  launchRoute: import("./gateway-route.js").AdapterModelRoute;
   /** Compiled only after first-use Git memory has been safely staged. */
   filesystemAuthorityInput: {
     serviceUserRoot: string;

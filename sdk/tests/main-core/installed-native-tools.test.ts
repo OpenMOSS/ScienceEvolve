@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { HarnessRuntimeFacade } from "../../src/core/harness-runtime/runtime.js";
-import { HarnessRuntimeResidentAdapter } from "../../src/core/harness-runtime/resident-runtime-adapter.js";
+import { createProductionHarnessRuntimeResidentAdapter } from "../../src/core/harness-runtime/resident-runtime-adapter.js";
 import { startProtocolProxy } from "../../src/core/protocol-router.js";
 import type { AgentRunRequest, ProjectState } from "../../src/core/types.js";
 const exec = promisify(execFile), roots: string[] = [];
@@ -34,7 +34,7 @@ for (const [harnessId, relative] of installed) describe.runIf(existsSync(relativ
     // Native orphan cleanup uses globally unique logical identities, as production does.
     const projectId = `prj_${randomUUID().replaceAll("-", "")}`, invocationId = `inv_${randomUUID()}`;
     const executionId = `native-${randomUUID()}`;
-    const projectPath = path.join(root, projectId), workspacePath = mode === "ordinary" ? path.join(projectPath, "workspaces") : path.join(projectPath, "git-worktrees", "agents", "coder");
+    const projectPath = path.join(root, projectId), workspacePath = path.join(projectPath, "workspaces");
     const runtimePath = path.join(projectPath, "runtime", invocationId), inboxPath = path.join(projectPath, "messages", `0001_${invocationId}_to_coder.md`);
     await Promise.all([fs.mkdir(workspacePath, { recursive: true }), fs.mkdir(runtimePath, { recursive: true }), fs.mkdir(path.dirname(inboxPath), { recursive: true })]);
     await fs.writeFile(inboxPath, "Run the isolated native tool fixture."); await fs.writeFile(path.join(workspacePath, "Memory.md"), "Fixture.\n");
@@ -89,15 +89,11 @@ for (const [harnessId, relative] of installed) describe.runIf(existsSync(relativ
     else {
       request.executionContext = { role: "delivery", executionId, ownershipEpoch: 1, nodeRunId: "fixture-node",
         taskId: "original-task", executionBranch: "main", executionWorktree: workspacePath };
-      const adapter = new HarnessRuntimeResidentAdapter({ runtime, routeFactory: async () => {
-        const sourceProtocol = harnessId === "codex" ? "responses" : "chat-completions";
-        const proxy = await factory({ gatewayUrl: gateway.url, apiKey: gateway.apiKey, model: "fixture-model", sourceProtocol, targetProtocol: "responses", force: true } as any);
-        return { ...proxy, sourceProtocol, targetProtocol: "responses", proxy, resetFailure: proxy.resetFailure, getFailure: proxy.getFailure, close: proxy.close } as any;
-      } });
-      const handle = await adapter.open({ request, launchRoute: { baseUrl: "http://127.0.0.1:1/v1", token: "fixture-only" },
+      const adapter = createProductionHarnessRuntimeResidentAdapter(runtime);
+      const handle = await adapter.open({ request,
         executionRuntimePath: path.join(projectPath, "runtime", "resident"),
-        filesystemAuthorityInput: { serviceUserRoot: root, projectWorktreeRoot: path.join(projectPath, "git-worktrees"), projectWorktrees: [workspacePath], protectedRoots: [runtimePath] },
-        turnAuthority: { activate: async () => {}, deactivate: async () => {} } as any, mcpRows: [], signal: AbortSignal.timeout(40_000), onTrace: trace });
+        filesystemAuthorityInput: { serviceUserRoot: root, protectedRoots: [runtimePath] },
+        signal: AbortSignal.timeout(40_000), onTrace: trace });
       let failure: unknown;
       try { result = await handle.submit({ inputId: `${executionId}-turn`, invocationId, prompt: "Run the isolated native fixture." }); }
       catch (cause) { failure = cause; throw new Error(traces.slice(-12).join("\n"), { cause }); }

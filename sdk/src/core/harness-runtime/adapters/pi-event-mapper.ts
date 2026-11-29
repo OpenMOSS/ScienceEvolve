@@ -12,7 +12,7 @@ import {
 } from "../official-event-bridge.js";
 
 /** Shallow mapping of Pi's official JSON-mode events. */
-export const mapPiOfficialEvent: OfficialEventMapper = (event) => {
+export const mapPiOfficialEvent: OfficialEventMapper = (event, protocol = "chat-completions") => {
   const type = eventString(event.type) ?? "unknown";
   if (type === "session" || type === "agent_start" || type === "agent_end" ||
     type === "turn_start" || type === "turn_end") {
@@ -67,7 +67,7 @@ export const mapPiOfficialEvent: OfficialEventMapper = (event) => {
     }
     if (message?.role !== "assistant") return [];
     const text = contentText(message.content);
-    const usage = normalizedUsage(message.usage, "chat-completions");
+    const usage = normalizedUsage(message.usage, protocol);
     return [
       ...(text ? [{ kind: "assistant.message" as const, sourceType: type, message: text }] : []),
       ...(usage ? [{ kind: "usage" as const, sourceType: type, usage }] : [])

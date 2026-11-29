@@ -4044,7 +4044,9 @@ async function createFixture(
   };
   const launchRoute = {
     baseUrl: "http://127.0.0.1:48888/v1",
-    token: "execution-scoped-route-token"
+    token: "execution-scoped-route-token",
+    sourceProtocol: adapter.descriptor.nativeProtocol,
+    targetProtocol: gateway.protocol
   };
   const commonEnvironment = buildInvocationEnvironment({
     common: {

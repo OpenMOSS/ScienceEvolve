@@ -8,6 +8,7 @@ import type {
   HarnessAdapter,
   HarnessAdapterContext,
   HarnessAdapterRequest,
+  HarnessProtocol,
   InvocationInputs,
   ProcessExit,
   SessionRef
@@ -50,6 +51,25 @@ export class PiAdapter extends AdapterBase implements HarnessAdapter {
     super(descriptor, options);
   }
 
+  async modelProtocols(executable: string | undefined): Promise<readonly HarnessProtocol[]> {
+    // A host may supply a standalone binary or wrapper in place of the packaged Pi.
+    if (executable && path.basename(executable) === "cli.js" && path.basename(path.dirname(executable)) === "dist") {
+      const manifest = path.resolve(path.dirname(executable), "..", "package.json");
+      const raw = await fs.readFile(manifest, "utf8").catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (raw) {
+        const { name, version } = JSON.parse(raw);
+        if ((name === "@mariozechner/pi-coding-agent" && version === "0.73.1") ||
+          (name === "@earendil-works/pi-coding-agent" && version === "0.74.2")) {
+          return this.descriptor.supportedProtocols!;
+        }
+      }
+    }
+    return [this.descriptor.nativeProtocol];
+  }
+
   createSession(
     request: HarnessAdapterRequest,
     _inputs: InvocationInputs,
@@ -89,6 +109,7 @@ export class PiAdapter extends AdapterBase implements HarnessAdapter {
 
   async run(context: HarnessAdapterContext): Promise<AgentRunResult> {
     if ("nativeCodexProfileHome" in context.route) throw new Error("Pi requires a Gateway route");
+    const route = context.route;
     const executable = await this.resolveExecutable();
     if (!executable) {
       throw new HarnessRuntimeError(
@@ -122,7 +143,8 @@ export class PiAdapter extends AdapterBase implements HarnessAdapter {
       runtime.home,
       context.route.baseUrl,
       spec.model,
-      gatewayModelContextWindow(request, spec.model)
+      gatewayModelContextWindow(request, spec.model),
+      route.sourceProtocol
     );
     const sessionRoot = path.join(runtime.home, "sessions");
     const resumedIdentity = spec.session?.durable && spec.session.resumedAt
@@ -163,6 +185,7 @@ export class PiAdapter extends AdapterBase implements HarnessAdapter {
     const bridge = new OfficialEventBridge({
       descriptor: this.descriptor,
       invocationId: spec.invocationId,
+      protocol: route.sourceProtocol,
       mapEvent: (frame) => {
         if (frame.type === "session") {
           const rawSessionId = typeof frame.id === "string" ? frame.id : "";
@@ -197,7 +220,7 @@ export class PiAdapter extends AdapterBase implements HarnessAdapter {
               : undefined;
           }
         }
-        const mapped = mapPiOfficialEvent(frame);
+        const mapped = mapPiOfficialEvent(frame, route.sourceProtocol);
         if (mapped.length > 0 && !officialSessionId) {
           throw sessionIdentityError(
             this.descriptor.id,
@@ -501,41 +524,11 @@ export async function preparePiSettings(
   home: string,
   baseUrl: string,
   model: string,
-  contextWindow: number
+  contextWindow: number,
+  protocol: HarnessProtocol
 ): Promise<void> {
-  await fs.mkdir(path.join(home, "sessions"), { recursive: true, mode: 0o700 });
   const budgets = piContextBudgets(contextWindow);
-  const document = {
-    providers: {
-      openfars: {
-        baseUrl,
-        api: "openai-completions",
-        apiKey: "SCIENCEEVOLVE_GATEWAY_API_KEY",
-        authHeader: true,
-        compat: {
-          supportsStore: false,
-          supportsDeveloperRole: false,
-          supportsReasoningEffort: false,
-          supportsUsageInStreaming: false,
-          supportsStrictMode: false,
-          maxTokensField: "max_tokens"
-        },
-        models: [{
-          id: model,
-          name: model,
-          reasoning: true,
-          input: ["text"],
-          contextWindow,
-          maxTokens: budgets.maxTokens,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
-        }]
-      }
-    }
-  };
-  await fs.writeFile(path.join(home, "models.json"), `${JSON.stringify(document, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600
-  });
+  await writePiModels(home, baseUrl, model, contextWindow, budgets.maxTokens, protocol);
   const settingsPath = path.join(home, "settings.json");
   const previous = await fs.readFile(settingsPath, "utf8").then((raw) => JSON.parse(raw) as unknown).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return {};
@@ -557,6 +550,55 @@ export async function preparePiSettings(
       keepRecentTokens: budgets.keepRecentTokens
     }
   }, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+}
+
+export async function writePiModels(
+  home: string, baseUrl: string, model: string, contextWindow: number, maxTokens: number, protocol: HarnessProtocol
+): Promise<void> {
+  await fs.mkdir(path.join(home, "sessions"), { recursive: true, mode: 0o700 });
+  const document = {
+    providers: {
+      openfars: {
+        baseUrl: protocol === "anthropic-messages" ? baseUrl.replace(/\/v1\/?$/, "") : baseUrl,
+        api: { "chat-completions": "openai-completions", responses: "openai-responses", "anthropic-messages": "anthropic-messages" }[protocol],
+        apiKey: "SCIENCEEVOLVE_GATEWAY_API_KEY",
+        authHeader: true,
+        compat: piCompat(protocol),
+        models: [{
+          id: model,
+          name: model,
+          reasoning: true,
+          input: ["text"],
+          contextWindow,
+          maxTokens,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+        }]
+      }
+    }
+  };
+  await fs.writeFile(path.join(home, "models.json"), `${JSON.stringify(document, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600
+  });
+}
+
+function piCompat(protocol: HarnessProtocol): Record<string, boolean | string> {
+  if (protocol === "responses") return {
+    sendSessionIdHeader: false,
+    supportsLongCacheRetention: false
+  };
+  if (protocol === "anthropic-messages") return {
+    supportsEagerToolInputStreaming: false,
+    supportsLongCacheRetention: false
+  };
+  return {
+    supportsStore: false,
+    supportsDeveloperRole: false,
+    supportsReasoningEffort: false,
+    supportsUsageInStreaming: false,
+    supportsStrictMode: false,
+    maxTokensField: "max_tokens"
+  };
 }
 
 /** Keep native pi's output request inside the room reserved for the next turn. */

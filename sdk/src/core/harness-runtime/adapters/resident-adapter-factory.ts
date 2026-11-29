@@ -27,7 +27,7 @@ import {
 import type { AdapterMcpRow } from "./adapter-utils.js";
 import { harnessExecutableLaunch, gatewayModelContextWindow, safeName, sleepMcpRow } from "./adapter-utils.js";
 import { assertDshSessionArtifact, dshSelectedSkillsPatch, dshMcpPatch, dshNativeSdkPatch, dshSessionArtifactPath, resolveDshSessionArtifactPath, prepareDshSettings } from "./dsh-adapter.js";
-import { piMcpConfig, readResumedPiSession } from "./pi-adapter.js";
+import { writePiModels, piMcpConfig, readResumedPiSession } from "./pi-adapter.js";
 import { CONTROL_PROXY_TIMEOUT_MS } from "../../control-request-lifetime.js";
 import type {
   ResidentAdapterLaunchEvidence,
@@ -223,8 +223,10 @@ async function buildPiLaunch(input: ResidentAdapterLaunchRequest) {
       await fs.mkdir(sessionRoot, { recursive: true, mode: 0o700 });
     }
   }
-  await preparePiHome(home, gatewayLaunchRoute(input).baseUrl, spec.model,
-    gatewayModelContextWindow(request, spec.model));
+  const route = gatewayLaunchRoute(input);
+  const contextWindow = gatewayModelContextWindow(request, spec.model);
+  await writePiModels(home, route.baseUrl, spec.model, contextWindow, Math.min(32_000, contextWindow), route.sourceProtocol);
+  await fs.writeFile(path.join(home, "auth.json"), "{}\n", { encoding: "utf8", mode: 0o600 });
   const extension = await resolvePiResidentExtension();
   const yolo = request.permission === "yolo";
   const args = [
@@ -248,7 +250,7 @@ async function buildPiLaunch(input: ResidentAdapterLaunchRequest) {
     PI_TELEMETRY: "0",
     PI_OFFLINE: "1",
     SCIENCEEVOLVE_PI_MCP_CONFIG: JSON.stringify(
-      piMcpConfig(await residentMcpRows(input), input.fixedMcpToken, gatewayLaunchRoute(input).token)
+      piMcpConfig(await residentMcpRows(input), input.fixedMcpToken, route.token)
     )
   });
   return {
@@ -326,7 +328,7 @@ function usesFixedAgentWorkspace(input: ResidentAdapterLaunchRequest): boolean {
   return input.spec.inputs.workspacePath === expected;
 }
 
-function gatewayLaunchRoute(input: ResidentAdapterLaunchRequest): { baseUrl: string; token: string } {
+function gatewayLaunchRoute(input: ResidentAdapterLaunchRequest) {
   if ("nativeCodexProfileHome" in input.launchRoute) throw launchError("Gateway route required for this resident feature");
   return input.launchRoute;
 }
@@ -336,7 +338,7 @@ export function residentEnvironment(
   adapter: NodeJS.ProcessEnv
 ): NodeJS.ProcessEnv {
   const gateway = "nativeCodexProfileHome" in input.launchRoute ? undefined : input.launchRoute;
-  const route = !gateway ? {} : input.adapter.descriptor.nativeProtocol === "anthropic-messages"
+  const route = !gateway ? {} : gateway.sourceProtocol === "anthropic-messages"
     ? {
         SCIENCEEVOLVE_GATEWAY_API_KEY: gateway.token,
         ANTHROPIC_BASE_URL: gateway.baseUrl.replace(/\/v1\/?$/, ""),
@@ -573,42 +575,6 @@ function codexSkillConfig(paths: readonly string[]): string {
     `{ path = ${JSON.stringify(skillPath)}, enabled = true }`
   );
   return `skills.config=[${entries.join(",")}]`;
-}
-
-async function preparePiHome(
-  home: string,
-  baseUrl: string,
-  model: string,
-  contextWindow: number
-): Promise<void> {
-  await fs.mkdir(path.join(home, "sessions"), { recursive: true, mode: 0o700 });
-  const document = {
-    providers: {
-      openfars: {
-        baseUrl,
-        api: "openai-completions",
-        apiKey: "SCIENCEEVOLVE_GATEWAY_API_KEY",
-        authHeader: true,
-        compat: {
-          supportsStore: false,
-          supportsDeveloperRole: false,
-          supportsReasoningEffort: false,
-          supportsUsageInStreaming: false,
-          supportsStrictMode: false,
-          maxTokensField: "max_tokens"
-        },
-        models: [{
-          id: model, name: model, reasoning: true, input: ["text"], contextWindow,
-          maxTokens: Math.min(32_000, contextWindow),
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
-        }]
-      }
-    }
-  };
-  await fs.writeFile(path.join(home, "models.json"), `${JSON.stringify(document, null, 2)}\n`, {
-    encoding: "utf8", mode: 0o600
-  });
-  await fs.writeFile(path.join(home, "auth.json"), "{}\n", { encoding: "utf8", mode: 0o600 });
 }
 
 async function resolvePiResidentExtension(): Promise<string> {

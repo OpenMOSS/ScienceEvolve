@@ -20,7 +20,8 @@ import {
 import {
   BUILTIN_HARNESS_DESCRIPTORS,
   DEFAULT_HARNESS_ID,
-  HARNESS_ID_PATTERN
+  HARNESS_ID_PATTERN,
+  selectModelProtocol
 } from "./harness-runtime/registry.js";
 import type { HarnessId } from "./harness-runtime/contracts.js";
 import type {
@@ -106,8 +107,9 @@ export const AGENT_PROTOCOL_LABELS: Record<AgentProtocol, string> = {
 
 export { DEFAULT_HARNESS_ID };
 
-export function nativeProtocolForHarness(harness: AgentHarness): AgentProtocol | undefined {
-  return BUILTIN_HARNESS_DESCRIPTORS.find((item) => item.id === harness)?.nativeProtocol;
+export function nativeProtocolForHarness(harness: AgentHarness, target?: AgentProtocol): AgentProtocol | undefined {
+  const descriptor = BUILTIN_HARNESS_DESCRIPTORS.find(item => item.id === harness);
+  return descriptor && target ? selectModelProtocol(descriptor, target) : descriptor?.nativeProtocol;
 }
 
 export type GatewayProbeStageId =
@@ -278,6 +280,7 @@ export interface AdapterSmokeProbeResult {
 export interface AdapterSmokeProbeRunner {
   harnessIds(): AgentHarness[];
   nativeProtocol(harness: AgentHarness): AgentProtocol | undefined;
+  sourceProtocol?(harness: AgentHarness, target: AgentProtocol): Promise<AgentProtocol>;
   cacheKey(input: AdapterSmokeProbeInput): Promise<AdapterSmokeProbeResult>;
   runSmoke(
     input: AdapterSmokeProbeInput,
@@ -464,7 +467,8 @@ export function gatewayCombinationPassed(
   protocol: AgentProtocol,
   model: string,
   harness?: AgentHarness,
-  reasoningOptionId?: string
+  reasoningOptionId?: string,
+  sourceProtocol?: AgentProtocol
 ): boolean {
   reasoningOptionId ??= gateway.autoReasoning === false ? undefined : gateway.modelReasoning?.[model]?.defaultOptionId;
   const records = gateway.tests?.length ? gateway.tests : [gateway.test];
@@ -476,7 +480,7 @@ export function gatewayCombinationPassed(
   );
   if (!harness) return routeRecords.some((test) => test.status === "passed");
 
-  const nativeProtocol = nativeProtocolForHarness(harness) ?? records.find((test) =>
+  const nativeProtocol = sourceProtocol ?? nativeProtocolForHarness(harness, protocol) ?? records.find((test) =>
     test.harness === harness && test.nativeProtocol !== undefined
   )?.nativeProtocol;
   const exactRoutes = routeRecords.filter((test) => test.harness === harness);
@@ -578,6 +582,12 @@ export class GatewayStore {
     this.adapterSmokeProbe = probe;
   }
 
+  private async sourceProtocol(harness: AgentHarness, target: AgentProtocol) {
+    return this.adapterSmokeProbe?.sourceProtocol
+      ? this.adapterSmokeProbe.sourceProtocol(harness, target)
+      : this.adapterSmokeProbe?.nativeProtocol(harness) ?? nativeProtocolForHarness(harness, target);
+  }
+
   /**
    * Revalidate the persisted smoke identity against the Adapter executable
    * that would run now. A previously passing probe must not survive an
@@ -592,10 +602,9 @@ export class GatewayStore {
   ): Promise<boolean> {
     const gateway = await this.get(id);
     reasoningOptionId ??= gateway?.autoReasoning === false ? undefined : gateway?.modelReasoning?.[model]?.defaultOptionId;
-    if (!gateway || !this.adapterSmokeProbe ||
-      !gatewayCombinationPassed(gateway, gateway.protocol, model, harness, reasoningOptionId)) {
-      return false;
-    }
+    if (!gateway || !this.adapterSmokeProbe) return false;
+    const sourceProtocol = await this.sourceProtocol(harness, gateway.protocol);
+    if (!gatewayCombinationPassed(gateway, gateway.protocol, model, harness, reasoningOptionId, sourceProtocol)) return false;
     let reasoning: ResolvedGatewayReasoning | undefined;
     try {
       reasoning = resolveGatewayReasoning(gateway.modelReasoning, model, reasoningOptionId);
@@ -844,12 +853,12 @@ export class GatewayStore {
     reasoningOptionId?: string
   ): Promise<GatewayTestResult> {
     throwIfProbeCancelled(signal);
-    const nativeProtocol = this.adapterSmokeProbe?.nativeProtocol(harness) ?? nativeProtocolForHarness(harness);
-    if (!nativeProtocol) throw new Error("不支持所选 harness");
     const prepared = await this.prepareReasoning(id, requestedModel, reasoningOptionId, signal);
     const gateway = prepared.gateway;
     reasoningOptionId = prepared.optionId;
     if (!gateway) throw new Error("Gateway not found");
+    const nativeProtocol = await this.sourceProtocol(harness, gateway.protocol);
+    if (!nativeProtocol) throw new Error("不支持所选 harness");
     const model = requestedModel?.trim() || gateway.defaultModel;
     if (!gateway.models.includes(model)) throw new Error("该 model 不在网关声明的模型列表中");
     const reasoning = resolveGatewayReasoning(gateway.modelReasoning, model, reasoningOptionId);
@@ -900,8 +909,6 @@ export class GatewayStore {
     reasoningOptionId?: string
   ): Promise<GatewayTestResult> {
     throwIfProbeCancelled(signal);
-    const nativeProtocol = this.adapterSmokeProbe?.nativeProtocol(harness) ?? nativeProtocolForHarness(harness);
-    if (!nativeProtocol) throw new Error("不支持所选 harness");
     const prepared = await this.prepareReasoning(id, requestedModel, reasoningOptionId, signal);
     const gateway = prepared.gateway;
     reasoningOptionId = prepared.optionId;
@@ -930,7 +937,7 @@ export class GatewayStore {
       protocol: gateway.protocol,
       model,
       harness,
-      nativeProtocol,
+      nativeProtocol: routeResult.nativeProtocol,
       routeMode: routeResult.routeMode,
       deliveryMode: routeResult.deliveryMode ?? "native-stream",
       ...(routeResult.routeDirection ? { routeDirection: routeResult.routeDirection } : {}),
@@ -992,7 +999,7 @@ export class GatewayStore {
       test.harness === harness &&
       test.reasoningOptionId === reasoningOptionId &&
       test.reasoningFingerprint === reasoning?.fingerprint &&
-      test.nativeProtocol === nativeProtocol &&
+      test.nativeProtocol === routeResult.nativeProtocol &&
       test.gatewayRevision === gateway.revision &&
       test.cacheKey === identity.cacheKey &&
       test.adapterVersion === identity.adapterVersion &&

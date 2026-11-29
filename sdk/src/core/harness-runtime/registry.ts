@@ -7,6 +7,7 @@ import type {
   HarnessAdapter,
   HarnessDescriptor,
   HarnessId,
+  HarnessProtocol,
   HarnessPurpose,
   HarnessRuntimeToolCatalog,
   PublicHarnessDescriptor,
@@ -14,6 +15,7 @@ import type {
 } from "./contracts.js";
 import { compileRuntimeMcpToolCatalog } from "./tool-catalog.js";
 import {
+  HarnessRuntimeError,
   HarnessPurposeUnsupportedError,
   UnknownHarnessError
 } from "./errors.js";
@@ -80,6 +82,7 @@ export const BUILTIN_HARNESS_DESCRIPTORS: readonly HarnessDescriptor[] = [
     label: "pi",
     adapterVersion: "1",
     nativeProtocol: "chat-completions",
+    supportedProtocols: ["chat-completions", "responses", "anthropic-messages"],
     purposes: ["workflow", "explainer", "probe"],
     executableEnv: "SCIENCEEVOLVE_PI_BIN",
     defaultCommand: "pi",
@@ -118,6 +121,29 @@ export const BUILTIN_HARNESS_DESCRIPTORS: readonly HarnessDescriptor[] = [
 export const DEFAULT_HARNESS_ID = BUILTIN_HARNESS_DESCRIPTORS.find((item) => item.default)!.id;
 export const HARNESS_ID_PATTERN = /^[a-z0-9](?:[a-z0-9._-]{0,63})$/;
 
+export async function installedProtocolDescriptor(adapter: HarnessAdapter, executable?: string): Promise<HarnessDescriptor> {
+  if (!adapter.modelProtocols) return adapter.descriptor;
+  const supportedProtocols = await adapter.modelProtocols(executable ?? await adapter.resolveExecutable());
+  return { ...adapter.descriptor, supportedProtocols };
+}
+
+/** The router normalizes requests and streams for every pair of its three wire formats. */
+export function selectModelProtocol(
+  descriptor: Pick<HarnessDescriptor, "id" | "nativeProtocol" | "supportedProtocols">,
+  target: HarnessProtocol
+): HarnessProtocol {
+  const supported = descriptor.supportedProtocols ?? [descriptor.nativeProtocol];
+  if (HARNESS_PROTOCOLS.has(target)) {
+    if (supported.includes(target)) return target;
+    if (supported.includes(descriptor.nativeProtocol) && HARNESS_PROTOCOLS.has(descriptor.nativeProtocol)) {
+      return descriptor.nativeProtocol;
+    }
+  }
+  throw new HarnessRuntimeError("PROTOCOL_ROUTE_FAILED",
+    `No model protocol route from ${descriptor.id} (${supported.join(", ")}) to Gateway protocol ${target}`,
+    { harnessId: descriptor.id, targetProtocol: target, supportedProtocols: supported }, { source: "gateway" });
+}
+
 interface PublicHarnessAvailability {
   available: boolean;
   availabilityReason?: string;
@@ -135,6 +161,7 @@ export function toPublicHarnessDescriptor(
     label: descriptor.label,
     adapterVersion: descriptor.adapterVersion,
     nativeProtocol: descriptor.nativeProtocol,
+    ...(descriptor.supportedProtocols ? { supportedProtocols: [...descriptor.supportedProtocols] } : {}),
     purposes: [...descriptor.purposes],
     ...(descriptor.selectable === false ? { selectable: false } : {}),
     ...(descriptor.default === true ? { default: true } : {}),
@@ -272,7 +299,7 @@ export class HarnessRegistry {
             availabilityReason: "项目内置或显式配置的可执行入口未找到或不可执行"
           });
         }
-        return toPublicHarnessDescriptor(descriptor, {
+        return toPublicHarnessDescriptor(await installedProtocolDescriptor(adapter, executable), {
           available: true,
           executableFingerprint: await adapter.fingerprint(executable)
         });
@@ -305,6 +332,13 @@ export class HarnessRegistry {
     }
     if (!HARNESS_PROTOCOLS.has(descriptor.nativeProtocol)) {
       throw new Error(`Harness ${descriptor.id} has an invalid native protocol`);
+    }
+    const supportedProtocols = descriptor.supportedProtocols ?? [descriptor.nativeProtocol];
+    if (!supportedProtocols.length ||
+      new Set(supportedProtocols).size !== supportedProtocols.length ||
+      supportedProtocols.some((protocol) => !HARNESS_PROTOCOLS.has(protocol)) ||
+      !supportedProtocols.includes(descriptor.nativeProtocol)) {
+      throw new Error(`Harness ${descriptor.id} has invalid supported protocols`);
     }
     if (!descriptor.purposes.length ||
       new Set(descriptor.purposes).size !== descriptor.purposes.length ||

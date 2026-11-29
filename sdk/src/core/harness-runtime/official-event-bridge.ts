@@ -3,7 +3,8 @@ import { redactTrace } from "../utils.js";
 import type { AgentActivitySignal, TraceSink } from "../types.js";
 import type {
   HarnessDescriptor,
-  HarnessEvent
+  HarnessEvent,
+  HarnessProtocol
 } from "./contracts.js";
 import { HarnessEventStreamError } from "./errors.js";
 import {
@@ -79,6 +80,8 @@ export interface OfficialEventBridgeOptions {
   descriptor: HarnessDescriptor;
   invocationId: string;
   mapEvent: OfficialEventMapper;
+  /** Invocation-local wire protocol used by usage events. */
+  protocol?: HarnessProtocol;
   onEvent: (event: HarnessEvent) => Promise<void> | void;
   /** Receives the redacted, unabridged terminal Assistant body for handoff storage. */
   onFullAssistantMessage?: (message: string) => Promise<void> | void;
@@ -100,7 +103,8 @@ export type HarnessEventDraft = Omit<HarnessEvent,
 
 /** Adapter-owned shallow mapping from one official native event envelope. */
 export type OfficialEventMapper = (
-  event: Record<string, unknown>
+  event: Record<string, unknown>,
+  protocol?: HarnessProtocol
 ) => HarnessEventDraft[];
 
 /** Harness-neutral strict NDJSON framing and canonical envelope sequencing. */
@@ -157,7 +161,7 @@ export class OfficialEventBridge {
       }
       let mapped: HarnessEventDraft[];
       try {
-        mapped = this.options.mapEvent(value);
+        mapped = this.options.mapEvent(value, this.options.protocol);
       } catch (error) {
         throw new HarnessEventStreamError(
           this.options.descriptor.id,
@@ -198,7 +202,7 @@ export class OfficialEventBridge {
           invocationId: this.options.invocationId,
           harnessId: this.options.descriptor.id,
           phase: phaseForKind(draft.kind)
-        }, this.options.descriptor);
+        }, this.options.descriptor, this.options.protocol);
         try {
           if (event.kind === "user.message" && typeof rawDraft.message === "string") {
             await this.options.onNativeUserInput?.({ ...event, message: safeEventText(rawDraft.message) });
@@ -379,10 +383,11 @@ export function boundedPreview(value: unknown): { text: string; truncated: boole
  */
 export function validateCanonicalHarnessEvent(
   value: unknown,
-  descriptor: HarnessDescriptor
+  descriptor: HarnessDescriptor,
+  protocol: HarnessProtocol = descriptor.nativeProtocol
 ): HarnessEvent {
   try {
-    return validateCanonicalHarnessEventUnsafe(value, descriptor);
+    return validateCanonicalHarnessEventUnsafe(value, descriptor, protocol);
   } catch (error) {
     if (error instanceof HarnessEventStreamError) throw error;
     throw new HarnessEventStreamError(
@@ -394,7 +399,8 @@ export function validateCanonicalHarnessEvent(
 
 function validateCanonicalHarnessEventUnsafe(
   value: unknown,
-  descriptor: HarnessDescriptor
+  descriptor: HarnessDescriptor,
+  protocol: HarnessProtocol
 ): HarnessEvent {
   const event = canonicalRecord(value, "event");
   assertAllowedFields(event, CANONICAL_ROOT_FIELDS, "event");
@@ -488,7 +494,7 @@ function validateCanonicalHarnessEventUnsafe(
     if (event.tool !== undefined || event.diagnostic !== undefined) {
       throw new Error("Usage event has an incompatible payload");
     }
-    envelope.usage = validateCanonicalUsage(event.usage, descriptor);
+    envelope.usage = validateCanonicalUsage(event.usage, protocol);
     return envelope;
   }
   if (kind === "diagnostic") {
@@ -570,15 +576,15 @@ function validateCanonicalTool(
 
 function validateCanonicalUsage(
   value: unknown,
-  descriptor: HarnessDescriptor
+  protocol: HarnessProtocol
 ): NonNullable<HarnessEvent["usage"]> {
   const usage = canonicalRecord(value, "usage");
   assertAllowedFields(usage, CANONICAL_USAGE_FIELDS, "usage");
-  if (usage.protocol !== descriptor.nativeProtocol) {
-    throw new Error("Usage protocol does not match its Harness descriptor");
+  if (usage.protocol !== protocol) {
+    throw new Error("Usage protocol does not match the invocation model protocol");
   }
   return {
-    protocol: descriptor.nativeProtocol,
+    protocol,
     model: canonicalLabel(usage.model, "usage.model", IDENTIFIER_LIMIT),
     inputTokens: canonicalTokenCount(usage.inputTokens, "inputTokens"),
     cachedInputTokens: canonicalTokenCount(usage.cachedInputTokens, "cachedInputTokens"),

@@ -313,6 +313,7 @@
     "orchestration-control-pending.test.ts",
     "orchestrator-collaboration-api.test.ts",
     "orchestrator-main.test.ts",
+    "pi-gateway-wire.test.ts",
     "pi-mcp-extension.test.ts",
     "pi-protocol-backpressure.test.ts",
     "process-host.test.ts",

@@ -37,6 +37,7 @@ import type {
   AdapterSmokeProbeResult,
   AdapterSmokeProbeRunner,
   AgentHarness,
+  AgentProtocol,
   CollaborationHarnessRunner,
   ResidentScopeOpenResult
 } from "../agent-runtime.js";
@@ -86,7 +87,6 @@ import {
   modelRouteBinding,
   type InvocationModelRoute,
   type AdapterModelRoute,
-  type ModelRouteBinding,
   type NativeCodexProfileResolver
 } from "./gateway-route.js";
 import {
@@ -114,7 +114,7 @@ import {
   type ResidentProcessCleanupIdentity,
   type ResidentProcessCleanupOptions
 } from "./process-host.js";
-import { HarnessRegistry } from "./registry.js";
+import { HarnessRegistry, installedProtocolDescriptor, selectModelProtocol } from "./registry.js";
 import { SessionCoordinator } from "./session-coordinator.js";
 import { validateSessionRef } from "./session-ref.js";
 import { stageInvocationSkills } from "./skill-staging.js";
@@ -332,6 +332,7 @@ function adapterVisibleRequest(
   delete adapterSafeRequest.onHarnessAttemptReset;
   const sourceConfig = request.project.agents[request.agent];
   const sourceGateway = sourceConfig.gatewaySnapshot;
+  const protocol = route && "baseUrl" in route ? route.sourceProtocol : descriptor.nativeProtocol;
   const gatewaySnapshot = sourceGateway
     ? {
         ...sourceGateway,
@@ -340,8 +341,8 @@ function adapterVisibleRequest(
         // only the loopback endpoint and invocation-scoped token.
         url: route && "baseUrl" in route ? route.baseUrl : "about:blank",
         apiKey: route && "token" in route ? route.token : "",
-        protocol: descriptor.nativeProtocol,
-        nativeProtocol: descriptor.nativeProtocol,
+        protocol,
+        nativeProtocol: protocol,
         routeMode: "direct" as const,
         routeDirection: undefined
       }
@@ -403,21 +404,22 @@ function invocationAuthorityEnvironment(
   request: AgentRunRequest,
   inputs: InvocationSpec["inputs"],
   descriptor: HarnessDescriptor,
-  route: ModelRouteBinding,
+  route: AdapterModelRoute,
   options: HarnessHostOptions,
   hostEnvironment: Readonly<NodeJS.ProcessEnv>,
   fixedToken: string | undefined
 ): Record<string, string> {
   const config = request.project.agents[request.agent];
   const sourceGateway = config.gatewaySnapshot;
+  const sourceProtocol = "baseUrl" in route ? route.sourceProtocol : descriptor.nativeProtocol;
   const routedGateway = sourceGateway && "baseUrl" in route ? {
     ...sourceGateway,
-    url: descriptor.nativeProtocol === "anthropic-messages"
+    url: sourceProtocol === "anthropic-messages"
       ? route.baseUrl.replace(/\/v1\/?$/, "")
       : route.baseUrl,
     apiKey: route.token,
-    protocol: descriptor.nativeProtocol,
-    nativeProtocol: descriptor.nativeProtocol,
+    protocol: sourceProtocol,
+    nativeProtocol: sourceProtocol,
     routeMode: "direct" as const,
     routeDirection: undefined
   } : undefined;
@@ -441,7 +443,7 @@ function invocationAuthorityEnvironment(
     request.control,
     routedGateway,
     descriptor.id,
-    descriptor.nativeProtocol,
+    sourceProtocol,
     hostEnvironment
   );
   const environment = buildInvocationEnvironment({ common, hostEnvironment });
@@ -460,7 +462,7 @@ function residentAuthorityEnvironment(
   request: AgentRunRequest,
   inputs: InvocationSpec["inputs"],
   descriptor: HarnessDescriptor,
-  route: ModelRouteBinding,
+  route: AdapterModelRoute,
   options: HarnessHostOptions,
   hostEnvironment: Readonly<NodeJS.ProcessEnv>,
   fixedToken: string | undefined
@@ -686,6 +688,7 @@ export interface ResidentTurnFrameSink {
  */
 function createCanonicalEventIngress(options: {
   descriptor: HarnessDescriptor;
+  protocol?: AgentProtocol;
   invocationId: string;
   eventScope?: string;
   publish(event: HarnessEvent): Promise<void>;
@@ -759,7 +762,7 @@ function createCanonicalEventIngress(options: {
         level: "warning",
         message: diagnosticMessage
       }
-    }, options.descriptor);
+    }, options.descriptor, options.protocol);
   };
 
   const publishOpenToolDiagnostic = async (reason: "attempt_reset" | "stream_end") => {
@@ -792,14 +795,14 @@ function createCanonicalEventIngress(options: {
         level: "warning",
         message
       }
-    }, options.descriptor);
+    }, options.descriptor, options.protocol);
     await publishEvent(diagnostic);
   };
 
   const accept = (rawEvent: HarnessEvent, nativeUserMessage?: string): Promise<void> => {
     const task = tail.then(async () => {
       if (failure) throw failure;
-      const adapterEvent = validateCanonicalHarnessEvent(rawEvent, options.descriptor);
+      const adapterEvent = validateCanonicalHarnessEvent(rawEvent, options.descriptor, options.protocol);
       if (adapterEvent.invocationId !== options.invocationId) {
         throw new HarnessEventStreamError(
           options.descriptor.id,
@@ -866,7 +869,7 @@ function createCanonicalEventIngress(options: {
         ...(adapterEvent.tool && callId ? { tool: { ...adapterEvent.tool, callId } } : {}),
         ...(itemId ? { itemId } : {}),
         ...(parentItemId ? { parentItemId } : {})
-      }, options.descriptor);
+      }, options.descriptor, options.protocol);
       const canonicalCallId = event.tool?.callId;
       if (event.kind === "tool.started") {
         if (!canonicalCallId) {
@@ -1507,9 +1510,12 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
   }
 
   nativeProtocol(harness: AgentHarness) {
-    return this.registry.has(harness)
-      ? this.registry.descriptor(harness).nativeProtocol
-      : undefined;
+    return this.registry.has(harness) ? this.registry.descriptor(harness).nativeProtocol : undefined;
+  }
+
+  async sourceProtocol(harness: AgentHarness, target: AgentProtocol): Promise<AgentProtocol> {
+    const descriptor = await installedProtocolDescriptor(this.registry.registeredAdapter(harness));
+    return selectModelProtocol(descriptor, target);
   }
 
   /** Adapter-owned recovery policy used by the collaboration resident wrapper. */
@@ -1526,7 +1532,8 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
   async openResidentTurnGatewayRoute(
     request: AgentRunRequest,
     onTrace: TraceSink,
-    signal: AbortSignal
+    signal: AbortSignal,
+    sourceProtocol?: AgentProtocol
   ): Promise<InvocationModelRoute> {
     const harnessId = request.project.agents[request.agent]?.harness;
     if (!harnessId) {
@@ -1537,8 +1544,10 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
         { source: "runtime" }
       );
     }
-    const descriptor = this.registry.adapter(harnessId, "workflow").descriptor;
+    const adapter = this.registry.adapter(harnessId, "workflow");
+    const descriptor = sourceProtocol ? adapter.descriptor : await installedProtocolDescriptor(adapter);
     return openInvocationModelRoute(descriptor, request, onTrace, signal, {
+      sourceProtocol,
       protocolProxyFactory: this.options.protocolProxyFactory,
       ...(this.options.protocolProxyTimeoutMs !== undefined
         ? { protocolProxyTimeoutMs: this.options.protocolProxyTimeoutMs }
@@ -1549,7 +1558,11 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
   }
 
   /** Build one invocation-owned canonical ingress for raw resident protocol frames. */
-  createResidentTurnFrameSink(request: AgentRunRequest, eventScope?: string): ResidentTurnFrameSink {
+  createResidentTurnFrameSink(
+    request: AgentRunRequest,
+    eventScope?: string,
+    sourceProtocol?: AgentProtocol
+  ): ResidentTurnFrameSink {
     const harnessId = request.project.agents[request.agent]?.harness;
     if (!harnessId) {
       throw new HarnessRuntimeError(
@@ -1561,6 +1574,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
     }
     const adapter = this.registry.adapter(harnessId, "workflow");
     const descriptor = adapter.descriptor;
+    const protocol = sourceProtocol ?? descriptor.nativeProtocol;
     const mapEvent = adapter.resident?.createOfficialEventMapper();
     if (!mapEvent) {
       throw new HarnessRuntimeError(
@@ -1573,6 +1587,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
     let nativeUserMessage: string | undefined;
     const ingress = createCanonicalEventIngress({
       descriptor,
+      protocol,
       invocationId: request.invocationId,
       eventScope,
       onActivity: request.onModelActivity,
@@ -1589,6 +1604,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
     const bridge = new OfficialEventBridge({
       descriptor,
       invocationId: request.invocationId,
+      protocol,
       mapEvent,
       onActivity: request.onModelActivity,
       onNativeUserInput: async event => {
@@ -1794,11 +1810,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
       durableRequest,
       inputs,
       adapter.descriptor,
-      {
-        ...input.launchRoute,
-        sourceProtocol: adapter.descriptor.nativeProtocol,
-        targetProtocol: adapter.descriptor.nativeProtocol
-      }
+      input.launchRoute
     );
     let preparedSession = await this.sessions
       .prepare(adapter, adapterRequest, inputs)
@@ -2490,7 +2502,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
     let pendingCanonicalTraces: HarnessEvent[] = [];
     let eventIngress!: CanonicalEventIngress;
     const route = await openInvocationModelRoute(
-      adapter.descriptor,
+      await installedProtocolDescriptor(adapter, executable),
       request,
       onTrace,
       signal,
@@ -2543,8 +2555,12 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
       });
     };
     let invocationProcessHost = createInvocationProcessHost();
+    const routeSourceProtocol = "nativeCodexProfileHome" in route
+      ? adapter.descriptor.nativeProtocol
+      : route.sourceProtocol;
     eventIngress = createCanonicalEventIngress({
       descriptor: adapter.descriptor,
+      protocol: routeSourceProtocol,
       invocationId: request.invocationId,
       eventScope,
       onActivity: request.onModelActivity,
@@ -2830,12 +2846,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
         processHost,
         recoveryBudget: recoveryView,
         onTrace,
-        route: freezeRuntimeValue("nativeCodexProfileHome" in route ? modelRouteBinding(route) as import("./gateway-route.js").NativeCodexProfileBinding : {
-          baseUrl: route.baseUrl,
-          token: route.token,
-          sourceProtocol: route.sourceProtocol,
-          targetProtocol: route.targetProtocol
-        }),
+        route: freezeRuntimeValue(modelRouteBinding(route)),
         onEvent
       }));
     } catch (error) {
@@ -2883,7 +2894,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
       gatewayId: input.gateway.id,
       gatewayRevision: input.gateway.revision,
       gatewayProtocol: input.gateway.protocol,
-      nativeProtocol: adapter.descriptor.nativeProtocol,
+      nativeProtocol: selectModelProtocol(await installedProtocolDescriptor(adapter, executable), input.gateway.protocol),
       routerCompatibilityVersion: PROTOCOL_ROUTER_COMPATIBILITY_VERSION,
       reasoningOptionId: input.reasoningOptionId,
       reasoningFingerprint: input.reasoning?.fingerprint
@@ -2971,11 +2982,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
           modelReasoning: structuredClone(input.gateway.modelReasoning ?? {}),
           ...(input.reasoning ? { reasoning: input.reasoning } : {}),
           defaultModel: input.gateway.defaultModel,
-          protocol: input.gateway.protocol,
-          nativeProtocol: this.registry.descriptor(input.harness, "probe").nativeProtocol,
-          routeMode: this.registry.descriptor(input.harness, "probe").nativeProtocol === input.gateway.protocol
-            ? "direct"
-            : "proxy"
+          protocol: input.gateway.protocol
         },
         ...(input.reasoningOptionId
           ? { gatewayReasoningOption: input.reasoningOptionId }
@@ -3106,9 +3113,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
       ...(reasoningOptionId ? { gatewayReasoningOption: reasoningOptionId } : {}),
       gatewaySnapshot: {
         ...input.gateway,
-        ...(reasoning ? { reasoning } : {}),
-        nativeProtocol: adapter.descriptor.nativeProtocol,
-        routeMode: adapter.descriptor.nativeProtocol === input.gateway.protocol ? "direct" as const : "proxy" as const
+        ...(reasoning ? { reasoning } : {})
       },
       skills: [],
       autoSkills: [],
@@ -3201,7 +3206,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
     // arguments. The conversation signal stays live for the bounded recovery.
     let attemptController = new AbortController();
     let attemptSignal = AbortSignal.any([signal, attemptController.signal]);
-    const route = await openInvocationGatewayRoute(adapter.descriptor, request, async (kind, message, data) => {
+    const route = await openInvocationGatewayRoute(await installedProtocolDescriptor(adapter), request, async (kind, message, data) => {
       if (kind === "stderr" && data?.errorCode === "PROTOCOL_TOOL_ARGUMENTS_INVALID") {
         attemptController.abort(new Error("Gateway returned malformed tool arguments"));
       }
@@ -3243,7 +3248,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
         signal: attemptSignal,
         recoveryBudget,
         session: () => spec.session!,
-        route: { baseUrl: route.baseUrl, token: route.token },
+        route: modelRouteBinding(route),
         commonEnvironment,
         authorityEnvironment: commonEnvironment,
         hostHome: facadeHostHome,
@@ -3253,6 +3258,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
     let invocationProcessHost = createInvocationProcessHost();
     eventIngress = createCanonicalEventIngress({
       descriptor: adapter.descriptor,
+      protocol: route.sourceProtocol,
       invocationId: input.invocationId,
       publish: async (event) => input.onEvent(event)
     });
