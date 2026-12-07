@@ -28,6 +28,8 @@ Usage: scievolve <command> [--engine main] --data-dir <absolute-dedicated-direct
   run sync-workspace ID
   run input ID TEXT_FILE [--mode wait|interrupt] [--request-id ID]
   run respond ID TEXT_FILE
+  btw ID [QUESTION] --model-url LOCAL_CHAT_COMPLETIONS_URL --model MODEL
+         [--session ID] [--request-id ID]     Independent experimental chat; stdin accepts one question per line.
 
 API and CLI use the main engine. --engine main is optional.
 Repository examples and SDK default use main Git-off; the Git-on example stays separate.
@@ -88,6 +90,10 @@ fixes for Git authorization checkpoints and source MCP; see docs/main-runtime-mi
 
 /** CLI transport only. The optional services parameter is a deterministic test seam, never a CLI flag. */
 export async function runMainCli(positionals, options, services = {}) {
+  if (positionals[0] === "btw") {
+    const { runBtw } = await import("./btw.mjs");
+    return runBtw(positionals.slice(1), options, services);
+  }
   const api = services.api ?? await import("../dist/main.js");
   const stdout = services.stdout ?? process.stdout;
   const stderr = services.stderr ?? process.stderr;
