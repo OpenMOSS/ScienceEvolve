@@ -640,9 +640,17 @@ function canonicalIdentifier(value: unknown, field: string): string {
   return value;
 }
 
+function isCanonicalLabel(value: unknown, limit: number): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= limit &&
+    !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+export function isCanonicalToolName(value: unknown): value is string {
+  return isCanonicalLabel(value, TOOL_NAME_LIMIT);
+}
+
 function canonicalLabel(value: unknown, field: string, limit: number): string {
-  if (typeof value !== "string" || value.length === 0 || value.length > limit ||
-    /[\u0000-\u001f\u007f]/.test(value)) {
+  if (!isCanonicalLabel(value, limit)) {
     throw new Error(`Invalid ${field}`);
   }
   return redactTrace(value);

@@ -7,6 +7,7 @@ import path from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { EventHub } from "../../src/core/event-hub.js";
 import { EventLogIndex } from "../../src/core/event-log-index.js";
+import { compileFilesystemAuthority } from "../../src/core/harness-runtime/filesystem-authority.js";
 import { ProjectFileBrowser } from "../../src/core/project-file-browser.js";
 import { assertDshSessionArtifact, dshSessionArtifactPath } from "../../src/core/harness-runtime/adapters/dsh-adapter.js";
 import {
@@ -83,6 +84,24 @@ afterEach(async () => {
 });
 
 describe("ProjectStorage project workspace", () => {
+  it("creates the protected repository root for a project without Git", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-no-git-roots-")); temporaryRoots.push(root);
+    const storage = new ProjectStorage(root, new EventHub());
+    const state = minimalState("prj_11111111111111111111111111111111");
+    state.git = { enabled: false, status: "disabled" };
+    await storage.createProject(state);
+    const project = storage.projectDir(state.id);
+    const repository = path.join(project, "repository");
+    expect((await fs.lstat(repository)).isDirectory()).toBe(true);
+    expect(await fs.readdir(repository)).toEqual([]);
+    const protectedRoots = ["state.json", "events.jsonl", "messages", "runtime", "repository"].map(name => path.join(project, name));
+    const authority = await compileFilesystemAuthority({ permission: "workspace", role: "leader", gitEnabled: false,
+      serviceUserRoot: root, protectedRoots });
+    expect(authority.protectedRoots).toContain(await fs.realpath(repository));
+    expect(authority.writeRoots).toEqual([]);
+    expect(authority.gitCapability).toBe("none");
+  });
+
   it("shares concurrent artifact catalog scans without caching stale completed reads", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-artifact-read-")); temporaryRoots.push(root);
     const storage = new ProjectStorage(root, new EventHub());

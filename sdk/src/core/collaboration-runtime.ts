@@ -1,13 +1,14 @@
 import { projectScheduler } from "./internal/shared/project-runtime-status.js";
+import { canQueueMainConversation } from "./internal/shared/main-conversation.js";
 import { usesCollaborationScheduler } from "./types.js";
 import { bindMainConversation, prepareConversationSession } from "./main-conversation-binding.js";
 import { bindMainAssistance } from "./main-assistance-binding.js";
 import { assistanceUpdate, conversationView, conversationWorkflowRequestId, isUserConversation, type MainInboxRecord, mainAssistanceRequestSchema, observeAssistanceInput, type MainAssistanceJournal, type MainAssistanceRecord } from "./main-assistance.js";
 import { bindWorkflowGates, workflowGateInput } from "./workflow-gate-binding.js";
-import { gateRunId, requireGateChoice, gateFeedback, prepareGateRun, type GateJournal, type GateRun, type GateOrigin } from "./workflow-gate.js";
+import { codeGateRepairTaskId, codeGateRepairRequirement, gateRunId, requireGateChoice, gateFeedback, prepareGateRun, projectGateJournal, WorkflowGateRepairError, type GateJournal, type GateRun, type GateOrigin } from "./workflow-gate.js";
 import type { ScopedAgentConfiguration } from "./scoped-agent-configuration.js";
 import { failureAttemptHistory } from "./internal/shared/failure-attempt-history.js";
-import { MAX_TASK_REPAIR_WAKEUPS, nextTaskRepair, submitManagementTurn, superviseTask, supervisionError, supervisionHandoff } from "./task-supervision.js";
+import { MAX_TASK_REPAIR_WAKEUPS, nextTaskRepair, submitManagementTurn, superviseTask, supervisionError, supervisionHandoff, taskRepairPrompt } from "./task-supervision.js";
 import { nativeBackgroundJobLifecycle } from "./harness-runtime/background-jobs.js";
 import type { WorkflowReplayConfigurationHistory } from "./workflow-replay.js";
 import { workflowMessagesText } from "./workflow-input.js";
@@ -19,6 +20,7 @@ export { deriveProjectRuntimeProjection } from "./project-runtime-projection.js"
 import { archiveRemovedWorkflowAgentSessions } from "./workflow-session-archive.js";
 import { boundWorkflowHarnesses } from "./workflow-session-compatibility.js";
 import { sameWorkflowConfigurationVersion, type WorkflowAdjustmentRecord, type WorkflowConfigurationVersion } from "./workflow-adjustments.js";
+import { conversationWorkflowReceipt } from "./workflow-adjustment-impact.js";
 import { workflowAdjustmentSubmissionEnvelopeSchema, withdrawWorkflowAdjustmentSchema,
   type SubmitUserWorkflowAdjustmentInput, type WorkflowAdjustmentContext, type WorkflowAdjustmentPageInput, type WorkflowAdjustmentPageResult, type WorkflowAdjustmentDetail, type WorkflowAdjustmentQueryResult, type WorkflowAdjustmentPublication,
   type WorkflowAdjustmentSubmissionResult, type WorkflowAdjustmentWithdrawalResult } from "./workflow-adjustments.js";
@@ -179,6 +181,18 @@ class MainRouteDecisionRequiredError extends Error {
     super(`Main 已结束本轮，原任务的 ${MAX_TASK_REPAIR_WAKEUPS} 次提醒已用尽，仍缺少下一步决定。可向 Main 补充指令，继续原任务。`);
   }
 }
+class WorkspaceTaskRepairRequiredError extends Error {
+  readonly code = "WORKSPACE_TASK_REPAIR_REQUIRED";
+
+  constructor(
+    readonly executionId: string,
+    readonly ownershipEpoch: number,
+    readonly missing: readonly string[],
+    readonly outcome: "resolved" | "exhausted" | "unavailable" | "unconfirmed",
+  ) {
+    super(`Workspace task supervision ended with ${outcome}; remaining requirements: ${missing.join("; ") || "unknown"}`);
+  }
+}
 type GroupContinuationOutcome = "progressed" | "idle" | "fault-paused";
 class ExecutionArtifactPublicationError extends Error {
   constructor(readonly artifactPath: string, readonly commitSha: string, cause: unknown) {
@@ -210,6 +224,23 @@ type StandaloneLoopTransition = {
   totalIterations: number;
   exhausted: boolean;
 };
+
+function standaloneLoopRoute(state: ProjectState, nodeId: string) {
+  const loop = state.orchestration.loops?.find(entry => entry.from === nodeId);
+  if (!loop) return undefined;
+  const iterations = loopIterationCount(state.loopIterations, loop.id);
+  const alreadyExhausted = iterations >= loop.maxIterations;
+  const nextIterations = alreadyExhausted ? iterations : iterations + 1;
+  const exhausted = nextIterations >= loop.maxIterations;
+  return {
+    target: exhausted ? loop.exitTo : loop.to,
+    transition: {
+      id: loop.id, iterations: nextIterations, exhausted,
+      batch: loopIterationCount(state.loopBatches, loop.id) + (iterations === 0 && !alreadyExhausted ? 1 : 0),
+      totalIterations: loopIterationCount(state.loopTotalIterations, loop.id) + (alreadyExhausted ? 0 : 1)
+    }
+  };
+}
 
 interface NodeActivationInput {
   activationRequestId: string;
@@ -354,6 +385,7 @@ export interface CollaborationRuntimeLifecycle {
   getWorkflowAdjustmentSubmissionResult?(state: ProjectState, requestId: string, replay: boolean): WorkflowAdjustmentSubmissionResult | Promise<WorkflowAdjustmentSubmissionResult>;
   /** Build an API/UI view directly from the current SQLite projection. */
   projectReadModel?(state: ProjectState): ProjectState | Promise<ProjectState>;
+  readProjectSummary?(state: ProjectState, includeArchived: boolean, signal?: AbortSignal): Promise<{ state: ProjectState; stateRevision?: number } | undefined>;
   committedProjectState?(state: ProjectState): ProjectState | undefined | Promise<ProjectState | undefined>;
   getWorkflowAdjustments?(state: ProjectState): WorkflowAdjustmentContext | Promise<WorkflowAdjustmentContext>;
   queryWorkflowAdjustments?(state: ProjectState, ifNoneMatch?: string): WorkflowAdjustmentQueryResult | Promise<WorkflowAdjustmentQueryResult>;
@@ -424,10 +456,12 @@ export type CollaborationGitFacadeFactory = (
   options: CollaborationGitFactoryOptions
 ) => CollaborationGitRuntime;
 
+type CollaborationResidentInput = { inputId: string; invocationId: string; prompt: string; supervision?: true };
+
 export interface CollaborationResidentHandle {
   readonly closed?: boolean;
   readonly activeInvocationId?: string;
-  submit(input: { inputId: string; invocationId: string; prompt: string }): Promise<AgentRunResult>;
+  submit(input: CollaborationResidentInput): Promise<AgentRunResult>;
   pause(): Promise<void>;
   resume(): Promise<void>;
   close(): Promise<void>;
@@ -580,19 +614,15 @@ export interface CollaborationResidentLauncher {
     open: CollaborationResidentOpenInput;
     /** Open the route's physical handle through this coordinator's admission and drain. */
     openResident: CollaborationResidentLauncher["open"];
-    turn: { inputId: string; invocationId: string; prompt: string };
+    turn: CollaborationResidentInput;
     /** Main uses the same runtime-owned Pause/Resume/Stop lifecycle as other
      * residents. These hooks transport handles/results, never Agent choices. */
     register?(handle: CollaborationResidentHandle): void;
     unregister?(handle: CollaborationResidentHandle): void;
-    submit?(handle: CollaborationResidentHandle, turn: {
-      inputId: string; invocationId: string; prompt: string;
-    }): Promise<AgentRunResult>;
+    submit?(handle: CollaborationResidentHandle, turn: CollaborationResidentInput): Promise<AgentRunResult>;
     /** Keep the actual Main handle/session for missing mechanism actions.
      * The coordinator checks durable facts; Agent supplies every decision. */
-    onTurnCompleted?(result: AgentRunResult, turn: {
-      inputId: string; invocationId: string; prompt: string;
-    }): Promise<{ inputId: string; invocationId: string; prompt: string } | undefined>;
+    onTurnCompleted?(result: AgentRunResult, turn: CollaborationResidentInput): Promise<CollaborationResidentInput | undefined>;
   }): Promise<
     | {
         decisionRecorded: false;
@@ -1242,6 +1272,48 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     const projected = structuredClone(state);
     mergeProjection(projected, projection, projected.collaboration?.eventSeq ?? 0);
     projected.executionCounts!.main = (await this.#database.agentNativeInvocationCount(state.id, "main"));
+    return this.applyReadModelStatus(state, projected);
+  }
+
+  async readProjectSummary(state: ProjectState, includeArchived: boolean, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (state.phase === "storage-recovery-required") {
+      return includeArchived || !state.archivedAt ? { state, stateRevision: state.collaboration?.stateRevision } : undefined;
+    }
+    if (this.#database && usesCollaborationScheduler(state)) {
+      const snapshot = await this.#database.committedProjectSummarySnapshot(state.id, includeArchived);
+      signal?.throwIfAborted();
+      if (snapshot === null) return undefined;
+      if (snapshot) return this.summaryFromProjection(snapshot.checkpoint, snapshot.projection);
+    }
+    return this.#storage.withStableProjectSnapshot(state.id, async () => {
+      if (!includeArchived && state.archivedAt) return undefined;
+      return this.summaryFromProjection(state, await this.#database?.projectSummaryProjection(state.id));
+    }, signal);
+  }
+
+  private summaryFromProjection(state: ProjectState, projection: Awaited<ReturnType<CollaborationStateDatabase["projectSummaryProjection"]>>) {
+    if (state.phase === "storage-recovery-required") return { state, stateRevision: state.collaboration?.stateRevision };
+    if (this.#database && this.writerLeaseHealth().status === "unavailable") {
+      const projected = this.withWriterLeaseFailure(structuredClone(state));
+      return { state: projected, stateRevision: projected.collaboration?.stateRevision };
+    }
+    if (!projection) return { state: structuredClone(state), stateRevision: state.collaboration?.stateRevision };
+    const orchestration = projection.workflowSnapshot as AgentOrchestrationTemplate;
+    const executionCounts = projectionExecutionCounts(orchestration, projection.executions);
+    executionCounts.main = projection.mainExecutionCount;
+    const projected: ProjectState = {
+      ...state, orchestration, workflowRevision: projection.workflowRevision, activeNodeRunId: projection.activeNodeRunId,
+      nodeRuns: projection.nodeRuns, executions: projection.executions, scopedGroupRuns: projection.scopedGroupRuns,
+      scopedArrivals: projection.scopedArrivals, scopedExecutions: projection.scopedExecutions, executionCounts,
+      pullRequests: projection.pullRequests, git: projection.git, gitRetryScheduling: projection.gitRetryScheduling,
+      failureAttempts: projection.failureAttempts, failureSummary: projection.failureSummary,
+      runtime: deriveProjectRuntimeProjection(projection, state)
+    };
+    return { state: this.applyReadModelStatus(state, projected), stateRevision: projection.stateRevision };
+  }
+
+  private applyReadModelStatus(state: ProjectState, projected: ProjectState): ProjectState {
     if (projected.runtime) {
       projected.status = projected.runtime.status;
       projected.phase = projected.runtime.phase;
@@ -1290,20 +1362,19 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
   }
 
   private conversationRunning(state: ProjectState): boolean {
-    const active = !hasUserWorkflowPause(state) &&
-      !["completed", "cancelled", "cancelling", "stopped", "failed"].includes(state.status);
-    return active && !state.archivedAt && !state.pauseRequest && !this.#turns.isPaused(state.id) &&
+    return canQueueMainConversation(state) && !hasUserWorkflowPause(state) && !this.#turns.isPaused(state.id) &&
       !this.#shuttingDown && !this.#cancellingProjects.has(state.id);
   }
 
   async addMainConversation(state: ProjectState, message: string, requestId?: string): Promise<void> {
     this.assertWritable();
-    const record = await this.database().enqueueMainConversation(state.id, message, requestId, this.conversationRunning(state));
+    const accepting = canQueueMainConversation(state) && !this.#shuttingDown && !this.#cancellingProjects.has(state.id);
+    const record = await this.database().enqueueMainConversation(state.id, message, requestId, accepting);
     if (record.status === "queued") this.wakeMainAssistance(state, true);
   }
 
   async mainConversationRecords(projectId: string) {
-    return (await this.database().mainConversation(projectId)).map(conversationView);
+    return this.database().mainConversationHistory(projectId);
   }
 
   private bindConversationInbox(state: ProjectState, request: AgentRunRequest): void {
@@ -1313,13 +1384,13 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
 
   async finishMainConversationTurn(state: ProjectState, invocationId: string): Promise<void> {
     if (!this.#conversationTurns.delete(invocationId)) return;
-    await this.database().closeMainConversations(state.id, "Main turn ended before a reply was saved", { invocationId, offeredOnly: true });
+    await this.database().closeMainConversations(state.id, "Main turn ended before a reply was saved", { invocationId, processingOnly: true });
     this.wakeMainAssistance(state, true);
   }
 
   async pauseMainAssistance(state: ProjectState): Promise<void> {
     this.#turns.pause(state.id);
-    await this.database().closeMainConversations(state.id, "Project paused before Main replied");
+    await this.database().closeMainConversations(state.id, "Project paused before Main replied", { processingOnly: true });
     await this.#assistanceRuns.get(state.id);
   }
   async resumeMainAssistance(state: ProjectState): Promise<void> {
@@ -1446,7 +1517,9 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         state.agentSessions = { ...state.agentSessions, [retainedKey]: session };
         state.agentSessionIds = { ...state.agentSessionIds, [retainedKey]: legacyId }; await this.saveState(state);
       };
-      this.attachUsageCallbacks(state, request);
+      // A user conversation belongs to the project. Its management scope is not a Workflow node run.
+      const usageContext = !isUserConversation(record) && record.origin.executionContext ? context : undefined;
+      this.attachUsageCallbacks(state, request, usageContext);
       if (isUserConversation(record)) {
         bindMainConversation(request, database, () => this.conversationRunning(state) && !signal.aborted, record.id);
         this.bindProjectStateTools(state, request);
@@ -1472,25 +1545,33 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         bindMainConversation(request, database, () => this.conversationRunning(state) && !signal.aborted,
           undefined, () => this.#conversationTurns.add(request.invocationId));
       }
-      const capability = randomUUID(), capabilityHash = createHash("sha256").update(capability).digest("hex");
-      const control = { stagingPath: path.join(runtimePath, "assistance-control.json"), capability, capabilityHash, stateVersion: main.epoch,
-        ...(allowWorkflow ? { allowWorkflowReconfiguration: true, workflowAuthoringPath: inputs.workflowAuthoringPath } : {}),
-        candidates: [], decisionBy: "main" as const, allowUserIntervention: false, canComplete: false, ...(isUserConversation(record) ? { mainConversation: "turn" as const, projectStateReconciliation: state.git?.enabled === true } : { mainConversation: "inbox" as const, mainAssistance: "reply" as const }), requireBridge: true };
       began = true;
       handle = await this.#residentLauncher.open({ request, inputs, executionRuntimePath: runtimePath,
         filesystemAuthorityInput: await this.filesystemAuthorityInput(state), signal, onTrace: this.traceSink(state, "main", main.invocationId),
         controlScope: { role: "main-assistance", projectId: state.id, nodeRunId, routeScopeId, leaderAgentId: "main", coordinatorEpoch: main.epoch },
         turnRequestFactory: async () => ({ request, onTrace: this.traceSink(state, "main", main.invocationId) }),
-        controlAuthorityFactory: async ({ turn }) => ({ control, revalidate: async (envelope, staged) => {
-          const current = await assertCurrent();
-          if (!allowWorkflow || !isUserConversation(current) || turn.invocationId !== main.invocationId ||
-            envelope.projectId !== state.id || envelope.agent !== "main" || envelope.invocationId !== main.invocationId ||
-            envelope.stateVersion !== main.epoch || envelope.capabilityHash !== capabilityHash || envelope.action.tool !== "apply_workflow")
-            throw new Error("This Main turn does not authorize the requested workflow action");
-          if (current.status !== "processing" || !current.main?.receivedAt) throw new Error("Workflow editing requires the user's actual native receipt");
-          const original = staged.find(item => item.action.tool === "apply_workflow") ?? envelope;
-          return this.applyMainConversationWorkflow(state, record.id, original, inputs);
-        } }) });
+        controlAuthorityFactory: async ({ turn }) => {
+          if (turn.invocationId !== main.invocationId) throw new Error("Main control authority belongs to the original inbox invocation");
+          await assertCurrent();
+          const capability = randomUUID(), capabilityHash = createHash("sha256").update(capability).digest("hex");
+          const turnKey = createHash("sha256").update(`${turn.inputId}\0${turn.invocationId}`).digest("hex").slice(0, 32);
+          const control: ControlMcpRequest = { stagingPath: path.join(runtimePath, "control-turns", turnKey, "actions.json"),
+            capability, capabilityHash, stateVersion: main.epoch, candidates: [], decisionBy: "main",
+            allowUserIntervention: false, canComplete: false, requireBridge: true,
+            ...(allowWorkflow ? { allowWorkflowReconfiguration: true, workflowAuthoringPath: inputs.workflowAuthoringPath } : {}),
+            ...(isUserConversation(record) ? { mainConversation: "turn", projectStateReconciliation: state.git?.enabled === true }
+              : { mainConversation: "inbox", mainAssistance: "reply" }) };
+          return { control, revalidate: async (envelope, staged) => {
+            const current = await assertCurrent();
+            if (!allowWorkflow || !isUserConversation(current) || envelope.projectId !== state.id || envelope.agent !== "main" ||
+              envelope.invocationId !== main.invocationId || envelope.stateVersion !== main.epoch ||
+              envelope.capabilityHash !== capabilityHash || envelope.action.tool !== "apply_workflow")
+              throw new Error("This Main turn does not authorize the requested workflow action");
+            if (current.status !== "processing" || !current.main?.receivedAt) throw new Error("Workflow editing requires the user's actual native receipt");
+            const original = staged.find(item => item.action.tool === "apply_workflow") ?? envelope;
+            return this.applyMainConversationWorkflow(state, record.id, original, inputs);
+          } };
+        } });
       this.#residents.set(residentKey, { projectId: state.id, handle });
       const result = await this.submitNativeTurn(state, handle, { inputId: main.inputId, invocationId: main.invocationId, prompt: main.text });
       if (isUserConversation(record) && result.handoff?.trim() && !(await assertCurrent()).reply)
@@ -1527,22 +1608,18 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     }
     await this.applyWaitingWorkflowAdjustments(state);
     const { record } = await this.getWorkflowAdjustmentSubmissionResult(state, requestId, Boolean(existing));
-    return { requestId, status: record.status, currentVersion: record.currentVersion, ...(record.waitingReason ? { reason: record.waitingReason } : {}) };
+    return { ...conversationWorkflowReceipt(record), currentVersion: record.currentVersion };
   }
 
   workflowGateJournal(projectId: string): GateJournal {
-    return { read: async id => this.database().workflowGate(projectId, id),
-      save: async (run, expected) => {
-        if (run.origin.projectId !== projectId) throw new Error("Gate belongs to another project");
-        return this.database().saveWorkflowGate(run, expected);
-      } };
+    return projectGateJournal(projectId, () => this.database());
   }
   async workflowGateRuns(projectId: string): Promise<GateRun[]> { return this.database().workflowGates(projectId); }
 
   async recoverProject(state: ProjectState): Promise<boolean> {
     if (state.orchestration.schemaVersion !== 3 || !state.orchestration.scopedWorkflow) throw new Error(`Project ${state.id} requires offline Workflow v3 migration`);
     await this.database().closeMainConversations(state.id, "Main delivery outcome is unknown after restart",
-      this.conversationRunning(state) ? { offeredOnly: true } : undefined);
+      canQueueMainConversation(state) ? { processingOnly: true } : undefined);
     await this.recoverMainAssistance(state);
     this.#storage.trackCheckpoint(state);
     const savedProjectPause = hasUserWorkflowPause(state);
@@ -1942,7 +2019,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
 
   /** A configuration queue never wakes Main. These calls run at an existing
    * dispatch/completion boundary, or apply an already idle user submission. */
-  async applyWaitingWorkflowAdjustments(state: ProjectState): Promise<void> {
+  async applyWaitingWorkflowAdjustments(state: ProjectState, completedStandaloneExecutionId?: string): Promise<void> {
     const prior = this.#workflowAdjustmentQueues.get(state.id) ?? Promise.resolve();
     const queued = prior.catch(() => undefined).then(async () => {
       if (!(await this.canApplyWorkflowAdjustment(state))) return;
@@ -1950,7 +2027,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
       if (!records.length) return;
       records.sort((a, b) => Number(a.source.kind !== "user") - Number(b.source.kind !== "user"));
       for (const record of records) {
-        const prepared = await this.database().prepareUserWorkflowAdjustmentPublication(state.id, record.requestId);
+        const prepared = await this.database().prepareUserWorkflowAdjustmentPublication(state.id, record.requestId, completedStandaloneExecutionId);
         if (prepared.ready) {
           const proposal = structuredClone(prepared.record.proposal);
           proposal.agents = restoreAgentConfiguration(proposal, state.agents);
@@ -1966,7 +2043,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
             continue;
           }
           if (!(await this.canApplyWorkflowAdjustment(state))) return;
-          await this.database().publishUserWorkflowAdjustment(state.id, record.requestId, prepared.validationToken, state);
+          await this.database().publishUserWorkflowAdjustment(state.id, record.requestId, prepared.validationToken, state, completedStandaloneExecutionId);
         }
       }
       await this.publishProjection(state, await this.database().projectState(state.id));
@@ -2079,7 +2156,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     state.pauseRequest ??= { requestedAt: nowIso() };
     state.status = "pausing";
     state.phase = "collaboration:user-pausing";
-    await this.database().closeMainConversations(state.id, "Project paused before Main replied");
+    await this.database().closeMainConversations(state.id, "Project paused before Main replied", { processingOnly: true });
     // This must be durable before awaiting a possibly long native turn. Do
     // not turn a lost HTTP response into lost user intent, or ask the system
     // to finish the Agent's business/Git work on its behalf.
@@ -3978,6 +4055,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     }
     let projection = await this.database().projectState(state.id);
     if (projection.git.enabled && projection.git.status !== "ready") return;
+    if (await this.reconcileReturnedWorkspaceCompletions(state, projection, signal)) return;
     // A returned turn is stop-only, even after process death. Never dispatch its
     // native input again or advance its execution epoch to finish bookkeeping.
     for (const execution of projection.executions) {
@@ -4639,9 +4717,28 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     alreadyStopped = false
   ): Promise<boolean> {
     const database = this.database();
+    const repairGate = await database.codeGateRepairJournal(state.id, predecessor.id);
+    const gateSource = repairGate ? await this.codeGateRepairSource(state, repairGate) : undefined;
     if (!state.git?.enabled) {
       const returned = await database.eventByRequestId(state.id, `workspace-return:${executionEpochIdentity(predecessor)}`);
-      if (returned?.type === "execution.workspace.returned" && typeof returned.payload.output === "string") {
+      if (returned?.type === "execution.workspace.returned" &&
+        typeof returned.payload.output === "string" &&
+        !await this.hasCurrentTaskCompletion(state, predecessor)) {
+        const completion = state.taskCompletions?.[predecessor.id];
+        if (completion?.agent === predecessor.agentId && completion.status === "requested") {
+          await this.#storage.writeHandoff(
+            state,
+            completion.agent,
+            completion.invocationId,
+            returned.payload.output,
+            predecessor.id
+          );
+        }
+        await this.carryWorkspaceTaskCompletionToCurrentEpoch(state, predecessor);
+      }
+      if (returned?.type === "execution.workspace.returned" &&
+        typeof returned.payload.output === "string" &&
+        await this.hasCurrentTaskCompletion(state, predecessor)) {
         const completed = await database.completeExecution({ projectId: state.id, executionId: predecessor.id,
           ownershipEpoch: predecessor.ownershipEpoch, output: returned.payload.output });
         await this.dispatchStandaloneOutcome(state, await this.completeStandaloneRoute(state, completed.execution, returned.payload.output, signal), signal);
@@ -4656,7 +4753,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
       (!launcher.stopForRecovery || !predecessor.invocationId))) {
       return false;
     }
-    const remotePull = !state.git?.enabled || durablePrelaunch
+    const remotePull = !state.git?.enabled || durablePrelaunch || gateSource
       ? undefined
       : await this.observeExecutionPullForRecovery(
           state,
@@ -4669,7 +4766,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         `Recovered standalone pull request ${remotePull.providerNumber} is closed; refusing to reuse its execution identity`
       );
     }
-    const authorizationResume = state.git?.enabled && !remotePull && (await this.hasRecoverableAuthorizationOutput(
+    const authorizationResume = !gateSource && state.git?.enabled && !remotePull && (await this.hasRecoverableAuthorizationOutput(
       state.id,
       predecessor
     ));
@@ -4696,7 +4793,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         ),
         residentLaunchProtocol: await this.executionStopProtocol(state.id, predecessor)
       });
-      const terminalEvidence = state.git?.enabled && observation.stopped && !remotePull
+      const terminalEvidence = !gateSource && state.git?.enabled && observation.stopped && !remotePull
         ? await this.prepareStoppedExecutionForTerminalTransition(
             state,
             predecessor,
@@ -4743,8 +4840,9 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
           residentLaunchProtocol: "trusted-supervisor-v1",
           requestId: `restart-owner-${predecessor.id}-${predecessor.ownershipEpoch + 1}`
         })).execution;
+    await this.carryWorkspaceTaskCompletionToCurrentEpoch(state, recovered);
     await this.claimWorkerLaneWithWait(state.id, recovered, signal);
-    if (state.git?.enabled) await (await this.git(state.id)).sessionBegin(
+    if (state.git?.enabled && !gateSource) await (await this.git(state.id)).sessionBegin(
       recovered,
       recovered.ownershipEpoch,
       { kind: "delivery", base: { kind: "main" } },
@@ -4825,8 +4923,12 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
           runtimePath
         })
       : fallback;
+    if (gateSource) {
+      request.resumeThreadId = state.agentSessionIds?.[recovered.agentId] ?? gateSource.session.nativeId;
+      request.sessionContinuity = "strict";
+    }
     await this.attachRuntimeCallbacks(state, request, recovered);
-    const candidates = this.workerRouteCandidates(state, recovered.agentId);
+    const candidates = node.node.kind === "gate" ? [] : this.workerRouteCandidates(state, recovered.agentId);
     await database.appendEvent({
       projectId: state.id,
       requestId: `execution-launch-${recovered.id}-${recovered.ownershipEpoch}`,
@@ -4894,7 +4996,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     let outcome: StandaloneIntegrationOutcome;
     if (pull) {
       outcome = await this.resumeStandalonePullRequest(state, recovered, pull, handle, signal);
-    } else if (authorizationResume || (await this.hasRecoverableAuthorizationOutput(state.id, recovered))) {
+    } else if (!gateSource && (authorizationResume || await this.hasRecoverableAuthorizationOutput(state.id, recovered))) {
       const writable = recovered.status === "waiting_authorization"
         ? (await database.transitionExecutionStatus({
             projectId: state.id,
@@ -4921,7 +5023,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         prompt: `Resume this stop-confirmed execution after service recovery.\n\n${businessAssignment}`
       }, (await this.executionActivityAuthority(state.id, recovered)));
       await this.persistArtifactPublicationIntents(state, recovered, result);
-      const routeDecision = await this.persistStandaloneRouteDecision(state, recovered, result);
+      const routeDecision = node.node.kind === "gate" ? undefined : await this.persistStandaloneRouteDecision(state, recovered, result);
       outcome = await this.integrateStandalone(
         state,
         recovered,
@@ -5868,6 +5970,53 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     );
   }
 
+  /** Complete a workspace execution when the native stop and return were
+   * already committed but the original finish receipt was left requested. */
+  private async reconcileReturnedWorkspaceCompletions(
+    state: ProjectState,
+    projection: CredentialFreeProjectStateProjection,
+    signal: AbortSignal
+  ): Promise<boolean> {
+    if (state.git?.enabled || !projection.activeNodeRunId) return false;
+    for (const execution of projection.executions) {
+      if (execution.nodeRunId !== projection.activeNodeRunId ||
+        !["working", "waiting_review", "waiting_authorization", "pr_open", "merged", "resolving"].includes(execution.status)) continue;
+      const returned = await this.database().eventByRequestId(
+        state.id,
+        `workspace-return:${executionEpochIdentity(execution)}`
+      );
+      if (returned?.type !== "execution.workspace.returned" || typeof returned.payload.output !== "string") continue;
+      const completion = state.taskCompletions?.[execution.id];
+      if (completion?.agent !== execution.agentId) continue;
+      if (completion.status === "requested") {
+        await this.#storage.writeHandoff(
+          state,
+          completion.agent,
+          completion.invocationId,
+          returned.payload.output,
+          execution.id
+        );
+      }
+      await this.carryWorkspaceTaskCompletionToCurrentEpoch(state, execution);
+      if (!await this.hasCurrentTaskCompletion(state, execution)) continue;
+      const completed = await this.database().completeExecution({
+        projectId: state.id,
+        executionId: execution.id,
+        ownershipEpoch: execution.ownershipEpoch,
+        output: returned.payload.output,
+        stopEvidence: { residentClosed: true, recoveredTaskCompletion: true }
+      });
+      await this.dispatchStandaloneOutcome(
+        state,
+        await this.completeStandaloneRoute(state, completed.execution, returned.payload.output, signal),
+        signal
+      );
+      await this.publishProjection(state, (await this.database().projectState(state.id)));
+      return true;
+    }
+    return false;
+  }
+
   private async resumeGroupPullRequest(
     state: ProjectState, _group: GroupRun, execution: MemberExecution, pull: PullRequestRecord,
     resident: CollaborationResidentHandle, signal: AbortSignal
@@ -5989,8 +6138,20 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
               input: { gateRunId: retained.id, feedback: gateFeedback(selected) } }), 0);
         }
       }
-      if (!activeGate) throw new Error(`Gate ${node.gateId} has no frozen input from this predecessor`);
-      if (activeGate.gate.verifier.kind === "code" && activeGate.status !== "result") requireGateChoice(activeGate, activeGate.origin, node.gateId);
+      if (!activeGate) throw new WorkflowGateRepairError(`Gate ${node.gateId} has no frozen input from this predecessor`);
+      if (activeGate.gate.verifier.kind === "code") {
+        if (activeGate.status === "prepared") {
+          if (!input.sourceNodeRunId || activeGate.origin.projectId !== state.id ||
+            activeGate.origin.sourceRunId !== input.sourceNodeRunId || activeGate.gate.id !== node.gateId)
+            throw new WorkflowGateRepairError(`Code Gate ${node.gateId} lost its original predecessor binding`);
+          await this.codeGateRepairSource(state, activeGate);
+        } else if (activeGate.status === "running" || activeGate.status === "error") {
+          throw new WorkflowGateRepairError(`Code Gate ${node.gateId} requires reconciliation: ${activeGate.error ?? activeGate.status}`);
+        } else if (activeGate.status !== "result") {
+          try { requireGateChoice(activeGate, activeGate.origin, node.gateId); }
+          catch { throw new WorkflowGateRepairError(`Code Gate ${node.gateId} has an invalid retained decision`); }
+        }
+      }
     }
     const agentId = node.kind === "gate" ? (activeGate!.status === "result" ? activeGate!.decisionAgentId : activeGate!.executorAgentId) : node.agentId;
     const executionNode = node.kind === "gate" ? { ...node, agentId } : node;
@@ -6029,16 +6190,40 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     await this.runStandaloneNode(state, activated.nodeRun, agentId, input, signal, initialProjectInput);
   }
 
+  private async codeGateRepairSource(state: ProjectState, gate: GateRun) {
+    const db = this.database();
+    const { origin } = gate;
+    const source = (await db.projectState(state.id)).executions.find(item => item.id === origin.executionId);
+    if (gate.gate.verifier.kind !== "code" || origin.projectId !== state.id || origin.scopeId ||
+      gate.id !== gateRunId(origin, gate.gate.id) || !source || source.status !== "succeeded" ||
+      source.nodeRunId !== origin.sourceRunId || source.agentId !== gate.executorAgentId ||
+      source.agentId !== origin.agentId || !origin.workspacePath || source.worktreePath !== origin.workspacePath)
+      throw new WorkflowGateRepairError(`Gate ${gate.gate.id} cannot resume its completed predecessor and original workspace`);
+    const binding = await db.latestExecutionNativeBinding(state.id, source.id, source.agentId);
+    const current = state.agentSessions?.[source.agentId];
+    if (!binding || binding.executionContext.nodeRunId !== source.nodeRunId || binding.worktreePath !== origin.workspacePath ||
+      !binding.session.durable || !current || !sameDurableSession(binding.session, current))
+      throw new WorkflowGateRepairError(`Gate ${gate.gate.id} cannot resume the original ${source.agentId} session for ${source.id}`);
+    const workspace = await fs.stat(origin.workspacePath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
+      throw error;
+    });
+    if (!workspace?.isDirectory()) throw new WorkflowGateRepairError(`Gate ${gate.gate.id} lost its predecessor workspace: ${origin.workspacePath}`);
+    return { execution: source, session: binding.session, workspacePath: origin.workspacePath };
+  }
+
   private async runStandaloneNode(state: ProjectState, nodeRun: NodeRun, agentId: string,
     input: NodeActivationInput, signal: AbortSignal, initialProjectInput = false): Promise<void> {
     const database = this.database();
     const executionId = stableRuntimeId("execution", input.activationRequestId);
-    const taskId = stableRuntimeId("task", input.activationRequestId);
+    const gate = nodeRun.gateRunId ? await database.workflowGate(state.id, nodeRun.gateRunId) : undefined;
+    const repair = gate?.gate.verifier.kind === "code" && gate.status === "prepared" && gate.executorAgentId === agentId
+      ? await this.codeGateRepairSource(state, gate) : undefined;
+    const taskId = repair ? codeGateRepairTaskId(gate!.id) : stableRuntimeId("task", input.activationRequestId);
     const invocationId = stableRuntimeId("inv", input.activationRequestId);
-    const executionBranch = state.git?.enabled ? `executions/${executionId}` : undefined;
-    const worktreePath = !state.git?.enabled ? await this.#storage.roleWorkspace(state.id, agentId, invocationId) : executionWorktreePath(
-      this.#storage.projectDir(state.id), state.orchestration, agentId, executionId
-    );
+    const executionBranch = repair ? repair.execution.executionBranch : state.git?.enabled ? `executions/${executionId}` : undefined;
+    const worktreePath = repair?.workspacePath ?? (!state.git?.enabled ? await this.#storage.roleWorkspace(state.id, agentId, invocationId) :
+      executionWorktreePath(this.#storage.projectDir(state.id), state.orchestration, agentId, executionId));
     const started = await database.startStandaloneExecution({
       projectId: state.id,
       nodeRunId: nodeRun.id,
@@ -6054,7 +6239,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     });
     let execution = started.execution;
     await this.claimWorkerLaneWithWait(state.id, execution, signal);
-    if (state.git?.enabled) await (await this.git(state.id)).sessionBegin(execution, execution.ownershipEpoch, {
+    if (state.git?.enabled && !repair) await (await this.git(state.id)).sessionBegin(execution, execution.ownershipEpoch, {
       kind: "delivery", base: { kind: "main" }
     });
     if (execution.status === "queued") {
@@ -6126,6 +6311,10 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
           runtimePath: executionRuntimePath
         })
       : fallbackRequest;
+    if (repair) {
+      request.resumeThreadId = state.agentSessionIds?.[agentId] ?? repair.session.nativeId;
+      request.sessionContinuity = "strict";
+    }
     await this.attachRuntimeCallbacks(state, request, execution);
     const launcher = this.#residentLauncher;
     if (!launcher) throw new Error("The trusted collaboration resident launcher is unavailable");
@@ -8009,6 +8198,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     );
     this.assertWritable();
     this.#storage.hub.publishRuntime(state.id, runtime);
+    if (input.kind === "turn" && authority.agentId !== "main") this.wakeMainAssistance(state, true);
   }
 
   private async closeRuntimeActivity(
@@ -8053,11 +8243,12 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
 
   private async submitNativeTurn(
     state: ProjectState, resident: CollaborationResidentHandle,
-    turn: { inputId: string; invocationId: string; prompt: string }
+    turn: CollaborationResidentInput,
+    includeFailureNotice = !turn.supervision
   ): Promise<AgentRunResult> {
     let status: "completed" | "incomplete" = "incomplete";
     try {
-      const notice = await this.latestFailureNotice(state);
+      const notice = includeFailureNotice ? await this.latestFailureNotice(state) : undefined;
       const result = await resident.submit(notice ? { ...turn, prompt: `${notice}\n\n${turn.prompt}` } : turn);
       status = "completed";
       return result;
@@ -8076,7 +8267,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     state: ProjectState,
     resident: CollaborationResidentHandle,
     signal: AbortSignal,
-    input: { inputId: string; invocationId: string; prompt: string },
+    input: CollaborationResidentInput,
     authority: RuntimeActivityAuthority
   ): Promise<AgentRunResult> {
     while (this.#turns.isPaused(state.id)) await this.#turns.waitWhilePaused(state.id, signal);
@@ -8101,7 +8292,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
       this.#activeResidentTurns.add(turnKey);
       let nativeStatus: "completed" | "incomplete" = "incomplete";
       try {
-        const notice = await this.latestFailureNotice(state, authority);
+        const notice = input.supervision ? undefined : await this.latestFailureNotice(state, authority);
         result = await resident.submit(notice ? { ...input, prompt: `${notice}\n\n${input.prompt}` } : input);
         nativeStatus = "completed";
       } finally {
@@ -8161,6 +8352,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     const initial = (await database.groupControlRepairCount(state.id, group.id, coordinator)) >= MAX_TASK_REPAIR_WAKEUPS
       ? prior ? acceptedGroupControlResult(prior) : { handoff: "No formal group decision was supplied" }
       : await this.submitGroupLeaderTurn(state, group, resident, signal, input);
+    let previousInvocationId = input.invocationId;
     const supervised = await superviseTask({ key: `${state.id}:group:${group.id}:${input.inputId}`, value: initial, signal,
       inspect: async () => [!(await accepted()) && "formal group control decision", !(await completed()) && "finish_task",
         ...await resident.supervisionActions?.() ?? []].filter((item): item is string => Boolean(item)),
@@ -8174,7 +8366,12 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
             semanticInputHash: identity.semanticInputHash } });
         return count + 1;
       },
-      invoke: async attempt => this.submitGroupLeaderTurn(state, group, resident, signal, { ...input, invocationId: newId("inv") }, attempt),
+      invoke: async (_attempt, missing) => {
+        const invocationId = newId("inv");
+        const result = await this.submitGroupLeaderTurn(state, group, resident, signal, { ...input, invocationId }, { missing, previousInvocationId });
+        previousInvocationId = invocationId;
+        return result;
+      },
       record: async (outcome, missing, reason) => {
         await database.appendEvent({ projectId: state.id, groupRunId: group.id, nodeRunId: group.nodeRunId, agentId: coordinator,
           coordinatorEpoch: group.coordinatorEpoch,
@@ -8200,7 +8397,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     resident: CollaborationResidentHandle,
     signal: AbortSignal,
     input: { inputId: string; invocationId: string; prompt: string },
-    reservedRepair?: number
+    repair?: { missing: string[]; previousInvocationId: string }
   ): Promise<AgentRunResult> {
     await this.applyWaitingWorkflowAdjustments(state);
     const coordinator = group.actingCoordinatorId ?? group.leaderAgentId;
@@ -8249,7 +8446,7 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         payload: { inputId: input.inputId, completionKey, acceptedRequestId: fact.requestId } });
       return acceptedGroupControlResult(fact);
     };
-    if ((prior || rebound) && (await completed())) return await consume((prior ?? rebound)!);
+    if (!repair && (prior || rebound) && (await completed())) return await consume((prior ?? rebound)!);
     let result: AgentRunResult;
     try {
       this.#managementTaskInputs.set(input.invocationId, input.inputId);
@@ -8257,14 +8454,14 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         state,
         resident,
         signal,
-        { ...input, inputId: reservedRepair === undefined ? input.inputId
-          : `${input.inputId}-mechanism-repair-${input.invocationId}`, prompt: (prior || rebound) ? [input.prompt,
-          "Your formal group decision is recorded. Continue in the same session and role, inspect the recorded facts and supply any further explicit instructions and finish_task. You may change a pending decision; actions already performed remain recorded.",
-          `Accepted decision: ${JSON.stringify((prior ?? rebound)!.action)}.`
-        ].join("\n\n") : reservedRepair === undefined ? [input.prompt,
-          "Call finish_task for your own management round; group/project completion is a separate authorized tool action and your tool channel remains open. Include any durable Agent-authored memory in finish_task."
+        repair ? { inputId: `${input.inputId}-mechanism-repair-${input.invocationId}`, invocationId: input.invocationId, supervision: true,
+          prompt: await this.residentRepairPrompt(state, repair.previousInvocationId, repair.missing.filter(item => item !== "formal group control decision"), repair.missing.includes("formal group control decision")
+            ? `Submit your group decision using assign_group_tasks, request_group_integration or complete_group with groupRunId ${group.id} and coordinatorEpoch ${group.coordinatorEpoch}.`
+            : (prior || rebound) ? "Your group decision is recorded." : undefined)
+        } : { ...input, prompt: (prior || rebound) ? [input.prompt,
+          `Your group decision is recorded (${(prior ?? rebound)!.action.tool}). Call finish_task for your management task.`
         ].join("\n\n") : [input.prompt,
-          "Your previous turn ended without a formal group control decision. Continue in the same session and role. Supply the appropriate assigned group control action and finish_task; the system cannot decide the action for you."
+          "Call finish_task for your own management round; group/project completion is a separate authorized tool action and your tool channel remains open. Include any durable Agent-authored memory in finish_task."
         ].join("\n\n") },
         this.groupActivityAuthority(group)
       ).finally(() => this.#managementTaskInputs.delete(input.invocationId));
@@ -10064,6 +10261,20 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     }
     if (result.status !== "completed") {
       const hasFailure = failureState.unresolvedMessages.length > 0;
+      if (state.userIntervention?.status !== "pending") {
+        const blocker = await this.database().scopedApplicationRecoveryBlocker(state.id, root.id);
+        if (blocker && result.issues.every(issue => Boolean(issue.arrivalRequestId &&
+          blocker.arrivalIds.includes(issue.arrivalRequestId) && ["failure", "waiting_for_management"].includes(issue.kind)))) {
+          state.status = "interrupted";
+          state.phase = "collaboration:repair-required";
+          state.lastError = blocker.reason;
+          state.interruptedAt = nowIso();
+          finishWorkflowRecovery(state);
+          this.clearWorkflowRecoveryTimer(state.id);
+          await this.saveState(state);
+          return;
+        }
+      }
       if (state.userIntervention?.status === "pending") {
         state.status = "retrying";
         state.phase = "user-intervention-required";
@@ -10266,7 +10477,8 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     signal?: AbortSignal
   ): Promise<string> {
     // Memory remains in project records; it is no longer attached to a task.
-    return assignment;
+    if (state.git?.enabled) return assignment;
+    return `${assignment}\n\nBefore returning, call mcp__openfars_resident_control__finish_task and report completed work and remaining limitations.`;
   }
 
   private bindProjectStateTools(state: ProjectState, request: AgentRunRequest): void {
@@ -10388,8 +10600,12 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         agentId: request.agent, invocationId: request.invocationId, workspacePath: request.workspacePath,
         workflowRevision: state.workflowRevision ?? 1, ...(arrival ? { scopeId: arrival.groupRunId } : {}), input: await workflowGateInput(request) };
       const routes = arrival ? (await database.scopedGroupWorkflow(state.id, arrival.groupRunId)).routes : state.orchestration.routes;
-      await bindWorkflowGates(request, this.workflowGateJournal(state.id), origin, routes,
-        active ? { run: active, stage: active.gate.verifier.kind === "code" || active.decisionAgentId !== active.executorAgentId && request.agent === active.decisionAgentId ? "decision" : "check" } : undefined);
+      const loop = !ctx.groupRunId && nodeRun?.node.kind === "agent" && standaloneLoopRoute(state, origin.nodeId);
+      await bindWorkflowGates(request, this.workflowGateJournal(state.id), origin,
+        loop ? { ...routes, [origin.nodeId]: [{ kind: "strong", target: loop.target }] } : routes,
+        active ? { run: active, stage: active.gate.verifier.kind === "code"
+          ? active.status === "prepared" && request.agent === active.executorAgentId ? "check" : "decision"
+          : active.decisionAgentId !== active.executorAgentId && request.agent === active.decisionAgentId ? "decision" : "check" } : undefined);
       }
     }
     request.onPendingControlResults = async (inputId, session) => {
@@ -10452,10 +10668,11 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     }
     if (request.agent === "main" && !request.worktreeClosing && !request.terminalPushObservation && !request.terminalPushCoordination)
       this.bindConversationInbox(state, request);
-    this.attachUsageCallbacks(state, request, execution);
+    this.attachUsageCallbacks(state, request, request.executionContext, execution);
   }
 
-  private attachUsageCallbacks(state: ProjectState, request: AgentRunRequest, execution?: MemberExecution): void {
+  private attachUsageCallbacks(state: ProjectState, request: AgentRunRequest,
+    context: AgentRunRequest["executionContext"], execution?: MemberExecution): void {
     const priorUsage = request.onTokenUsage;
     const priorUsageFailure = request.onTokenUsagePersistenceFailure;
     request.onTokenUsage = async (usage) => {
@@ -10490,7 +10707,6 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
         await this.saveState(state);
         return;
       }
-      const context = request.executionContext;
       const scopedGroup = context && "groupRunId" in context && context.groupRunId
         ? (await this.database().scopedGroupRun(state.id, context.groupRunId)) : undefined;
       const appended = await this.database().appendUsage({
@@ -10581,7 +10797,6 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
       }
     };
     request.onTokenUsagePersistenceFailure = async (failure) => {
-      const context = request.executionContext;
       const groupRunId = context && "groupRunId" in context
         ? context.groupRunId
         : undefined;
@@ -10904,25 +11119,119 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     })}. Inspect current tool results and correct the specific condition in the original Session. Confirmed effects stay completed; observe any unknown remote result before retrying it. Read further evidence on demand.`;
   }
 
+  private async residentRepairPrompt(state: ProjectState, previousInvocationId: string | undefined,
+    missing: readonly string[], instruction?: string): Promise<string> {
+    const prompt = taskRepairPrompt(missing, instruction);
+    if (!previousInvocationId) return prompt;
+    const attempts = await this.database().failureAttempts(state.id);
+    const resolved = new Set(attempts.filter(item => item.status === "succeeded").map(item => item.metadata.resolvedAttemptId));
+    const rejection = attempts.filter(item => item.invocationId === previousInvocationId && item.scope === "control" &&
+      item.status === "failed" && !resolved.has(item.attemptId) && typeof item.metadata.tool === "string" &&
+      prompt.includes(item.metadata.tool)).at(-1);
+    return rejection ? `${prompt}\nLast rejection from ${rejection.metadata.tool}: ${boundedSharedText(rejection.redactedMessage, 500)}` : prompt;
+  }
+
+  private async hasCurrentTaskCompletion(
+    state: ProjectState,
+    execution: Pick<MemberExecution, "id" | "nodeRunId" | "agentId" | "ownershipEpoch">
+  ): Promise<boolean> {
+    if (state.git?.enabled) return Boolean(state.taskCompletions?.[execution.id]);
+    const event = await this.database().eventByRequestId(
+      state.id,
+      `workspace-finish:${executionEpochIdentity(execution)}`
+    );
+    return event?.type === "execution.workspace.task.completed" &&
+      event.executionId === execution.id &&
+      event.nodeRunId === execution.nodeRunId &&
+      event.agentId === execution.agentId &&
+      event.ownershipEpoch === execution.ownershipEpoch;
+  }
+
+  /** A finish_task receipt is immutable across physical recovery turns. The
+   * workspace execution still needs a completion fact for each new ownership
+   * epoch before its return can be accepted. */
+  private async carryWorkspaceTaskCompletionToCurrentEpoch(
+    state: ProjectState,
+    execution: Pick<MemberExecution, "id" | "nodeRunId" | "agentId" | "invocationId" | "ownershipEpoch">
+  ): Promise<void> {
+    if (state.git?.enabled || await this.hasCurrentTaskCompletion(state, execution)) return;
+    const completion = state.taskCompletions?.[execution.id];
+    if (!completion || completion.agent !== execution.agentId || completion.status !== "accepted") return;
+    await this.database().appendEvent({
+      projectId: state.id,
+      executionId: execution.id,
+      nodeRunId: execution.nodeRunId,
+      agentId: execution.agentId,
+      invocationId: execution.invocationId,
+      ownershipEpoch: execution.ownershipEpoch,
+      requestId: `workspace-finish:${executionEpochIdentity(execution)}`,
+      type: "execution.workspace.task.completed",
+      payload: {
+        callId: completion.callId,
+        source: "recovered_task_completion",
+        originalInvocationId: completion.invocationId
+      }
+    });
+  }
+
+  private async standaloneCodeGateRequirement(state: ProjectState, execution: MemberExecution, node: NodeRun | undefined,
+    selectedTarget?: string): Promise<string | undefined> {
+    if (execution.groupRunId || node?.node.kind !== "agent" || !state.orchestration.gates?.length) return undefined;
+    const edges = workflowRoutesForAgent(state.orchestration, node.node.nodeId);
+    const target = standaloneLoopRoute(state, node.node.nodeId)?.target ??
+      (edges.length === 1 && edges[0].kind === "strong" ? edges[0].target : selectedTarget);
+    if (!target || !state.orchestration.gates.some(gate => !gate.groupId && gate.id === target && gate.verifier.kind === "code")) return undefined;
+    const run = await this.database().workflowGate(state.id, gateRunId({ projectId: state.id, sourceRunId: node.id }, target));
+    const repair = (reason: string) => new CollaborationStateError("INVALID_STATE_TRANSITION",
+      `Code Gate ${target} for predecessor ${node.node.nodeId} cannot advance: ${reason}`,
+      { gateId: target, executionId: execution.id, nodeRunId: node.id });
+    if (!run || run.origin.executionId !== execution.id || run.executorAgentId !== execution.agentId)
+      throw repair("the frozen Gate input is missing or belongs to a different execution");
+    if (run.status === "error") throw repair(run.error ?? "the verifier recorded an error");
+    if (run.status === "running") throw repair("the original Shell call has an unknown outcome; inspect its retained evidence before replaying it");
+    if (run.status === "prepared")
+      return `Use workflow_gate with operation "prepare" and gateId "${target}". Report the actual complete Shell output from your prepared check with operation "report". If you have no such output, run the supplied verifier with its bound input in this workspace. Read the Gate before returning.`;
+    if (run.status === "result") {
+      if (!run.evidence) throw repair("the Gate result is missing its execution evidence");
+      return run.decisionAgentId === execution.agentId
+        ? `Use workflow_gate with operation "read" and gateId "${target}", then use "choose" with an eligible target from the recorded result.`
+        : undefined;
+    }
+    requireGateChoice(run, run.origin, target);
+    return undefined;
+  }
+
   private async completeAgentOwnedExecution(state: ProjectState, execution: MemberExecution,
     output: string, resident: CollaborationResidentHandle, signal: AbortSignal, base: string,
     routeDecision?: { targetNodeId: string; decisionRequestId: string }, retainedPull?: PullRequestRecord): Promise<{
       output: string; routeDecision?: { targetNodeId: string; decisionRequestId: string }
     }> {
-    const current = (await this.database().projectState(state.id)).executions.find(item => item.id === execution.id);
+    const projection = await this.database().projectState(state.id);
+    const current = projection.executions.find(item => item.id === execution.id);
     if (current?.status === "succeeded") return { output: current.output ?? output, routeDecision };
+    const node = projection.nodeRuns.find(item => item.id === execution.nodeRunId);
+    const repairCheck = node?.gateRunId && execution.taskId === codeGateRepairTaskId(node.gateRunId);
+    const gateRequirement = async () => {
+      if (!repairCheck) return this.standaloneCodeGateRequirement(state, execution, node, routeDecision?.targetNodeId);
+      const gate = await this.database().codeGateRepairJournal(state.id, execution.id);
+      if (!gate) throw new WorkflowGateRepairError("The code Gate repair lost its original execution journal");
+      return codeGateRepairRequirement(gate);
+    };
+    let previousInvocationId = execution.invocationId;
     let repairInvocationId: string | undefined;
     const supervision = await superviseTask<AgentRunResult>({
       key: `${state.id}:${execution.id}`, value: { handoff: output }, signal,
       inspect: async () => {
-        if (!state.git?.enabled) return [!state.taskCompletions?.[execution.id] && "finish_task",
-          ...await resident.supervisionActions?.() ?? []].filter(Boolean) as string[];
+        const gate = await gateRequirement();
+        if (repairCheck) return gate ? [gate] : [];
+        if (!state.git?.enabled) return [!(await this.hasCurrentTaskCompletion(state, execution)) && "finish_task",
+          gate, ...await resident.supervisionActions?.() ?? []].filter(Boolean) as string[];
         const facts = await this.standaloneGitFacts(state, execution);
         const synchronized = agentGitFactsSynchronized(facts, base);
         const delivery = agentGitDeliveryStatus({ executionId: execution.id, ownershipEpoch: execution.ownershipEpoch,
           headSha: facts.pushedHeadSha, pull: facts.pullRequest, synchronized,
           operations: (await this.database().projectState(state.id)).operations });
-        const missing = [!state.taskCompletions?.[execution.id] && "finish_task",
+        const missing = [!(await this.hasCurrentTaskCompletion(state, execution)) && "finish_task", gate,
           ...delivery.missingActions.map(action => action === "git_push" && retainedPull
             ? `Observe the retained PR #${retainedPull.providerNumber} and finish its original delivery` : action),
         ...await executionWorktreeClosingActions((await this.git(state.id)), execution, signal),
@@ -10947,28 +11256,42 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
       },
       invoke: async (attempt, missing) => this.submitResident(state, resident, signal, {
         inputId: `execution-supervision:${execution.id}:${attempt}`, invocationId: repairInvocationId!,
-        prompt: !state.git?.enabled ? `Continue the same task and supply the missing ${missing.join(", ")}.` : `Continue the original task in this session and directory. Current remaining facts: ${missing.join("; ")}. Inspect the available tool results and do what you can to correct these omissions. Preserve confirmed operations and the existing PR; do not repeat a successful merge. Return the available result and the actual remaining limitations if you cannot finish. Existing task and Git evidence: ${JSON.stringify({
-          ...(await this.standaloneGitFacts(state, execution)), worktreePath: execution.worktreePath,
-          taskInstructions: (await this.database().projectState(state.id)).tasks.find(task => task.id === execution.taskId)?.assignment })}.`
+        supervision: true, prompt: await this.residentRepairPrompt(state, previousInvocationId, missing)
       }, (await this.executionActivityAuthority(state.id, execution))),
       accept: async result => {
+        previousInvocationId = repairInvocationId;
         await this.database().appendEvent({ projectId: state.id, executionId: execution.id,
           ownershipEpoch: execution.ownershipEpoch, agentId: execution.agentId, invocationId: repairInvocationId,
           requestId: `execution-supervision-returned:${repairInvocationId}`, type: "execution.supervision.returned", payload: {} });
+        if (repairCheck) return;
         await this.persistArtifactPublicationIntents(state, execution, result);
         routeDecision = (await this.persistStandaloneRouteDecision(state, execution, result)) ?? routeDecision;
       },
       record: async (outcome, missing, reason) => {
         await this.database().appendEvent({ projectId: state.id, executionId: execution.id,
           ownershipEpoch: execution.ownershipEpoch, agentId: execution.agentId,
-          requestId: `execution-supervision-result:${execution.id}:${outcome}`, type: "execution.supervision.finished",
+          requestId: `execution-supervision-result:${executionEpochIdentity(execution)}:${outcome}`, type: "execution.supervision.finished",
           payload: { outcome, missing, ...(reason ? { reason } : {}) } });
       }
     });
     output = supervisionHandoff(supervision.value.handoff ?? output, supervision);
-    if (!state.git?.enabled && (supervision.outcome !== "resolved" || !output.trim())) {
+    if (supervision.outcome !== "resolved" && state.orchestration.gates?.length) {
+      // An unconfirmed inspection or failed verifier must not retire the task as successful.
+      try {
+        const missing = await gateRequirement();
+        if (repairCheck) throw new WorkflowGateRepairError(`Code Gate repair ended with ${supervision.outcome}: ${missing ?? supervision.remaining.join(", ")}`);
+        if (missing) throw new CollaborationStateError("INVALID_STATE_TRANSITION",
+          `Code Gate supervision ended with ${supervision.outcome} for ${execution.agentId}: ${missing}`,
+          { executionId: execution.id, ownershipEpoch: execution.ownershipEpoch, missing: supervision.remaining });
+      } catch (error) {
+        await this.closeResidentForTerminal(state, execution.id, resident);
+        throw error;
+      }
+    }
+    if (!repairCheck && !state.git?.enabled && (supervision.outcome !== "resolved" || !output.trim())) {
       await this.closeResidentForTerminal(state, execution.id, resident);
-      throw new Error("Workspace task requires a handoff, finish_task and a confirmed native stop");
+      throw new WorkspaceTaskRepairRequiredError(execution.id, execution.ownershipEpoch,
+        supervision.remaining, supervision.outcome);
     }
     await this.database().prepareExecutionRetirement(state.id, execution.id, execution.ownershipEpoch, output);
     await this.closeResidentForTerminal(state, execution.id, resident);
@@ -10977,6 +11300,13 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
 
   private async settleRetiredExecution(state: ProjectState, execution: MemberExecution, output: string,
     stopEvidence: Readonly<Record<string, unknown>>, signal: AbortSignal): Promise<string> {
+    if (await this.database().codeGateRepairJournal(state.id, execution.id)) {
+      await this.database().completeExecution({ projectId: state.id, executionId: execution.id,
+        ownershipEpoch: execution.ownershipEpoch, output, stopEvidence: { observation: stopEvidence, nativeStopConfirmed: true,
+          executionId: execution.id, invocationId: execution.invocationId, ownershipEpoch: execution.ownershipEpoch },
+        requestId: `complete-${executionEpochIdentity(execution)}` });
+      return output;
+    }
     if (!state.git?.enabled) {
       await this.database().appendEvent({ projectId: state.id, executionId: execution.id, nodeRunId: execution.nodeRunId,
         ownershipEpoch: execution.ownershipEpoch, agentId: execution.agentId, requestId: `workspace-return:${executionEpochIdentity(execution)}`,
@@ -11030,8 +11360,15 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     if (!node) throw new Error("Standalone node disappeared during completion");
     const routeEmissionId = `route-${node.id}`;
     const persistedOutbox = projection.routeOutbox.find((item) => item.routeEmissionId === routeEmissionId);
+    // The Worker has delivered and stopped. Check a queued change before fixing
+    // its next edge in the outbox; a committed route remains replayable as-is.
+    if (node.node.kind === "agent" && !persistedOutbox && !suppliedRouteDecision) {
+      await this.applyWaitingWorkflowAdjustments(state, execution.id);
+      signal.throwIfAborted();
+    }
     const edges = workflowRoutesForAgent(state.orchestration, node.node.nodeId);
     const strong = edges.filter((edge) => edge.kind === "strong");
+    const loopRoute = standaloneLoopRoute(state, node.node.nodeId);
     let target: string;
     let route: Parameters<CollaborationStateDatabase["completeStandaloneNode"]>[0]["route"];
     let loopTransition: StandaloneLoopTransition | undefined;
@@ -11079,27 +11416,12 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
       completionOutput = gateFeedback(chosen);
       route = chosen.targets.length === 1 && !chosen.gate.rules ? { kind: "fixed", targetNodeId: target }
         : { kind: "weak", targetNodeId: target, selectedByAgentId: chosen.decisionAgentId, decisionRequestId: chosen.id };
-    } else if (state.orchestration.loops?.some((loop) => loop.from === node.node.nodeId)) {
+    } else if (loopRoute) {
       // A finite root Loop is a graph-level transition. It takes precedence
       // over the source node's configured edge and is recorded with the route
       // so a restart consumes the same decision rather than counting again.
-      const loop = state.orchestration.loops.find((entry) => entry.from === node.node.nodeId)!;
-      const iterations = loopIterationCount(state.loopIterations, loop.id);
-      const alreadyExhausted = iterations >= loop.maxIterations;
-      const nextIterations = alreadyExhausted ? iterations : iterations + 1;
-      const exhausted = alreadyExhausted || nextIterations >= loop.maxIterations;
-      const batch = loopIterationCount(state.loopBatches, loop.id) +
-        (iterations === 0 && !alreadyExhausted ? 1 : 0);
-      const totalIterations = loopIterationCount(state.loopTotalIterations, loop.id) +
-        (alreadyExhausted ? 0 : 1);
-      loopTransition = {
-        id: loop.id,
-        iterations: nextIterations,
-        batch,
-        totalIterations,
-        exhausted
-      };
-      target = exhausted ? loop.exitTo : loop.to;
+      loopTransition = loopRoute.transition;
+      target = loopRoute.target;
       route = { kind: "fixed", targetNodeId: target };
     } else if (strong.length === 1 && edges.length === 1) {
       target = strong[0].target;
@@ -11814,6 +12136,8 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     const routeCandidates = [...candidates];
     request.workflowContext = { scope: "global", sourceNodeId: sourceNode?.node.nodeId ?? sourceAgentId,
       purpose: "outer-routing", candidates: routeCandidates };
+    if (retainedAccepted.length) contextSources.list("main-route-accepted-actions", "Accepted Main actions",
+      retainedAccepted.map(({ callId, action }) => ({ callId, action })));
     request.contextSources = contextSources.sources;
     request.nativeInputNotices = pendingInputs.map(input => input.text);
     Object.assign(inputs, await prepareWorkflowContext(request, inputs, (await this.database().authoritativeWorkflowFiles(state.id))));
@@ -11828,34 +12152,27 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     // Transport current capability/receipt facts, never choose Main's action.
     // A retained session can recall an old rejection as if it happened again;
     // its prose is not a live tool receipt and cannot replace an assigned MCP.
+    const allowedRouteTargets = routeCandidates.filter(target => target !== "finish" || allowFinishRoute);
     const currentFormalTools = [
-      ...(routeCandidates.some(target => target !== "finish" || allowFinishRoute) ? ["route_to_agent"] : []),
+      ...(allowedRouteTargets.length ? [`route_to_agent (target: ${allowedRouteTargets.join(", ")})`] : []),
       ...(allowUserIntervention ? ["request_user"] : []),
       ...(sourceIsMain && allowWorkflowReconfiguration ? ["apply_workflow"] : []),
       ...(canComplete ? ["complete_project"] : [])
     ];
-    const managementToolInstructions = (taskCompleted = false) => [
-      ...mainRouteTargetInstructions(sourceIsMain, routeCandidates),
-      `Current authorized formal decision tools: ${JSON.stringify(currentFormalTools)}. Use the callable tool names exposed by this Harness, including their MCP namespace when present; choose the authorized action yourself. select_display alone is not a formal orchestration decision.`,
-      "Earlier session text, memory and handoffs are historical context, not current tool receipts. Use the actual current tool returns to assess success or failure; do not report a remembered rejection as a newly executed call. Read the current Inbox and authoritative state when needed.",
-      ...(allowWorkflowReconfiguration && inputs.workflowAuthoringPath ? [
-        `The original task's writable authoring proposal is ${inputs.workflowAuthoringPath}. If you choose to change it, use the Harness native file/edit tools with this exact authoring path, preserve the proposal contract, and submit that proposal with apply_workflow. A text description does not edit or apply a file.`,
-        "Historical proposal snapshots may exist under .scienceevolve/management in your current read-only workspace. They are unaccepted drafts, not applied configuration. If earlier unfinished edits matter, inspect them yourself with the assigned filesystem tools and reconcile them with the authoritative workflow and your current bound proposal; the system does not choose or transplant their business edits."
-      ] : []),
-      taskCompleted
-        ? "finish_task for this original management task is already accepted. Preserve its immutable content; only supply the missing authorized formal action."
-        : "Call finish_task for your own Main management task, including any durable Agent-authored memory. Recording a route or project decision does not finish your task; finishing your task keeps the tool channel open for the separate authorized decision."
-    ];
-    const turn = {
-      inputId: turnInputId,
-      invocationId,
-      prompt: [assignment,
-        ...(retainedAccepted.length ? [
-          "Continue the original management task/session. Its formal decisions are retained and must not be replaced. Supply the missing finish_task for the current recovered authority.",
-          `Retained accepted actions: ${JSON.stringify(retainedAccepted.map((fact) => fact.action))}.`
-        ] : [])].join("\n\n")
-    };
-    let activeRouteTurn = turn;
+    const decisionReminder = currentFormalTools.length
+      ? `Submit your next decision with ${currentFormalTools.join(" or ")}.`
+      : "No formal decision tool is available in this turn. State this limitation in your handoff.";
+    // A recovered physical handle may need its permissions and role again.
+    // Keep the full assignment in its Inbox and the accepted calls in the index.
+    const recoveredPrompt = retainedAccepted.length ? [
+      ...pendingInputs.map(input => input.text),
+      ...(answeredIntervention ? [workflowMessagesText([{ sender: "user", body: answeredIntervention.response ?? "" }])] : []),
+      `Already recorded: ${[...new Set(retainedAccepted.map(fact => fact.action.tool))].join(", ")}. See main-route-accepted-actions for details and your Inbox for the assignment.`,
+      await this.residentRepairPrompt(state, latestAttempt?.invocationId, ["finish_task"],
+        retainedAccepted.some(fact => fact.action.tool !== "select_display") ? undefined : decisionReminder)
+    ].join("\n\n") : undefined;
+    const turn = { inputId: turnInputId, invocationId, prompt: recoveredPrompt ?? assignment };
+    let activeRouteTurn: CollaborationResidentInput = turn;
     let repairReservation: CollaborationEvent | undefined;
     let activeRouteTurnClosed = false;
     let routeResidentClosed = false;
@@ -11937,7 +12254,8 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
           let result: AgentRunResult;
           let outcome: "completed" | "failed" | "cancelled" = "failed";
           try {
-            result = await submitManagementTurn(this.submitNativeTurn(state, handle, submittedTurn), repairReservation, this.database());
+            result = await submitManagementTurn(this.submitNativeTurn(state, handle, submittedTurn,
+              !submittedTurn.supervision && !(recoveredPrompt && submittedTurn.inputId === turnInputId)), repairReservation, this.database());
             outcome = "completed";
           } finally {
             nativeMainInvocation = undefined;
@@ -12001,16 +12319,12 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
             }
           });
           if (!("attempt" in step)) return undefined;
+          const decisionInstruction = missing.includes("formal Main orchestration action")
+            ? decisionReminder
+            : accepted.some(fact => fact.action.tool !== "select_display") ? "Your formal decision is recorded." : undefined;
           activeRouteTurn = { inputId: `${turnInputId}:supervision:${step.attempt}`, invocationId: repairInvocationId,
-            prompt: [assignment, `Continue the same management task. Remaining facts: ${step.remaining.join("; ")}.`,
-              ...managementToolInstructions((await this.mainRouteTaskCompleted(state.id, sourceNodeRunId, attempt, turnInputId))),
-              ...(missing.includes("formal Main orchestration action") ? [
-                "To advance the Workflow, submit your next decision through a currently authorized tool. A text handoff or finish_task alone leaves the Workflow here.",
-                ...(allowUserIntervention ? ["If progress genuinely depends on a User decision, call request_user with the specific question and why the answer is needed."] : [])
-              ] : []),
-              "Preserve accepted actions and actual tool results. Do what you can and return the existing result and actual limitations if anything remains.",
-              ...(accepted.length ? [`Accepted actions: ${JSON.stringify(accepted.map(fact => fact.action))}.`] : [])
-            ].join("\n\n") };
+            supervision: true, prompt: await this.residentRepairPrompt(state, completedTurn.invocationId,
+              step.remaining.filter(item => item !== "formal Main orchestration action"), decisionInstruction) };
           await this.publishProjection(state, (await this.database().projectState(state.id)));
           activeRouteTurnClosed = false;
           await this.startRuntimeActivity(state, routeAuthority, { kind: "turn", phase: "model:running",
@@ -13067,7 +13381,8 @@ export class CollaborationRuntimeCoordinator implements CollaborationRuntimeLife
     if (["paused", "completed", "cancelled", "stopped"].includes(state.status)) {
       await this.#invocationDispatcher?.flush?.(state.id);
       if (usesCollaborationScheduler(state) && (hasUserWorkflowPause(state) || ["completed", "cancelled", "stopped"].includes(state.status)))
-        await this.database().closeMainConversations(state.id, "Project left its running state before Main replied");
+        await this.database().closeMainConversations(state.id, "Project left its running state before Main replied",
+          canQueueMainConversation(state) ? { processingOnly: true } : undefined);
     }
     checkpointWorkflowRecovery(state, { delayMs: this.#harnessRecoveryDelayMs });
     if (["completed", "cancelled"].includes(state.status)) finishWorkflowRecovery(state);
@@ -13701,16 +14016,6 @@ async function writeImmutableRecoveryFile(
 }
 
 
-/** Describe terminal authority without hiding a legal finish candidate. */
-export function mainRouteTargetInstructions(sourceIsMain: boolean, candidates: readonly string[]): string[] {
-  return [
-    `Allowed route targets: ${candidates.join(", ") || "none"}.`,
-    ...(candidates.includes("finish") ? [sourceIsMain
-      ? "finish is an authorized terminal choice: use complete_project if the project is ready to end."
-      : "finish is an authorized workflow terminal route: use route_to_agent with target finish and a non-empty assignment if this path is ready to end. This is separate from finish_task for your own management task."] : [])
-  ];
-}
-
 function assertScopedSessionIdentity(state: ProjectState, agentId: string): void {
   const prefix = `${agentId}::collaboration:`;
   const scopedKeys = new Set([
@@ -13794,18 +14099,7 @@ function mergeProjection(
     state.status = runtime.status;
     state.phase = runtime.phase;
   }
-  const executionTasksByAgent = new Map<string, Set<string>>();
-  for (const execution of projection.executions) {
-    const tasks = executionTasksByAgent.get(execution.agentId) ?? new Set<string>();
-    tasks.add(execution.taskId);
-    executionTasksByAgent.set(execution.agentId, tasks);
-  }
-  state.executionCounts = Object.fromEntries(
-    state.orchestration.agents.map(({ name }) => [
-      name,
-      executionTasksByAgent.get(name)?.size ?? 0
-    ])
-  );
+  state.executionCounts = projectionExecutionCounts(state.orchestration, projection.executions);
   state.collaboration = {
     stateRevision: projection.stateRevision,
     ...(projection.businessState?.length ? { businessState: structuredClone(projection.businessState) } : {}),
@@ -13816,6 +14110,16 @@ function mergeProjection(
     routeOutbox: structuredClone(projection.routeOutbox),
     usage: structuredClone(projection.usage)
   };
+}
+
+function projectionExecutionCounts(orchestration: AgentOrchestrationTemplate, executions: readonly MemberExecution[]): Record<string, number> {
+  const executionTasksByAgent = new Map<string, Set<string>>();
+  for (const execution of executions) {
+    const tasks = executionTasksByAgent.get(execution.agentId) ?? new Set<string>();
+    tasks.add(execution.taskId);
+    executionTasksByAgent.set(execution.agentId, tasks);
+  }
+  return Object.fromEntries(orchestration.agents.map(({ name }) => [name, executionTasksByAgent.get(name)?.size ?? 0]));
 }
 
 function collaborationSourceSeq(event: TimelineEvent): number {
@@ -14092,6 +14396,18 @@ function classifyDurableFailure(
       invalidField: error.rejection.invalidField,
       currentRevision: error.rejection.currentRevision,
       workflowRevision: error.rejection.workflowRevision
+    };
+  } else if (error instanceof WorkflowGateRepairError) {
+    errorCode = error.code;
+    retryable = false;
+  } else if (error instanceof WorkspaceTaskRepairRequiredError) {
+    errorCode = error.code;
+    retryable = false;
+    details = {
+      executionId: error.executionId,
+      ownershipEpoch: error.ownershipEpoch,
+      missing: [...error.missing],
+      outcome: error.outcome
     };
   } else if (error instanceof CollaborationGitError) {
     scope = "git";

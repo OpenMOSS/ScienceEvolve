@@ -107,13 +107,26 @@ describe("search tree Git authority", () => {
   });
   it("ST-07 keeps immutable original inputs and query operations never commit", async () => {
     const { store, inputs } = await fixture();
-    await fs.writeFile(path.join(inputs, "seed.bin"), Buffer.from([0, 255, 12]));
+    const original = Buffer.alloc(24 * 1024, 0xff);
+    await fs.writeFile(path.join(inputs, "seed.bin"), original);
     const saved = await store.initialize({ root: { name: "Input", inputFiles: ["seed.bin"] }, directions: [direction] }, inputs);
     await fs.writeFile(path.join(inputs, "seed.bin"), "changed by task");
-    expect(await store.request(user, { operation: "input", path: "seed.bin" })).toMatchObject({ content: Buffer.from([0, 255, 12]).toString("base64") });
+    expect(await store.request(user, { operation: "input", path: "seed.bin" })).toMatchObject({ content: original.toString("base64") });
     await store.request(user, { operation: "overview" });
     await store.request(user, { operation: "subtree", nodeId: "root" });
     expect((await store.snapshot()).revision).toBe(saved.revision);
+  });
+  it("reads and updates committed trees larger than the Git diagnostic preview", async () => {
+    const { store, inputs } = await fixture();
+    const directions = ["first", "second"].map(id => ({ ...direction, id, description: "研究方向".repeat(2400) }));
+    const saved = await store.initialize({ root: { name: "Root" }, directions }, inputs);
+    expect(await store.request(agent, { operation: "overview" })).toMatchObject({ revision: saved.revision,
+      nodes: directions.map(({ id }) => ({ id })) });
+    const request = put({ ...candidate, parentId: "first" }, saved.revision, "add-candidate");
+    const updated = await store.request(agent, request) as SearchTreeSnapshot;
+    expect(updated.tree.nodes).toEqual([...directions, request.node]);
+    expect(await store.request(agent, request)).toEqual(updated);
+    expect(await store.snapshot(saved.revision)).toEqual(saved);
   });
   it("ST-03/08 rejects malformed initial plans and exposes an on-demand query contract", () => {
     expect(() => searchTreeConfigSchema.parse({ root: { name: "Root" }, directions: [{ ...direction, parentId: "speed" }] })).toThrow("cycle");

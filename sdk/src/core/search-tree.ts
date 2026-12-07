@@ -66,9 +66,13 @@ export class SearchTreeStore {
     const result = await this.command(["rev-parse", "--verify", "--quiet", ref], undefined, undefined, [0, 1]);
     return result.code === 0 ? sha.parse(result.stdout.trim()) : undefined;
   }
+  private async readBlob(object: string): Promise<string> {
+    const result = await this.runner.run({ cwd: this.repositoryPath, args: ["cat-file", "blob", object], completeOutput: true });
+    return result.stdout;
+  }
   private async document(revision: string): Promise<SearchTreeDocument> {
     sha.parse(revision);
-    const doc = JSON.parse((await this.command(["show", `${revision}:tree.json`])).stdout) as SearchTreeDocument;
+    const doc = JSON.parse(await this.readBlob(`${revision}:tree.json`)) as SearchTreeDocument;
     if (doc.schemaVersion !== 1 || doc.projectId !== this.projectId || doc.root?.id !== "root" || doc.root.kind !== "root" || !Array.isArray(doc.root.inputs))
       throw new Error("Invalid search tree document identity");
     doc.nodes = z.array(searchTreeNodeSchema).max(10000).parse(doc.nodes);
@@ -162,7 +166,7 @@ export class SearchTreeStore {
     if (request.operation === "input") {
       const input = tree.root.inputs.find(input => input.path === request.path);
       if (!input) throw new Error("Initial input is not part of this tree");
-      const content = JSON.parse((await this.command(["cat-file", "blob", input.blob])).stdout);
+      const content = JSON.parse(await this.readBlob(input.blob));
       if (content.encoding !== "base64" || digest(Buffer.from(content.content, "base64")) !== input.sha256) throw new Error("Initial input snapshot integrity failure");
       return { ...input, ...content };
     }

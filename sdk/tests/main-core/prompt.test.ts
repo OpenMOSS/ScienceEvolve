@@ -89,9 +89,9 @@ describe("Agent prompt contracts", () => {
     expect(MAIN_SYSTEM_PROMPT).toContain("Use message as the only natural-language");
     expect(MAIN_SYSTEM_PROMPT.split(MAIN_ORCHESTRATION_POLICY)).toHaveLength(2);
     expect(MAIN_SYSTEM_PROMPT).toContain("Never invent a route target or bypass product state");
-    expect(MAIN_SYSTEM_PROMPT).toContain("Change future Agents or topology only through apply_workflow");
+    expect(MAIN_SYSTEM_PROMPT).toContain("When the current authorized tools expose apply_workflow");
     expect(MAIN_SYSTEM_PROMPT).toContain("handoff as an index to evidence, not proof");
-    expect(MAIN_SYSTEM_PROMPT).toContain("never repeat the same failed assignment unchanged");
+    expect(MAIN_SYSTEM_PROMPT).toContain("Never repeat the same failed assignment unchanged");
     expect(MAIN_SYSTEM_PROMPT).toContain("never creates User authorization");
     expect(MAIN_SYSTEM_PROMPT).toContain("absolute path inside the project workspace");
     expect(MAIN_SYSTEM_PROMPT).toContain("re-read the target file's current contents");

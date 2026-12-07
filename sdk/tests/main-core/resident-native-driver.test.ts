@@ -320,6 +320,20 @@ describe("ResidentTurnActivityClock", () => {
     expect(codec.observe(frame)).toMatchObject({ activities: [activity] });
   });
 
+  it("closes a rejected Pi call by ID without exposing its invalid name in the watchdog", () => {
+    const clock = new ResidentTurnActivityClock({ modelTimeoutMs: 1000, toolTimeoutMs: 5000 }, vi.fn());
+    const codec = piRpcCodec();
+    const frame = { toolCallId: "bad-name", toolName: "not\na tool" };
+    clock.begin({ harnessId: "pi", invocationId: "inv-rejected" });
+    try {
+      clock.observe(codec.observe({ ...frame, type: "tool_execution_start" })!);
+      expect(clock.snapshot()).toMatchObject({ deadlineType: "tool-activity-idle", toolCallId: "bad-name" });
+      expect(clock.snapshot()).not.toHaveProperty("toolName");
+      clock.observe(codec.observe({ ...frame, type: "tool_execution_end", isError: true })!);
+      expect(clock.snapshot()).toMatchObject({ deadlineType: "model-activity-idle", lastActivityType: "tool.failed" });
+    } finally { clock.end(); }
+  });
+
   it("matches conflicting DSH result IDs to the active tool call", () => {
     const codec = dshSdkCodec();
     expect(codec.observe({ method: "session.event", params: { event: {

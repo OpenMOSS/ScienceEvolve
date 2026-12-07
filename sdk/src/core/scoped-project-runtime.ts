@@ -42,7 +42,7 @@ import { createR11GatewayFetch } from "./acceptance-r11.js";
 import type { WorkflowAdjustmentPublication } from "./workflow-adjustments.js";
 import { sameDurableSession } from "./control-result-receipts.js";
 import { GitInputError } from "./collaboration-git/errors.js";
-import { MAX_TASK_REPAIR_WAKEUPS, submitManagementTurn, superviseTask, supervisionError, supervisionHandoff } from "./task-supervision.js";
+import { MAX_TASK_REPAIR_WAKEUPS, submitManagementTurn, superviseTask, supervisionError, supervisionHandoff, taskRepairPrompt } from "./task-supervision.js";
 
 export interface ScopedProjectRuntimeDependencies {
   database: CollaborationStateDatabase;
@@ -65,12 +65,12 @@ export interface ScopedProjectRuntimeDependencies {
   managementInputs(group: ScopedGroupRunRecord, invocationId: string, inbox: string, runtime: string, allowEdit: boolean): Promise<InvocationInputs>;
   /** A pending user Pause or durable cancellation defers new management
    * rounds before they claim/open a resident. */
-  assertManagementActive?(): void;
+  assertManagementActive?(): void | Promise<void>;
   /** Wait out Pause before opening any scoped resident, then keep open and
    * registration inside the native safe-point boundary. */
   withNativeLaunchFence?<T>(action: () => Promise<T>): Promise<T>;
   /** The existing lifecycle owns pause-safe turns and all live handles. */
-  submit(handle: CollaborationResidentHandle, turn: { inputId: string; invocationId: string; prompt: string },
+  submit(handle: CollaborationResidentHandle, turn: { inputId: string; invocationId: string; prompt: string; supervision?: true },
     retainNativeReturn?: (result: AgentRunResult) => void | Promise<void>): Promise<AgentRunResult>;
   register(key: string, handle: CollaborationResidentHandle): void;
   unregister(key: string): void;
@@ -480,7 +480,7 @@ export class ScopedProjectRuntime {
         reserve: async missing => await d.database.reserveScopedFinalSupervisionRepair({ projectId: d.state.id,
           executionId: integration.id, groupRunId: group.id, ownershipEpoch: integration.ownershipEpoch, invocationId, missing }),
         invoke: async (attempt, missing) => d.submit(handle!, { inputId: `scoped-final:${integration.id}:supervision:${attempt}`, invocationId,
-          prompt: `Continue the original final delivery task in this session. Remaining facts: ${missing.join("; ")}. Inspect the actual provider results and preserve confirmed operations. Do what you can and return the existing result and actual limitations if anything remains.` }),
+          supervision: true, prompt: taskRepairPrompt(missing) }),
         record: async (outcome, missing, reason) => {
           await d.database.appendEvent({ projectId: d.state.id, agentId, invocationId,
             type: "execution.supervision.finished", payload: { executionId: integration.id, ownershipEpoch: integration.ownershipEpoch,
@@ -878,7 +878,15 @@ export class ScopedProjectRuntime {
       selectedWeakTarget = (await d.database.scopedArrivalRouteDecision(d.state.id, input.arrival.requestId))?.targetNodeId;
     }
     if (weak.length && !selectedWeakTarget && !gateDecisionPending) throw new Error("Scoped weak route requires a formal current local decision");
-    try { await d.storage.writeHandoff(d.state, input.execution.agentId, input.invocationId, output || "Business turn completed."); }
+    try {
+      await d.storage.writeHandoff(
+        d.state,
+        input.execution.agentId,
+        input.invocationId,
+        output || "Business turn completed.",
+        input.execution.id
+      );
+    }
     catch (error) { console.warn(`Returned Agent handoff view unavailable (${input.execution.id}): ${supervisionError(error)}`); }
     if (!d.state.git?.enabled) return { output, selectedWeakTarget };
     const facts = this.agentGitFacts.get(input.invocationId);
@@ -944,7 +952,7 @@ export class ScopedProjectRuntime {
           if (!(error instanceof ScopedManagementDeferredError) || !(await pendingHandoff())) throw error;
           do {
             this.d.signal.throwIfAborted();
-            this.d.assertManagementActive?.();
+            await this.d.assertManagementActive?.();
             await new Promise(resolve => setTimeout(resolve, 100));
           } while ((await pendingHandoff()) && (await this.d.database.projectState(this.d.state.id)).stateRevision === revision);
         }
@@ -971,17 +979,17 @@ export class ScopedProjectRuntime {
   private async performManagement(group: ScopedGroupRunRecord, purpose: "plan" | "route" | "root-route" | "recover" | "complete" | "assist", sourceArrivalRequestId: string | undefined, context: string, globalMain: boolean,
     routeContext: { sourceArrivalGroupRunId?: string; sourceOuterNodeRunId?: string; routeCandidates?: string[] } = {}): Promise<void> {
     const d = this.d;
-    if (purpose === "recover" && !(await d.database.scopedRecoveryCandidates(d.state.id, group.id, globalMain)).length) return;
+    if (purpose === "recover" && !(await d.database.scopedManageableRecoveryCandidates(d.state.id, group.id, globalMain)).length) return;
     // A management job may have waited in managementTail since the user
     // requested Pause. Check before doing any new durable work and after each
     // asynchronous preparation boundary below. The scheduler turns this
     // sentinel into ordinary waiting and keeps the job retryable on Resume.
-    d.assertManagementActive?.();
+    await d.assertManagementActive?.();
     await d.applyWaitingWorkflowAdjustments?.();
-    d.assertManagementActive?.();
+    await d.assertManagementActive?.();
     const invocationId = `inv_${randomUUID().replaceAll("-", "")}`;
     const runtime = await d.storage.invocationRuntimePath(d.state.id, invocationId);
-    d.assertManagementActive?.();
+    await d.assertManagementActive?.();
     group = (await d.database.scopedGroupRun(d.state.id, group.id))!;
     const completedGroup = group.status === "completed";
     const agentId = globalMain ? "main" : group.leaderAgentId;
@@ -1014,8 +1022,7 @@ export class ScopedProjectRuntime {
       const source = sourceArrivalRequestId ? (await d.database.scopedArrivals(sourceArrivalGroupRunId)).find((item) => item.requestId === sourceArrivalRequestId) : undefined;
       const routeCandidates = routeContext.routeCandidates ?? (source?.status === "skipped" ? [...workflow.nodes.map((node) => node.nodeId), "finish"]
         : source ? ((await d.database.scopedGroupWorkflow(d.state.id, sourceArrivalGroupRunId)).routes[source.targetNodeId] ?? []).filter((edge) => edge.kind === "weak").map((edge) => edge.target) : []);
-      const recoveryCandidates = (await d.database.scopedRecoveryCandidates(d.state.id, group.id, globalMain))
-;
+      const recoveryCandidates = await d.database.scopedManageableRecoveryCandidates(d.state.id, group.id, globalMain);
       const recoveryOptions = await d.database.scopedRecoveryOptions(d.state.id, group.id, globalMain, recoveryCandidates);
       const failedArrivalRequestIds = recoveryCandidates.map((item) => item.arrivalRequestId);
       const ordinaryFailureIds = recoveryCandidates.filter(item => item.kind !== "worktree-closing").map(item => item.arrivalRequestId);
@@ -1118,15 +1125,15 @@ export class ScopedProjectRuntime {
       const assignment = workflowMessagesText(messages);
 
       const inbox = await d.storage.writeInbox(d.state, agentId, invocationId, assignment);
-      d.assertManagementActive?.();
+      await d.assertManagementActive?.();
       const inputs = await d.managementInputs({ ...group, leaderAgentId: agentId }, invocationId, inbox, runtime, allowEdit);
-      d.assertManagementActive?.();
+      await d.assertManagementActive?.();
       const request = await this.request(agentId, invocationId, inputs.workspacePath, runtime, inputs.inboxPath, assignment,
         { role: "leader", nodeRunId: await this.rootNode(group), groupRunId: group.id, coordinatorEpoch: claim.coordinatorEpoch });
       request.contextSources = [...sources.sources, ...(request.contextSources ?? [])];
       request.nativeInputNotices = [...pendingInputs.map(input => input.text),
         ...leaderRequests.map(message => `Explicit Leader request ${message.requestId}:\n${message.payload.message}`)];
-      d.assertManagementActive?.();
+      await d.assertManagementActive?.();
       if (pendingInputs.length || leaderRequests.length) {
         const priorNativeInput = request.onNativeUserInput;
         const mainInvocation = d.state.mainInvocationSeq + 1;
@@ -1171,9 +1178,9 @@ export class ScopedProjectRuntime {
         allowReconfiguration: allowEdit, ...(sourceArrivalRequestId ? { sourceArrivalRequestId } : {}),
         ...(routeContext.sourceOuterNodeRunId ? { sourceOuterNodeRunId: routeContext.sourceOuterNodeRunId } : {}) };
       const openAndRegister = async (): Promise<CollaborationResidentHandle> => {
-        d.assertManagementActive?.();
+        await d.assertManagementActive?.();
         const filesystemAuthorityInput = await d.filesystem();
-        d.assertManagementActive?.();
+        await d.assertManagementActive?.();
         // Once this boundary starts, Pause must wait until open and register
         // both complete so it can pause the exact resident that was opened.
         launchBegan = true;
@@ -1305,7 +1312,7 @@ export class ScopedProjectRuntime {
         signal: d.signal, inspect: async () => [...(await missing()), ...await handle!.supervisionActions?.() ?? []]
           .filter((value): value is string => typeof value === "string"),
         reserve: async absent => {
-          d.assertManagementActive?.();
+          await d.assertManagementActive?.();
           await d.database.assertScopedLeaderAuthority(identity);
           const count = await d.database.scopedManagementRepairCount(d.state.id, repairScopeKey, repairScope);
           if (count >= MAX_TASK_REPAIR_WAKEUPS) return undefined;
@@ -1316,11 +1323,14 @@ export class ScopedProjectRuntime {
           return count + 1;
         },
         invoke: async (attempt, absent) => {
+          const decision = `formal ${purpose} control action`;
+          const instruction = !absent.includes(decision) ? undefined
+            : purpose === "route" || purpose === "root-route" ? `Choose a route with route_to_agent: ${routeCandidates.join(", ")}.`
+            : purpose === "plan" ? "Submit your plan with assign_group_tasks."
+            : purpose === "recover" ? "Use the recovery action available for this arrival."
+            : "Submit your authorized group completion or integration decision.";
           return submitManagementTurn(d.submit(handle!, { inputId: `${inputId}:supervision:${attempt}`, invocationId,
-            prompt: [assignment, `Continue this management task in the same session. Remaining facts: ${absent.join("; ")}.`,
-              `Accepted actions: ${sources.list("management-staged-actions", "Accepted actions", retainedActions.filter(entry => entry.action.tool !== "finish_task").map(entry => entry.action))}.`,
-              "Preserve the accepted choices and actual tool results. Do what you can and return the existing result and actual limitations if anything remains."
-            ].join("\n\n") }), repairReservation, d.database);
+            supervision: true, prompt: taskRepairPrompt(absent.filter(item => item !== decision), instruction) }), repairReservation, d.database);
         },
         accept: retain,
         record: async (outcome, absent, reason) => {
@@ -1330,7 +1340,7 @@ export class ScopedProjectRuntime {
         }
       });
       const result = { ...supervised.value, handoff: supervisionHandoff(supervised.value.handoff ?? "", supervised) };
-      d.assertManagementActive?.();
+      await d.assertManagementActive?.();
       try { await handle.close(); stopped = true; }
       catch (error) {
         console.warn(`Management resource cleanup unconfirmed (${invocationId}): ${supervisionError(error)}`);
@@ -1338,13 +1348,13 @@ export class ScopedProjectRuntime {
           payload: { groupRunId: group.id, nativeStopConfirmed: false, reason: supervisionError(error) } });
       }
       retired = true; d.unregister(`scoped:${invocationId}`);
-      d.assertManagementActive?.();
+      await d.assertManagementActive?.();
       if (retainedActions.some(envelope => envelope.action.tool === "apply_workflow")) await this.discoverWorktreeClosings();
-      d.assertManagementActive?.();
+      await d.assertManagementActive?.();
       const workflowAdjustments: WorkflowAdjustmentPublication[] = [];
       for (const envelope of retainedActions) {
         if (envelope.action.tool !== "finish_task") {
-          d.assertManagementActive?.();
+          await d.assertManagementActive?.();
           const acceptance = await d.database.acceptScopedLeaderAction({ ...identity, envelope, ...(sourceArrivalRequestId ? { sourceArrivalRequestId } : {}),
             ...(routeContext.sourceArrivalGroupRunId ? { sourceArrivalGroupRunId: routeContext.sourceArrivalGroupRunId } : {}),
             ...(routeContext.sourceOuterNodeRunId ? { sourceOuterNodeRunId: routeContext.sourceOuterNodeRunId } : {}),
@@ -1360,7 +1370,7 @@ export class ScopedProjectRuntime {
           ...((await stateRequests()).length ? { mainStateRequestIds: (await stateRequests()).map(event => event.requestId) } : {}),
           ...(workflowAdjustments.length ? { workflowAdjustments } : {}) } });
       await d.storage.writeHandoff(d.state, agentId, invocationId, result.handoff ?? "Management turn completed without a textual handoff.");
-      d.assertManagementActive?.();
+      await d.assertManagementActive?.();
       if (globalMain && d.state.userIntervention?.status === "answered" && retainedActions.some((entry) =>
         entry.action.tool !== "finish_task" && entry.action.tool !== "request_user")) {
         await d.database.appendEvent({ projectId: d.state.id, requestId: `scoped-user-consumed:${d.state.userIntervention.id}`, agentId: "main", invocationId,
@@ -1527,13 +1537,7 @@ export class ScopedProjectRuntime {
               if (action.operation === "skip" && receipt.globalMain && receipt.executionId) {
                 const execution = await d.database.scopedExecution(d.state.id, receipt.executionId);
                 if (!execution || execution.ownershipEpoch !== receipt.failedOwnershipEpoch) continue;
-                if (!execution.executionBranch) {
-              if (action.operation === "skip") await d.database.applyScopedMainSkip(d.state.id, execution.id, execution.ownershipEpoch, null);
-              else await d.database.retryScopedAgentArrival({ projectId: d.state.id, executionId: execution.id,
-                arrivalRequestId: execution.arrivalRequestId, failedOwnershipEpoch: receipt.failedOwnershipEpoch });
-              continue;
-            }
-            const pull = await this.observeScopedRecoveryPull(execution);
+                const pull = d.state.git?.enabled && execution.executionBranch ? await this.observeScopedRecoveryPull(execution) : undefined;
                 await d.database.applyScopedMainSkip(d.state.id, execution.id, execution.ownershipEpoch, pull ?? null);
                 continue;
               }
@@ -1570,12 +1574,14 @@ export class ScopedProjectRuntime {
             (await d.database.eventByRequestId(d.state.id, `scoped-missing-report-repair:${receipt.envelope.invocationId}:${receipt.envelope.callId}`))) continue;
           const execution = await d.database.scopedExecution(d.state.id, receipt.executionId);
           if (execution?.status === "failed" && execution.ownershipEpoch === receipt.failedOwnershipEpoch) {
-            const pull = await this.observeScopedRecoveryPull(execution);
+            const pull = d.state.git?.enabled ? await this.observeScopedRecoveryPull(execution) : undefined;
             if (action.operation === "skip") {
               await d.database.applyScopedMainSkip(d.state.id, execution.id, execution.ownershipEpoch, pull ?? null);
               continue;
             }
-            await d.database.recordScopedRecoveryPull({ projectId: d.state.id, executionId: execution.id, ownershipEpoch: execution.ownershipEpoch, pull });
+            if (d.state.git?.enabled) {
+              await d.database.recordScopedRecoveryPull({ projectId: d.state.id, executionId: execution.id, ownershipEpoch: execution.ownershipEpoch, pull });
+            }
             if (pull?.status === "merged") {
               // Retain the original report/epoch rather than rerunning business
               // work or discarding a merged PR. The runner must wake its Agent

@@ -1,6 +1,6 @@
 import type { AgentRunResult } from "./types.js";
 import { redactTrace } from "./utils.js";
-import { superviseTask, supervisionError, supervisionHandoff, type TaskSupervisionInput } from "./task-supervision.js";
+import { superviseTask, supervisionError, supervisionHandoff, taskRepairPrompt, type TaskSupervisionInput } from "./task-supervision.js";
 import type { CollaborationResidentLauncher, CollaborationResidentOpenInput } from "./collaboration-runtime.js";
 import { ScopedAgentTurnFailure, type ScopedAgentTurnInput, type ScopedAgentTurnInvoker,
   type ScopedAgentTurnResult } from "./scoped-agent-execution.js";
@@ -10,7 +10,7 @@ export interface ScopedAgentResidentComposition {
   onClosed?(input: ScopedAgentTurnInput): void | Promise<void>;
   onRetired?(input: ScopedAgentTurnInput, nativeStopConfirmed: boolean, reason?: string): void | Promise<void>;
   submit?(input: ScopedAgentTurnInput, handle: Awaited<ReturnType<CollaborationResidentLauncher["open"]>>,
-    turn: { inputId: string; invocationId: string; prompt: string }): Promise<AgentRunResult>;
+    turn: { inputId: string; invocationId: string; prompt: string; supervision?: true }): Promise<AgentRunResult>;
   missingActions?(input: ScopedAgentTurnInput): string[] | Promise<string[]>;
   /** Production reserves a durable budget before submitting any supplement.
    * A missing reservation means the original task has exhausted its budget. */
@@ -89,7 +89,7 @@ export class ResidentScopedAgentTurnInvoker implements ScopedAgentTurnInvoker {
         reserve: missing => this.composition.reserveRepair?.(input, missing),
         invoke: async (attempt, missing) => {
           const repair = { ...turn, inputId: `scoped:${input.execution.id}:supervision:${attempt}`,
-            prompt: `Continue your original task in this session and directory. Remaining facts: ${missing.join("; ")}. Use the available tools and inspect their real results. Preserve confirmed operations and existing PRs. Do what you can and return the existing result and actual limitations if any remain.` };
+            supervision: true as const, prompt: taskRepairPrompt(missing) };
           return this.composition.submit ? this.composition.submit(input, handle, repair) : handle.submit(repair);
         },
         accept: (value, attempt) => this.composition.retainTurnResult?.(input, value, `scoped:${input.execution.id}:supervision:${attempt}`),

@@ -65,6 +65,38 @@ async function fixture() {
 }
 
 describe("one formal store for project checkpoints and experiment ledgers", () => {
+  it("reads the committed card and its projection under one SQLite snapshot and filters hidden archives first", async () => {
+    const { db, state, options } = await fixture();
+    expect(db.committedProjectSummarySnapshot(P, true)).toBeUndefined();
+    state.archivedAt = session.createdAt;
+    state.scopedManagementTurns = [];
+    db.initializeProjectStateDomain({ projectId: P, scheduler: "scoped", checkpoint: state });
+    const domain = db.projectStateDomain(P)!;
+    const readDomain = vi.spyOn(db, "projectStateDomain").mockReturnValueOnce({ ...domain, scheduler: "serial" });
+    expect(db.committedProjectSummarySnapshot(P, true)).toBeUndefined();
+    readDomain.mockRestore();
+    const otherConnection = new DatabaseSync(options.databasePath);
+    otherConnection.exec("PRAGMA busy_timeout = 0");
+    const readProjection = db.projectSummaryProjection.bind(db);
+    const projection = vi.spyOn(db, "projectSummaryProjection").mockImplementation(id => {
+      expect(() => otherConnection.exec("BEGIN EXCLUSIVE")).toThrow(/locked/);
+      return readProjection(id);
+    });
+    try {
+      expect(db.committedProjectSummarySnapshot(P, false)).toBeNull();
+      expect(projection).not.toHaveBeenCalled();
+      const card = db.committedProjectSummarySnapshot(P, true);
+      expect(card?.checkpoint).toMatchObject({ id: P, archivedAt: state.archivedAt, requirement: state.requirement });
+      expect(card?.checkpoint.scopedManagementTurns).toBeUndefined();
+      expect(card?.projection.stateRevision).toBe(db.projectState(P).stateRevision);
+      expect(db.projectStateDocument(P, "project.checkpoint")?.value).toMatchObject({ scopedManagementTurns: [] });
+      otherConnection.exec("BEGIN EXCLUSIVE");
+      otherConnection.exec("ROLLBACK");
+      vi.spyOn(db, "projectStateDocument").mockReturnValueOnce(undefined);
+      expect(() => db.committedProjectSummarySnapshot(P, true)).toThrow(`Project ${P} has no committed checkpoint`);
+    } finally { projection.mockRestore(); otherConnection.close(); }
+  });
+
   it("reads a serial card's revision and public lifecycle from its committed checkpoint alone", async () => {
     const f = await fixture();
     expect(f.db.serialProjectSummaryCheckpoint(P)).toBeUndefined();

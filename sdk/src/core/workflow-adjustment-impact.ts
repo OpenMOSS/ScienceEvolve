@@ -1,7 +1,25 @@
 import { isDeepStrictEqual } from "node:util";
 import type { NodeRef, WorkflowEdgeMap, WorkflowLoop } from "./types.js";
 import { workflowLoopMembers } from "./internal/shared/workflow-loop-validation.js";
-import type { WorkflowAdjustmentSubmission } from "./workflow-adjustments.js";
+import type { WorkflowAdjustmentRecord, WorkflowAdjustmentSubmission } from "./workflow-adjustments.js";
+import type { MainConversationReceipt } from "./internal/shared/main-conversation.js";
+import { workflowOuterNodeRefs } from "./agent-orchestration.js";
+
+export function conversationWorkflowReceipt(record: WorkflowAdjustmentRecord): Extract<MainConversationReceipt, { tool: "apply_workflow" }> {
+  const impact = workflowAdjustmentRuntimeImpact(record);
+  const targets = new Set(impact.agentIds);
+  for (const graph of [record.baseSnapshot.orchestration, record.proposal.orchestration]) {
+    for (const node of workflowOuterNodeRefs(graph)) if (impact.rootNodeChanged(node)) targets.add(node.nodeId);
+    for (const group of graph.scopedWorkflow?.groups ?? []) if (impact.groupChanged(group.id)) targets.add(group.id);
+  }
+  const models = Object.entries(record.proposal.agents)
+    .filter(([id, config]) => config.model !== record.baseSnapshot.agents[id]?.model)
+    .map(([agentId, config]) => ({ agentId, model: config.model }));
+  const applied = record.history.find(t => t.status === "applied");
+  return { tool: "apply_workflow", requestId: record.requestId, status: record.status, explanation: record.explanation,
+    targets: [...targets], models, reason: record.waitingReason, submittedAt: record.submittedAt,
+    ...(applied ? { effectiveAt: applied.at, appliedRevision: applied.appliedVersion?.revision } : {}) };
+}
 
 /** Scope comes from the two immutable submitted snapshots. Canvas positions
  * and newly added unused resources do not change an existing invocation. */

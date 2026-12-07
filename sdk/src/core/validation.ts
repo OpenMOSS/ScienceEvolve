@@ -960,7 +960,7 @@ function isLegacyReasoningEffort(value: unknown): value is LegacyReasoningEffort
 export const userInterventionResponseSchema = z.object({ message: z.string().trim().min(1).max(100_000) }).strict();
 export const projectUserInputSchema = z.object({
   message: z.string().trim().min(1).max(100_000),
-  /** Chat uses the running Main inbox. Formal input waits for the current turn or explicitly interrupts it. */
+  /** Chat is queued for the project Main. Formal input uses the requested scheduling boundary. */
   mode: z.enum(["chat", "wait", "interrupt"]).optional().default("wait"),
   /** Idempotency key lets a retried browser request return the same input. */
   requestId: z.string().trim().min(1).max(200).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/).optional()

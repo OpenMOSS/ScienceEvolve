@@ -33,16 +33,24 @@ export type MainInboxRecord = MainAssistanceRecord | MainConversationRecord;
 export function isUserConversation(record: MainInboxRecord): record is MainConversationRecord {
   return "kind" in record.origin && record.origin.kind === "user";
 }
-export function conversationView(record: MainConversationRecord) {
+export function conversationView(record: MainConversationRecord, receipts?: import("./internal/shared/main-conversation.js").MainConversationReceipt[]) {
   return { id: record.id, message: record.question, createdAt: record.createdAt, status: record.status,
-    receivedAt: (record.main ?? record.offered)?.receivedAt, reply: record.reply?.text, error: record.error };
+    receivedAt: (record.main ?? record.offered)?.receivedAt, reply: record.reply?.text, error: record.error,
+    ...(receipts?.length ? { receipts } : {}) };
 }
 export function conversationId(projectId: string, key: string): string { return `chat_${hash([projectId, key])}`; }
 export function conversationWorkflowRequestId(invocationId: string): string {
   return `main-conversation-workflow:${invocationId}`;
 }
 export function conversationPrompt(record: MainConversationRecord): string {
-  return `User message ${record.id}\n${record.question}\nEnd of user message ${record.id}\nRespond to the user using reply_to_user with this messageId and your answer. Read current progress with state_list and state_get when needed. Report a management action only after its authorized tool confirms the result. An ordinary question needs only a reply.`;
+  return [
+    `User message ${record.id}\n${record.question}\nEnd of user message ${record.id}`,
+    "Respond in the user's language using reply_to_user with this messageId. Answer ordinary questions directly.",
+    "For progress, read the actual tasks and live invocations with state_list and state_get.",
+    "For an assignment on a currently authorized route use its routing tool. For future work, a model switch or a review step, use the authorized apply_workflow tool to place the assignment, model and route at the requested boundary. Preserve work already in flight. Clarify an unspecified model or assignment if this conversation does not identify it.",
+    "For an explicit stop, read the exact active agentId and invocationId and await state_stop_agent.",
+    "Use the tool receipt to identify the affected task and when the change takes effect. Distinguish queued work, pending and applied configuration, and actual execution. Explain tool errors, including missing authority."
+  ].join("\n");
 }
 export interface MainAssistanceJournal {
   list(projectId: string): Promise<MainAssistanceRecord[]>;

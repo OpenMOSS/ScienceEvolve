@@ -3,19 +3,49 @@ import type { AgentOrchestrationTemplate } from "./types.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { gateMatchingTargets, workflowGateSchema, type WorkflowGate, type GateOrigin, type GateRun } from "./internal/shared/workflow-gate.js";
+
+export class WorkflowGateRepairError extends Error {
+  readonly code = "WORKFLOW_GATE_REPAIR_REQUIRED";
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkflowGateRepairError";
+  }
+}
 import type { HarnessEvent } from "./harness-runtime/contracts.js";
+import type { CollaborationStateStore } from "./collaboration-state/database-worker.js";
 
 export { workflowGateSchema, gateMatchingTargets } from "./internal/shared/workflow-gate.js";
 export type { WorkflowGate, GateOrigin, GateRun } from "./internal/shared/workflow-gate.js";
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
   ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item)).digest("hex");
 const quote = (text: string) => `'${text.replace(/'/g, `'"'"'`)}'`;
+export interface GateShellOutput {
+  evidence: Required<NonNullable<GateRun["evidence"]>>;
+  lineEnding?: string;
+}
 export interface GateJournal {
   read(id: string): Promise<GateRun | undefined>;
   save(run: GateRun, expectedVersion: number): Promise<GateRun>;
+  shellOutput(id: string, resultHash: string): Promise<GateShellOutput | undefined>;
+  recordShellOutput(id: string, resultHash: string, output: GateShellOutput): Promise<void>;
+}
+export function projectGateJournal(projectId: string, database: () => Pick<CollaborationStateStore,
+  "workflowGate" | "saveWorkflowGate" | "workflowGateShellOutput" | "recordWorkflowGateShellOutput">): GateJournal {
+  return {
+    read: async id => database().workflowGate(projectId, id),
+    save: async (run, version) => {
+      if (run.origin.projectId !== projectId) throw new Error("Gate belongs to another project");
+      return database().saveWorkflowGate(run, version);
+    },
+    shellOutput: async (id, hash) => database().workflowGateShellOutput(projectId, id, hash),
+    recordShellOutput: async (id, hash, output) => database().recordWorkflowGateShellOutput(projectId, id, hash, output)
+  };
 }
 export function gateRunId(origin: Pick<GateOrigin, "projectId" | "sourceRunId" | "scopeId">, gateId: string): string {
   return `gate_${digest([origin.projectId, origin.scopeId ?? null, origin.sourceRunId, gateId])}`;
+}
+export function codeGateRepairTaskId(runId: string): string {
+  return `gate-repair-${runId}`;
 }
 export function gateCodeCommand(gate: WorkflowGate, origin: GateOrigin): string {
   if (gate.verifier.kind !== "code") throw new Error("Only a code Gate has a native command");
@@ -43,6 +73,13 @@ function nativeCommand(input: unknown): unknown {
   return input;
 }
 function actualCommand(input: unknown, expected: string): boolean {
+  // The canonical event bridge encodes native argument objects and argv as JSON text.
+  if (typeof input === "string" && /^\s*(?:\[|\{)/.test(input)) {
+    try { input = JSON.parse(input); } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      // A Shell command may itself start with a bracket.
+    }
+  }
   const command = nativeCommand(input);
   return command === expected || ["bash", "/bin/bash", "sh", "/bin/sh"].some(shell =>
     ["-c", "-lc"].some(flag => command === `${shell} ${flag} ${quote(expected)}`));
@@ -56,6 +93,21 @@ export const gateRequestSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("choose"), gateId: name, target: name }).strict()
 ]);
 
+// One predecessor invocation may have several outgoing Gates. Only the one
+// prepared by the Agent may claim an explicitly reported Shell result.
+interface PreparedCodeCheck {
+  selected?: {
+    gateRunId: string;
+    started: Set<string>;
+    lastError?: string;
+  };
+}
+
+function reportedValue(gate: WorkflowGate, value: unknown): unknown {
+  return gate.verifier.kind === "code" && gate.verifier.output === "text" && typeof value === "string"
+    ? value.replace(/\r?\n$/, "") : value;
+}
+
 /** Native tools execute code under the original Harness permission. This
  * observer only captures actual tool output; it never launches the verifier. */
 export class WorkflowGateSession {
@@ -63,7 +115,7 @@ export class WorkflowGateSession {
   constructor(readonly origin: GateOrigin, readonly gates: Array<{ gate: WorkflowGate; targets: string[] }>,
     private readonly journal: GateJournal,
     private readonly current: { agentId: string; invocationId: string },
-    private readonly assertActive: () => Promise<void>) {}
+    private readonly assertActive: () => Promise<void>, private readonly preparedCheck: PreparedCodeCheck = {}) {}
   private serialized<T>(run: () => Promise<T>): Promise<T> {
     const next = this.tail.then(run, run); this.tail = next.then(() => {}, () => {}); return next;
   }
@@ -74,6 +126,10 @@ export class WorkflowGateSession {
   }
   private async update(run: GateRun, change: Partial<GateRun>) {
     return this.journal.save({ ...run, ...change, version: run.version + 1, updatedAt: new Date().toISOString() }, run.version);
+  }
+  private ownsCodeCheck(run: GateRun) {
+    return run.executorAgentId === this.current.agentId && run.origin.executionId === this.origin.executionId &&
+      run.origin.nodeId === this.origin.nodeId;
   }
   async bindChecker(gateId: string): Promise<GateRun> {
     return this.serialized(async () => {
@@ -98,18 +154,27 @@ export class WorkflowGateSession {
       const id = gateRunId(this.origin, gate.id);
       let run = await this.journal.read(id);
       if (request.operation === "prepare") {
-        if (run) {
-          if (run.status === "running") throw new Error(`Gate ${gate.id} execution outcome is unknown; inspect its retained call, do not rerun it`);
-          return run;
+        if (run?.status === "running") throw new Error(`Gate ${gate.id} execution outcome is unknown; inspect its retained call, do not rerun it`);
+        if (!run || run.status === "prepared") {
+          if (gate.verifier.kind === "code" && (this.current.agentId !== this.origin.agentId || run && !this.ownsCodeCheck(run)))
+            throw new Error("Code Gate must run in its actual predecessor's task");
+          run ??= await this.journal.save(prepareGateRun(gate, targets, this.origin), 0);
+          if (gate.verifier.kind === "code" && this.preparedCheck.selected?.gateRunId !== id) {
+            this.preparedCheck.selected = { gateRunId: id, started: new Set() };
+          }
         }
-        if (gate.verifier.kind === "code" && this.current.agentId !== this.origin.agentId) throw new Error("Code Gate must run in its actual predecessor's task");
-        run = prepareGateRun(gate, targets, this.origin);
-        return this.journal.save(run, 0);
+        return run;
       }
       if (!run) throw new Error(`Gate ${gate.id} has no bound execution; prepare it first`);
       if (request.operation === "read") return run;
       if (request.operation === "report") {
-        if (run.gate.verifier.kind !== "agent") throw new Error("Self-reported output cannot replace an actual code Gate tool result");
+        if (run.gate.verifier.kind === "code") {
+          if (!this.ownsCodeCheck(run)) throw new Error("Only the code Gate executor in its original task may report its Shell result");
+          if (run.evidence && ["result", "selected", "delivered"].includes(run.status) &&
+            isDeepStrictEqual(reportedValue(run.gate, run.result), reportedValue(run.gate, request.result))) return run;
+          if (run.status !== "prepared") throw new Error(`Gate ${gate.id} is ${run.status}; read its retained execution before continuing`);
+          return this.confirmShellResult(run, request.result);
+        }
         if (this.current.agentId !== run.executorAgentId || run.checkerInvocationId !== this.current.invocationId)
           throw new Error("Gate result belongs to a different checker invocation");
         if (run.evidence?.callId === callId && digest(run.result) === digest(request.result)) return run;
@@ -121,11 +186,19 @@ export class WorkflowGateSession {
         if (run.selectedTarget !== request.target) throw new Error("Gate path was already selected; its executed decision cannot be replaced");
         return run;
       }
-      if (run.status !== "result" || !run.evidence) throw new Error(`Gate ${gate.id} has no confirmed execution result`);
+      if (run.status !== "result" || !run.evidence) throw new Error(`Gate ${gate.id} has no confirmed execution result${run.status === "prepared" && run.gate.verifier.kind === "code" ? "; the executor must report its actual Shell output" : ""}`);
       const matches = gateMatchingTargets(run.gate, run.targets, run.result);
       if (!matches.includes(request.target)) throw new Error(`Gate ${gate.id} rejects path ${request.target}; eligible paths: ${matches.join(", ")}`);
       return this.update(run, { status: "selected", selectedTarget: request.target, selectedByInvocationId: this.current.invocationId });
     });
+  }
+  private async confirmShellResult(run: GateRun, reported: unknown) {
+    const check = this.preparedCheck.selected;
+    if (check && check.gateRunId !== run.id) throw new Error(`Prepare code Gate ${run.gate.id} before reporting its output; a different Gate is selected`);
+    const value = reportedValue(run.gate, reported);
+    const match = await this.journal.shellOutput(run.id, digest(value));
+    if (!match) throw new Error(`No recorded output matches this report for Gate ${run.gate.id}. Report the verifier's actual Shell output from a completed Shell call after preparing this Gate.${check?.lastError ? ` Last Shell error: ${check.lastError}` : ""}`);
+    return this.acceptResult(run, match.lineEnding !== undefined ? String(value) + match.lineEnding : value, match.evidence);
   }
   private async acceptResult(run: GateRun, result: unknown, evidence: NonNullable<GateRun["evidence"]>) {
     if (Buffer.byteLength(JSON.stringify(result)) > 64_000) return this.update(run, { status: "error", error: "Gate result exceeds 64 KB", evidence });
@@ -135,6 +208,19 @@ export class WorkflowGateSession {
     return this.update(run, { status: automatic ? "selected" : "result", result, evidence,
       ...(automatic ? { selectedTarget: run.targets[0] } : {}) });
   }
+  private shellCall(event: HarnessEvent) {
+    return { invocationId: event.invocationId, callId: event.tool!.callId, eventId: event.eventId, harnessId: event.harnessId };
+  }
+  private codeOutput(gate: WorkflowGate, event: HarnessEvent): { result: unknown } | { error: string } {
+    const tool = event.tool!;
+    if (tool.truncated) return { error: "Gate tool output is truncated" };
+    if (event.kind !== "tool.completed" || tool.isError) return { error: `Gate tool failed: ${tool.outputPreview ?? "no output"}` };
+    if (tool.outputPreview === undefined) return { error: "Gate tool returned no output" };
+    if (gate.verifier.kind === "code" && gate.verifier.output === "json") {
+      try { return { result: JSON.parse(tool.outputPreview) }; } catch { return { error: "Gate tool did not return valid JSON" }; }
+    }
+    return { result: tool.outputPreview };
+  }
   async observe(event: HarnessEvent): Promise<void> {
     if (!event.tool || !["tool.started", "tool.completed", "tool.failed"].includes(event.kind) ||
       event.invocationId !== this.current.invocationId ||
@@ -142,29 +228,38 @@ export class WorkflowGateSession {
     await this.serialized(async () => {
       for (const { gate } of this.gates) {
         const run = await this.journal.read(gateRunId(this.origin, gate.id));
-        if (!run?.command || run.executorAgentId !== this.current.agentId) continue;
-        const matches = actualCommand(event.tool!.input, run.command);
-        const retained = run.evidence?.callId === event.tool!.callId && run.evidence.invocationId === event.invocationId;
+        if (!run?.command || !this.ownsCodeCheck(run)) continue;
+        const check = this.preparedCheck.selected;
+        if (check?.gateRunId === run.id && run.status === "prepared") {
+          const key = JSON.stringify([event.harnessId, event.tool!.callId]);
+          if (event.kind === "tool.started") check.started.add(key);
+          else if (check.started.has(key)) {
+            const parsed = this.codeOutput(run.gate, event);
+            if ("error" in parsed) check.lastError = parsed.error;
+            else {
+              const value = reportedValue(run.gate, parsed.result);
+              const lineEnding = typeof parsed.result === "string" && typeof value === "string" ? parsed.result.slice(value.length) : undefined;
+              const evidence = { ...this.shellCall(event), outputHash: digest(event.tool!.outputPreview) };
+              await this.journal.recordShellOutput(run.id, digest(value), { evidence, ...(lineEnding ? { lineEnding } : {}) });
+            }
+            check.started.delete(key);
+          }
+        }
+        const matches = (!check || check.gateRunId === run.id) && actualCommand(event.tool!.input, run.command);
+        const retained = run.evidence?.callId === event.tool!.callId && run.evidence.invocationId === event.invocationId &&
+          run.evidence.harnessId === event.harnessId;
         if (!matches && !retained) continue;
         if (event.kind === "tool.started") {
           if (run.status !== "prepared") continue;
-          await this.update(run, { status: "running", evidence: { invocationId: event.invocationId,
-            callId: event.tool!.callId, eventId: event.eventId, harnessId: event.harnessId } });
+          await this.update(run, { status: "running", evidence: this.shellCall(event) });
           continue;
         }
         if (run.status !== "running" || !retained) continue;
-        const evidence = { invocationId: event.invocationId, callId: event.tool!.callId, eventId: event.eventId,
-          harnessId: event.harnessId, ...(event.tool!.outputPreview === undefined ? {} : { outputHash: digest(event.tool!.outputPreview) }) };
-        if (event.kind === "tool.failed" || event.tool!.isError || event.tool!.truncated || event.tool!.outputPreview === undefined) {
-          await this.update(run, { status: "error", evidence, error: event.tool!.truncated ? "Gate tool output is truncated" :
-            event.tool!.isError || event.kind === "tool.failed" ? `Gate tool failed: ${event.tool!.outputPreview ?? "no output"}` : "Gate tool returned no output" });
-          continue;
-        }
-        let result: unknown;
-        try { result = run.gate.verifier.kind === "code" && run.gate.verifier.output === "json"
-          ? JSON.parse(event.tool!.outputPreview) : event.tool!.outputPreview; }
-        catch { await this.update(run, { status: "error", evidence, error: "Gate tool did not return valid JSON" }); continue; }
-        await this.acceptResult(run, result, evidence);
+        const parsed = this.codeOutput(run.gate, event);
+        const output = event.tool!.outputPreview;
+        const evidence = { ...this.shellCall(event), ...(output === undefined ? {} : { outputHash: digest(output) }) };
+        if ("error" in parsed) await this.update(run, { status: "error", evidence, error: parsed.error });
+        else await this.acceptResult(run, parsed.result, evidence);
       }
     });
   }
@@ -179,6 +274,23 @@ export function requireGateChoice(run: GateRun | undefined, origin: Pick<GateOri
 }
 export function gateFeedback(run: GateRun): string {
   return `Gate ${run.gate.name} (${run.id})\nOriginal input: ${JSON.stringify(run.origin.input)}\nVerifier result: ${JSON.stringify(run.result)}\nEvidence: ${JSON.stringify(run.evidence)}\nSelected path: ${run.selectedTarget}`;
+}
+
+/** A repair of the original code check can return its result to a separate decision Agent. */
+export function codeGateRepairRequirement(run: GateRun): string | undefined {
+  const id = run.gate.id;
+  if (run.status === "prepared") return `Prepare code Gate "${id}" with workflow_gate and report its actual complete Shell output. If no completed check is available, run its frozen verifier with the original input in the original workspace.`;
+  if (run.status === "running" || run.status === "error")
+    throw new WorkflowGateRepairError(`Code Gate ${id} requires reconciliation: ${run.error ?? "the original Shell call has an unknown outcome"}`);
+  if (!run.evidence?.callId || !run.evidence.invocationId || !run.evidence.eventId || !run.evidence.harnessId ||
+    !run.evidence.outputHash || run.result === undefined || run.inputHash !== digest(run.origin.input) ||
+    run.configurationHash !== digest({ gate: run.gate, targets: run.targets }))
+    throw new WorkflowGateRepairError(`Code Gate ${id} lost its original input, configuration or native Shell evidence`);
+  const eligible = gateMatchingTargets(run.gate, run.targets, run.result);
+  if (run.status === "result") return run.executorAgentId === run.decisionAgentId
+    ? `Read code Gate "${id}" and use workflow_gate operation "choose" with one eligible target: ${eligible.join(", ")}.` : undefined;
+  if (!run.selectedTarget || !eligible.includes(run.selectedTarget))
+    throw new WorkflowGateRepairError(`Code Gate ${id} has no eligible selected target`);
 }
 
 /** Gate standards and outgoing paths are user-owned, including during an

@@ -28,7 +28,7 @@ import { openInvocationGatewayRoute } from "../../src/core/harness-runtime/gatew
 import type { HarnessDescriptor } from "../../src/core/harness-runtime/contracts.js";
 import { prepareFilesystemAuthorityMcp } from "../../src/core/harness-runtime/filesystem-authority.js";
 import type { AgentRunRequest, ProjectState, ControlActionEnvelope, ControlAction } from "../../src/core/types.js";
-import type { CollaborationResidentOpenInput } from "../../src/core/collaboration-runtime.js";
+import { CollaborationRuntimeCoordinator, type CollaborationResidentOpenInput } from "../../src/core/collaboration-runtime.js";
 import { HarnessRuntimeError, ProtocolToolArgumentsError } from "../../src/core/harness-runtime/errors.js";
 import { GitInputError } from "../../src/core/collaboration-git/errors.js";
 
@@ -55,7 +55,7 @@ async function fixture(mainRouting = false, scenario: { nested?: boolean; allowU
   transientLeaderFailures?: number; allowMainReconfiguration?: boolean;
   agentWeakRouting?: boolean; completionReadsPublishedFacts?: boolean; userWorkflowAdjustment?: boolean;
   directMainStateCoordination?: boolean; singleNecessaryArrival?: boolean;
-  uncertainPushAfterMerge?: boolean;
+  uncertainPushAfterMerge?: boolean; gitEnabled?: boolean;
   workflowAdjustment?: "apply" | "withdraw" | "changed-draft" | "validation-race" | "late-session" | "stale-version" | "missing-version" | "validation-cycle" } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "openfars-scoped-production-")); roots.push(root);
   const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
@@ -124,7 +124,7 @@ async function fixture(mainRouting = false, scenario: { nested?: boolean; allowU
     turn: 0, cycle: 1, eventSeq: 0, consecutiveFailures: 0, completionGeneration: 0,
     controlProtocol: "natural-language-tools-v1", runCounts: {}, mainInvocationSeq: 0, agents, orchestration: workflow,
     userInputs: [], tokenUsage: { ...zero, byAgent: {} }, computeUsage: emptyProjectComputeUsage(), workflowRevision: 1,
-    git: { enabled: true, status: "ready", repository: { owner: repository.owner, name: repository.name, private: true,
+    git: scenario.gitEnabled === false ? { enabled: false, status: "disabled" } : { enabled: true, status: "ready", repository: { owner: repository.owner, name: repository.name, private: true,
       defaultBranch: "main", htmlUrl: repository.htmlUrl, localPath: path.join(storage.projectDir(id), "repository") } } };
   await storage.createProject(state);
   const options = { databasePath: path.join(root, "state.sqlite"), serviceId: "test", hostId: "test",
@@ -336,7 +336,7 @@ async function fixture(mainRouting = false, scenario: { nested?: boolean; allowU
             }
           }
         }
-        if (input.controlScope?.role === "scoped-agent") {
+        if (state.git?.enabled && input.controlScope?.role === "scoped-agent") {
           const execution = database.scopedExecution(id, input.request.executionContext!.executionId!)!;
           const finalRepair = database.scopedFinalRepairForArrival(id, execution.arrivalRequestId);
           if (execution.ownershipEpoch > 1 || finalRepair) {
@@ -390,7 +390,7 @@ async function fixture(mainRouting = false, scenario: { nested?: boolean; allowU
       }) };
     return handle;
   }) };
-  const dependencies: ScopedProjectRuntimeDependencies = { database, state, storage, git, repository, launcher, signal: new AbortController().signal,
+  const dependencies: ScopedProjectRuntimeDependencies = { database, state, storage, ...(state.git?.enabled ? { git, repository } : {}), launcher, signal: new AbortController().signal,
     filesystem: async () => ({ serviceUserRoot: root, projectWorktreeRoot: path.join(storage.projectDir(id), "git-worktrees"), protectedRoots: [] }),
     decorate: (request) => { request.onProjectStateRequest = value => database.projectStateRequest({ kind: "agent", projectId: id,
       agentId: request.agent, invocationId: request.invocationId }, value);
@@ -444,6 +444,21 @@ async function fixture(mainRouting = false, scenario: { nested?: boolean; allowU
 }
 
 describe("scoped project native production composition", () => {
+  it.each(["retry", "skip"] as const)("applies %s to a failed workspace agent with Git disabled", async recovery => {
+    const f = await fixture(false, { gitEnabled: false, failIdeaOnce: true, recovery });
+    await f.runtime.activate({ projectId: id, groupRunId: "run-G", groupId: "G", activationRequestId: "activate-G", workflowRevision: 1,
+      outer: { nodeRunId: "node-G", inputSnapshotRef: "project:requirement", activatedByAgentId: "main" } });
+    await advanceUntilTerminal(f);
+    const receipt = f.database.scopedAcceptedLeaderActions(id, "run-G").find(({ envelope }) =>
+      envelope.action.tool === "coordinate_group_task" && envelope.action.operation === recovery);
+    if (!receipt?.executionId) throw new Error("Missing accepted recovery decision for the failed execution");
+    const execution = f.database.scopedExecution(id, receipt.executionId)!;
+    expect(execution.agentId).toBe("idea");
+    expect(f.database.scopedManagementFailures(id)).toEqual([]);
+    if (recovery === "retry") expect(execution.ownershipEpoch).toBe(receipt.failedOwnershipEpoch! + 1);
+    else expect(f.database.scopedArrivals("run-G").find(entry => entry.requestId === execution.arrivalRequestId)?.status).toBe("skipped");
+  });
+
   it("continues the actual workflow after a returned Agent's auxiliary handoff file cannot be saved", async () => {
     const f = await fixture();
     const write = f.storage.writeHandoff.bind(f.storage);
@@ -3583,10 +3598,109 @@ describe("scoped project native production composition", () => {
           expect(local.map(failure => failure.attempt)).toEqual([1, 2]);
         }
         expect(failures.filter(failure => failure.globalMain).map(failure => failure.attempt)).toEqual([1, 2]);
+        for (let round = 0; round < 2; round++) {
+          f.database.resumeScopedManagementRepairs({ projectId: id, nodeRunId: "node-G",
+            expectedRevision: f.database.projectState(id).stateRevision, automaticRecovery: true });
+          await f.runtime.advance("run-G");
+        }
+        expect(applications).toBe(8);
+        expect(f.database.eventsAfter(id, 0, 20_000).filter(event => event.type === "scoped.management.recovery.resumed")).toEqual([]);
+        const coordinator = new CollaborationRuntimeCoordinator({ storage: f.storage });
+        const scheduler = coordinator as unknown as {
+          database(): typeof f.database;
+          advanceScopedGroup(state: ProjectState, group: typeof result.groupRun, signal: AbortSignal, runtime: ScopedProjectRuntime): Promise<void>;
+        };
+        vi.spyOn(scheduler, "database").mockReturnValue(f.database);
+        const pendingAt = new Date().toISOString();
+        f.state.workflowRecovery = { attempt: 3, pending: true, nextRetryAt: pendingAt, startedAt: pendingAt,
+          phase: f.state.phase, reason: source };
+        await scheduler.advanceScopedGroup(f.state, result.groupRun, f.dependencies.signal, f.runtime);
+        expect(f.state).toMatchObject({ status: "interrupted", phase: "collaboration:repair-required" });
+        expect(f.state.lastError).toContain(source);
+        expect(f.state.workflowRecovery).toBeUndefined();
+        expect(f.state.retryAt).toBeUndefined();
+        f.git.observePullRequestForExecution.mockImplementation(discover);
+        f.database.resumeScopedManagementRepairs({ projectId: id, nodeRunId: "node-G",
+          expectedRevision: f.database.projectState(id).stateRevision });
+        expect((await advanceUntilTerminal(f)).status).toBe("completed");
+        expect(f.database.projectState(id).scopedExecutions!.find(execution => execution.agentId === "idea"))
+          .toMatchObject({ ownershipEpoch: 2, status: "completed" });
       }
     }
     expect(f.git.closePullRequest).not.toHaveBeenCalled();
     expect(f.handles.size).toBe(0);
+  }, 20_000);
+
+  it("automatically resumes a technical failure without renewing an independent exhausted application failure", async () => {
+    const f = await fixture();
+    const first = await reserveInterrupted(f, false);
+    const original = f.database.scopedAgentTurn(id, first.id, 1)!;
+    f.database.stopScopedAgentTurn({ projectId: id, executionId: first.id, ownershipEpoch: 1,
+      invocationId: original.invocationId, residentStopConfirmed: true });
+    f.database.failScopedAgentArrival({ projectId: id, executionId: first.id, ownershipEpoch: 1,
+      arrivalRequestId: first.arrivalRequestId, reason: "First original failure", residentStopConfirmed: true });
+    const arrival = f.database.scopedArrivals("run-G").find(item => item.agentId === "execution")!;
+    const second = f.database.claimScopedAgentArrival({ projectId: id, arrivalRequestId: arrival.requestId,
+      agentId: "execution", executionId: "mixed-peer", worktreePath: path.join(f.storage.projectDir(id), "git-worktrees/agents/execution") })!.execution;
+    f.database.failScopedAgentArrival({ projectId: id, executionId: second.id, ownershipEpoch: 1,
+      arrivalRequestId: arrival.requestId, reason: "Second original failure", residentStopConfirmed: true });
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const input = { projectId: id, groupRunId: "run-G", agentId: "main", invocationId: `inv_${String(attempt + 2).repeat(32)}`,
+        runtimePath: path.join(f.storage.projectDir(id), "runtime", `inv_${String(attempt + 2).repeat(32)}`) };
+      const manager = { ...input, coordinatorEpoch: f.database.claimScopedLeaderTurn(input)!.coordinatorEpoch };
+      f.database.markScopedLeaderOpened(manager);
+      f.database.releaseScopedLeaderTurn({ ...manager, residentStopConfirmed: true });
+      f.database.recordScopedManagementFailure({ ...manager, reason: "Local manager failure" });
+    }
+    let lastManager!: { projectId: string; groupRunId: string; agentId: string; invocationId: string; runtimePath: string; coordinatorEpoch: number; globalMain: true };
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const input = { projectId: id, groupRunId: "run-G", agentId: "main", globalMain: true as const, invocationId: `inv_${String(attempt).repeat(32)}`,
+        runtimePath: path.join(f.storage.projectDir(id), "runtime", `inv_${String(attempt).repeat(32)}`) };
+      const manager = { ...input, coordinatorEpoch: f.database.claimScopedLeaderTurn(input)!.coordinatorEpoch };
+      f.database.markScopedLeaderOpened(manager);
+      const envelope = (action: ControlAction, callId: string): ControlActionEnvelope => ({ projectId: id, agent: "main",
+        invocationId: manager.invocationId, stateVersion: manager.coordinatorEpoch, callId,
+        capabilityHash: "a".repeat(64), receivedAt: repository.observedAt, action });
+      f.database.recordScopedLeaderTaskCompletion({ ...manager, envelope: envelope({ tool: "finish_task" }, `finish-${attempt}`) });
+      const decision = envelope({ tool: "coordinate_group_task", groupRunId: "run-G", coordinatorEpoch: manager.coordinatorEpoch,
+        arrivalRequestId: first.arrivalRequestId, operation: "retry", rationale: "Retry original task" }, `retry-${attempt}`);
+      f.database.acceptScopedLeaderAction({ ...manager, envelope: decision, residentStopConfirmed: true });
+      f.database.releaseScopedLeaderTurn({ ...manager, residentStopConfirmed: true });
+      f.database.recordScopedManagementFailure({ ...manager, reason: "Application failure", applicationFailure: decision });
+      lastManager = manager;
+    }
+    for (let attempt = 1; attempt <= 2; attempt++)
+      f.database.recordScopedManagementFailure({ ...lastManager, reason: "Transient manager failure" });
+    const candidates = f.database.scopedRecoveryCandidates(id, "run-G", true);
+    expect(candidates.find(item => item.executionId === first.id)?.applicationFailures).toHaveLength(2);
+    expect(candidates.find(item => item.executionId === second.id)?.applicationFailures).toBeUndefined();
+    expect(f.database.scopedManagementFailures(id).filter(item => item.executionId === second.id && item.globalMain).at(-1))
+      .toMatchObject({ exhausted: true, ownershipEpoch: 1, reason: "Transient manager failure" });
+    f.database.resumeScopedManagementRepairs({ projectId: id, nodeRunId: "node-G",
+      expectedRevision: f.database.projectState(id).stateRevision, automaticRecovery: true });
+    const grants = f.database.eventsAfter(id, 0, 10_000).filter(event => event.type === "scoped.management.recovery.resumed");
+    const globalGrant = grants.find(event => event.payload.globalMain === true);
+    expect(globalGrant).toBeDefined();
+    expect(globalGrant!.payload.candidates).toEqual([expect.objectContaining({ executionId: second.id,
+      failedArrivalRequestId: second.arrivalRequestId, ownershipEpoch: 1 })]);
+    expect(f.database.scopedManageableRecoveryCandidates(id, "run-G", true)).toEqual([
+      expect.objectContaining({ executionId: second.id, ownershipEpoch: 1 })
+    ]);
+    expect(f.database.scopedApplicationRecoveryBlocker(id, "run-G")).toBeUndefined();
+    expect(f.database.scopedExecution(id, first.id)).toMatchObject({ status: "failed", ownershipEpoch: 1 });
+    expect(f.database.scopedExecution(id, second.id)).toMatchObject({ status: "failed", ownershipEpoch: 1 });
+    const input = { projectId: id, groupRunId: "run-G", agentId: "main", globalMain: true as const,
+      invocationId: `inv_${"6".repeat(32)}`, runtimePath: path.join(f.storage.projectDir(id), "runtime", `inv_${"6".repeat(32)}`) };
+    const manager = { ...input, coordinatorEpoch: f.database.claimScopedLeaderTurn(input)!.coordinatorEpoch };
+    f.database.markScopedLeaderOpened(manager);
+    const action = (arrivalRequestId: string, callId: string): ControlActionEnvelope => ({ projectId: id, agent: "main",
+      invocationId: manager.invocationId, stateVersion: manager.coordinatorEpoch, callId, capabilityHash: "a".repeat(64),
+      receivedAt: repository.observedAt, action: { tool: "coordinate_group_task", groupRunId: "run-G",
+        coordinatorEpoch: manager.coordinatorEpoch, arrivalRequestId, operation: "retry", rationale: "Retry retained task" } });
+    expect(() => f.database.acceptScopedLeaderAction({ ...manager, envelope: action(first.arrivalRequestId, "blocked-first"),
+      residentStopConfirmed: true })).toThrow();
+    expect(() => f.database.acceptScopedLeaderAction({ ...manager, envelope: action(second.arrivalRequestId, "allowed-second"),
+      residentStopConfirmed: true })).not.toThrow();
   });
 
   it.each(["cancelled", "aborted", "deferred"] as const)("does not spend recovery application budgets for %s control", async mode => {

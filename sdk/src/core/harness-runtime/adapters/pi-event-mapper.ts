@@ -6,6 +6,7 @@ import {
   diagnosticEvent,
   eventRecord,
   eventString,
+  isCanonicalToolName,
   normalizedUsage,
   safeEventText,
   type OfficialEventMapper
@@ -25,26 +26,37 @@ export const mapPiOfficialEvent: OfficialEventMapper = (event, protocol = "chat-
       : type === "tool_execution_update"
         ? "updated"
         : event.isError === true ? "failed" : "completed";
-    const output = event.result ?? event.partialResult;
-    const outputContent = eventRecord(output)?.content ?? output;
-    const outputText = contentText(outputContent);
-    const bounded = output === undefined
-      ? undefined
-      : boundedPreview(outputText || output);
-    const name = eventString(event.toolName) ?? "tool";
+    const output = event.result ?? (status === "updated" ? event.partialResult : undefined);
+    const result = eventRecord(output);
+    const outputContent = result?.content ?? output;
+    const shell = event.toolName === "bash" && status === "completed";
+    const block = Array.isArray(outputContent) && outputContent.length === 1 ? eventRecord(outputContent[0]) : undefined;
+    const shellText = typeof outputContent === "string" ? outputContent : block?.type === "text" ? block.text : undefined;
+    const preview = shell ? (typeof shellText === "string" ? shellText : undefined) : contentText(outputContent) || output;
+    const bounded = preview === undefined ? undefined : boundedPreview(preview);
+    const requestedName = event.toolName;
+    if (typeof requestedName !== "string") throw new Error("Pi official tool event is missing a string toolName");
+    // Pi announces a model's request before checking whether the tool exists.
+    // Keep the failed call observable without treating model text as a tool identity.
+    const invalidName = !isCanonicalToolName(requestedName);
+    if (invalidName && status !== "started" && status !== "failed") {
+      throw new Error("Pi reported tool execution with an invalid toolName");
+    }
+    const name = invalidName ? "invalid Pi tool name" : requestedName;
+    const truncation = eventRecord(eventRecord(result?.details)?.truncation);
     const callId = requiredCallId(event.toolCallId);
     return [{
       ...(status === "completed" && bounded?.truncated ? nativeUserNoticeFromResult(output) : {}),
       kind: `tool.${status}` as HarnessEventKind,
       sourceType: type,
-      message: name,
+      message: invalidName ? "Pi tool call has an invalid tool name" : name,
       tool: {
         callId,
         name,
         toolType: "other",
         status,
         ...(event.args !== undefined ? { input: event.args } : {}),
-        ...(bounded ? { outputPreview: bounded.text, truncated: bounded.truncated } : {}),
+        ...(bounded ? { outputPreview: bounded.text, truncated: bounded.truncated || truncation?.truncated === true } : {}),
         ...(status === "failed" ? { isError: true } : {})
       }
     }];
@@ -80,7 +92,7 @@ export const mapPiOfficialEvent: OfficialEventMapper = (event, protocol = "chat-
 };
 
 function requiredCallId(value: unknown): string {
-  const callId = eventString(value)?.trim();
+  const callId = eventString(value);
   if (!callId) throw new Error("Pi official tool event is missing toolCallId");
   return callId;
 }

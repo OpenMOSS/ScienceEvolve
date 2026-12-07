@@ -5,8 +5,8 @@ import path from "node:path";
 import { CollaborationStateDatabase } from "../../src/core/collaboration-state/index.js";
 import { enqueueMainAssistance, assistanceUpdate, type MainAssistanceJournal, type MainAssistanceOrigin } from "../../src/core/main-assistance.js";
 import type { AgentRunRequest, ProjectState } from "../../src/core/types.js";
-import { prepareConversationSession } from "../../src/core/main-conversation-binding.js";
-import { collaborationSessionKey } from "../../src/core/internal/shared/collaboration-session-key.js";
+import { bindMainConversation, prepareConversationSession } from "../../src/core/main-conversation-binding.js";
+import { openCollaborationStateWorker } from "../../src/core/collaboration-state/database-worker.js";
 const roots: string[] = [], databases: CollaborationStateDatabase[] = [];
 afterEach(async () => { databases.splice(0).forEach(db => db.close()); await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true }))); });
 async function fixture() {
@@ -40,24 +40,28 @@ async function fixture() {
       db = CollaborationStateDatabase.open(options); databases.push(db); } };
 }
 describe("Main assistance durable task binding", () => {
-  it("uses the last native Main binding for a legacy Git conversation when the checkpoint has no session", async () => {
+  it("resumes the checkpoint's v3 Main session across routes and rejects a replacement", async () => {
     const f = await fixture();
-    const context = { role: "leader" as const, routeScopeId: "original-route", nodeRunId: "node", coordinatorEpoch: 2 };
-    const state = { id: "p", git: { enabled: true }, orchestration: { schemaVersion: 2 } } as ProjectState;
-    const request = { project: structuredClone(state), executionContext: { ...context, routeScopeId: "main-assistance-p" } } as AgentRunRequest;
-    const binding = { projectId: "p", agentId: "main", invocationId: "inv-original", worktreePath: "/original", runtimePath: "/runtime",
-      executionContext: context, session: f.session };
-    const database = { latestAgentNativeSessionBinding: async () => binding };
-    const key = await prepareConversationSession(state, request, database);
-    expect(key).toBe(collaborationSessionKey("main", context));
-    expect(request.project.agentSessions?.main).toEqual(f.session);
-    expect(request.project.agentSessions?.[collaborationSessionKey("main", request.executionContext)]).toEqual(f.session);
-    expect(state.agentSessions).toBeUndefined();
-    state.agentSessions = { [key]: { ...f.session, nativeId: "different" } };
-    await expect(prepareConversationSession(state, request, database)).rejects.toThrow(/disagrees/);
+    const state = { id: "p", git: { enabled: true }, orchestration: { schemaVersion: 3 },
+      agentSessions: { main: f.session }, agentSessionIds: { main: f.session.nativeId } } as ProjectState;
+    const request = { agent: "main", kind: "main", invocationId: "inv-chat", project: { ...state, agentSessions: {} },
+      executionContext: { role: "leader", routeScopeId: "main-assistance-p", nodeRunId: "node", coordinatorEpoch: 2 } } as AgentRunRequest;
+    expect(prepareConversationSession(state, request)).toBe("main");
+    expect(request.project.agentSessions).toEqual({ main: f.session });
+    expect(request.project.agentSessions).not.toBe(state.agentSessions);
+    expect(request.resumeThreadId).toBe(f.session.nativeId);
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "main-session-")); roots.push(root);
+    const database = await openCollaborationStateWorker({ databasePath: path.join(root, "state.sqlite"),
+      serviceId: "test", hostId: "test", topology: "single-host" });
+    try {
+      bindMainConversation(request, database, () => true, "chat_current");
+      await request.onDurableSessionStarted!(f.session, f.session.nativeId);
+      await expect(request.onDurableSessionStarted!({ ...f.session, nativeId: "replacement" }, "replacement"))
+        .rejects.toThrow(/original native session/);
+    } finally { await database.close(); }
   });
 
-  it("retains the true user delivery state after pause and restart without replaying the message", async () => {
+  it("preserves queued Main messages across pause and restart without replaying an observed message", async () => {
     const f = await fixture();
     const first = f.db.enqueueMainConversation("p", "Did the task run?", "one", true);
     const later = f.db.enqueueMainConversation("p", "And its result?", "two", true);
@@ -70,12 +74,30 @@ describe("Main assistance durable task binding", () => {
     f.db.observeMainConversationInput("p", claimed.invocationId, f.session, frame);
     f.checkpoint(f.origin.taskId, "paused"); f.reopen();
     expect(f.db.mainConversation("p")).toMatchObject([{ id: first.id, status: "unknown", main: { receivedAt: expect.any(String) } },
-      { id: later.id, status: "failed" }]);
+      { id: later.id, status: "queued" }]);
+    expect(f.db.claimMainAssistance("p", later.id)).toBeUndefined();
     expect(() => f.db.replyToProjectUser("p", first.id, claimed.invocationId, "from stale turn", "reply")).toThrow();
     f.db.releaseMainAssistance("p", first.id, claimed.invocationId);
     f.checkpoint(f.origin.taskId);
     expect(f.db.enqueueMainConversation("p", first.question, "one", true)).toMatchObject({ id: first.id, status: "unknown" });
+    const resumed = f.db.claimMainAssistance("p", later.id)!.main!;
+    expect(resumed.text).toContain(later.question);
     expect(f.db.claimMainAssistance("p", later.id)).toBeUndefined();
+    f.db.observeMainConversationInput("p", resumed.invocationId, f.session, { ...frame, invocationId: resumed.invocationId, message: resumed.text });
+    expect(f.db.replyToProjectUser("p", later.id, resumed.invocationId, "Done", "reply")).toMatchObject({ id: later.id, status: "replied" });
+  });
+
+  it("admits Main chat while a project waits and rejects new messages once it completes", async () => {
+    const f = await fixture();
+    for (const status of ["queued", "retrying", "paused"]) {
+      f.checkpoint(undefined, status);
+      const queued = f.db.enqueueMainConversation("p", status, status, true);
+      expect(queued.status).toBe("queued");
+      expect(f.db.claimMainAssistance("p", queued.id)).toBeUndefined();
+    }
+    f.checkpoint(undefined, "completed");
+    expect(f.db.mainConversationHistory("p").map(row => row.status)).toEqual(["failed", "failed", "failed"]);
+    expect(() => f.db.enqueueMainConversation("p", "Any progress?", "closed", true)).toThrow(/not accepting/);
   });
 
   it("MA-03/04 deduplicates requests only within the same task and refuses changed questions or Sessions", async () => {

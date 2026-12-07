@@ -522,6 +522,53 @@ describe("OfficialEventBridge", () => {
     ]);
   });
 
+  it.each([
+    ["overlong", "x".repeat(1_587)],
+    ["multiline", "command line one\ncommand line two"]
+  ])("keeps a Pi invocation open after a native unknown-tool error with a %s name", async (_case, toolName) => {
+    const descriptor = BUILTIN_HARNESS_DESCRIPTORS.find(item => item.id === "pi")!;
+    const events: HarnessEvent[] = [];
+    const onFatal = vi.fn();
+    const bridge = new OfficialEventBridge({
+      descriptor, invocationId: "inv_reviewer", mapEvent: mapPiOfficialEvent,
+      onEvent: event => events.push(event), onFatal
+    });
+    const unknown = { toolCallId: "invalid-call", toolName };
+    const corrected = { toolCallId: "corrected-call", toolName: "bash" };
+    const errorText = `Tool ${toolName} not found`;
+    for (const frame of [
+      { type: "tool_execution_start", ...unknown, args: {} },
+      { type: "tool_execution_end", ...unknown, isError: true, result: { content: [{ type: "text", text: errorText }] } },
+      { type: "tool_execution_start", ...corrected, args: { command: "pwd" } },
+      { type: "tool_execution_end", ...corrected, isError: false, result: { content: [{ type: "text", text: "/workspace" }] } }
+    ]) bridge.feed(JSON.stringify(frame) + "\n");
+    await bridge.finish();
+    expect(onFatal).not.toHaveBeenCalled();
+    expect(events.map(event => event.invocationId)).toEqual(Array(4).fill("inv_reviewer"));
+    expect(events).toMatchObject([
+      { kind: "tool.started", tool: { callId: "invalid-call", name: "invalid Pi tool name", toolType: "other" } },
+      { kind: "tool.failed", tool: { callId: "invalid-call", name: "invalid Pi tool name", isError: true, outputPreview: errorText } },
+      { kind: "tool.started", tool: { callId: "corrected-call", name: "bash" } },
+      { kind: "tool.completed", tool: { callId: "corrected-call", name: "bash", outputPreview: "/workspace" } }
+    ]);
+  });
+
+  it.each([
+    ["missing tool name", { type: "tool_execution_start", toolCallId: "a" }],
+    ["non-string tool name", { type: "tool_execution_start", toolCallId: "a", toolName: 42 }],
+    ["missing call ID", { type: "tool_execution_start", toolName: "invalid\nname" }],
+    ["malformed call ID", { type: "tool_execution_end", toolCallId: "bad\nid", toolName: "invalid\nname", isError: true }],
+    ["success with a malformed tool name", { type: "tool_execution_end", toolCallId: "a", toolName: "invalid\nname", isError: false }]
+  ])("still stops the Pi bridge on %s", async (_case, frame) => {
+    const onEvent = vi.fn(), onFatal = vi.fn();
+    const descriptor = BUILTIN_HARNESS_DESCRIPTORS.find(item => item.id === "pi")!;
+    const bridge = new OfficialEventBridge({ descriptor, invocationId: "inv_invalid", mapEvent: mapPiOfficialEvent, onEvent, onFatal });
+    bridge.feed(JSON.stringify(frame) + "\n");
+    await expect(bridge.finish()).rejects.toMatchObject({ code: "HARNESS_EVENT_STREAM_FAILED" });
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(onFatal).toHaveBeenCalledOnce();
+  });
+
   it("fails closed on malformed official JSON instead of inventing text events", async () => {
     const descriptor = BUILTIN_HARNESS_DESCRIPTORS.find((item) => item.id === "pi")!;
     const events: HarnessEvent[] = [];

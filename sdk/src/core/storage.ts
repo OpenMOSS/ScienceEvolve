@@ -555,6 +555,7 @@ export class ProjectStorage {
     await fs.mkdir(path.join(projectDir, "messages"), { recursive: true });
     await fs.mkdir(path.join(projectDir, "traces"), { recursive: true });
     await fs.mkdir(path.join(projectDir, "runtime"), { recursive: true });
+    if (!state.git?.enabled) await fs.mkdir(path.join(projectDir, "repository"), { recursive: true });
     // All Agents share one durable workspace and project memory.
     await this.projectWorkspace(state.id);
     await this.atomicJson(path.join(projectDir, "state.json"), state);
@@ -1601,11 +1602,15 @@ ${rolePrompts ? `## Role prompts\n\n${rolePrompts}\n` : ""}
     state: ProjectState,
     agent: AgentName,
     invocationId: string,
-    markdown: string
+    markdown: string,
+    taskId?: string
   ): Promise<string> {
     this.assertInvocationId(invocationId);
-    const completion = Object.values(state.taskCompletions ?? {}).find((item) =>
-      item.agent === agent && item.invocationId === invocationId);
+    const completion = taskId
+      ? state.taskCompletions?.[taskId]
+      : Object.values(state.taskCompletions ?? {}).find((item) =>
+        item.agent === agent && item.invocationId === invocationId);
+    if (completion && completion.agent !== agent) throw new Error("Handoff task completion belongs to another Agent");
     if (completion?.handoffPath) return completion.handoffPath;
     const fileName = `${String(state.turn).padStart(4, "0")}_${agent}_${invocationId}_handoff.md`;
     const filePath = path.join(this.projectDir(state.id), "messages", fileName);

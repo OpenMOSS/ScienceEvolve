@@ -5,6 +5,17 @@ import { redactTrace } from "./utils.js";
 
 export const MAX_TASK_REPAIR_WAKEUPS = 3;
 
+/** Only the current missing facts belong in a reminder to the original session. */
+export function taskRepairPrompt(missing: readonly string[], instruction?: string): string {
+  const receipt = missing.includes("finish_task");
+  const remaining = missing.filter(item => item !== "finish_task");
+  return [
+    ...remaining,
+    instruction,
+    receipt && "Call finish_task now with a callId you choose for this receipt, summarizing completed and remaining work."
+  ].filter(Boolean).join("\n");
+}
+
 /** A gateway interruption releases only the reservation for this submission. */
 export async function submitManagementTurn<T>(submission: Promise<T>, reservation: CollaborationEvent | undefined,
   database: Pick<CollaborationStateStore, "appendEvent">): Promise<T> {

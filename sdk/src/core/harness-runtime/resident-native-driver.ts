@@ -2,6 +2,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { redactTrace } from "../utils.js";
+import { isCanonicalToolName } from "./official-event-bridge.js";
 import type { AgentRunResult, ControlActionEnvelope, TraceSink } from "../types.js";
 import {
   DEFAULT_RESIDENT_MODEL_INACTIVITY_TIMEOUT_MS,
@@ -1390,7 +1391,7 @@ function piResidentObservation(
           ? "updated"
           : frame.isError === true ? "failed" : "completed",
       callId,
-      ...(activityString(frame.toolName) ? { name: activityString(frame.toolName)! } : {})
+      ...(isCanonicalToolName(frame.toolName) ? { name: frame.toolName } : {})
     }]);
   }
   if (type === "message_update") {

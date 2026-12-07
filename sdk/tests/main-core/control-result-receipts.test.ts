@@ -138,6 +138,17 @@ describe("control result versus actual native Session reception", () => {
     expect(database.eventsAfter("project").filter(event => event.type === "control.result.received")).toHaveLength(0);
   });
 
+  it("returns the staging receipt for a publication without Git operation instructions", async () => {
+    const f = await fixture();
+    const envelope = { ...f.input.envelope, action: { tool: "publish_artifact" as const,
+      path: "report.md", kind: "report", title: "Report", description: "Research report" } };
+    const id = await f.receipts.record({ envelope, requestedCallId: envelope.callId });
+    const text = controlResultDisplayText(envelope, undefined, id);
+    expect(text).toContain(controlResultMarker(id));
+    expect(text).toContain("Action publish_artifact staged for atomic invocation commit");
+    expect(text).not.toContain("Git outcome");
+  });
+
   it.each(["acknowledgement", "unknown", "sync-pending", "journal-pending"])(
     "delivers finalized synchronization after an actually received earlier %s without rewriting it", async stage => {
       const f = await fixture(), q = mergedQuery(f);

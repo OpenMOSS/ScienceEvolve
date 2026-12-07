@@ -122,6 +122,8 @@ const CALL_ID_SCHEMA = {
   description: "Unique idempotency key for this action. Reuse it only when retrying the exact same action; every different control-tool action in this invocation must use a new callId."
 } as const;
 
+const STAGED_ACTION_RECEIPT = { actionAccepted: true, status: "staged", committed: false } as const;
+
 function isMainCapabilitySnapshot(value: unknown): value is MainCapabilitySnapshot {
   if (!value || typeof value !== "object") return false;
   const item = value as Partial<MainCapabilitySnapshot>;
@@ -570,7 +572,7 @@ function agentGitTools(): RuntimeMcpToolDefinition[] {
 }
 
 function finishTaskTool(): RuntimeMcpToolDefinition {
-  return { name: "finish_task", description: "Request completion of your current logical task and save its optional Agent-authored summary/memory in the completion receipt. This tool does not edit Memory.md, create commits or perform Git delivery. Update useful durable Memory yourself with native file tools before your final Git delivery when appropriate. The completion request leaves your tools open. Task return, actual Git delivery and remaining gaps are recorded separately. Do your best to finish the requested actions; if any remain unfinished, return the available result and actual limitations. You may omit summary and memory when the handoff is returned by this turn. If the current inbox already supplies an accepted receipt for this same task, preserve its immutable summary/memory; a new physical invocation does not require a replacement receipt. This does not complete a group/project, release successors, or close your tools; continue any authorized completion or workflow actions. Saving failures are returned to you.",
+  return { name: "finish_task", description: "Request a completion receipt for your current logical task before returning the handoff. Supply your summary and memory if useful. Preserve an accepted receipt for this task across invocations. Tools remain available for pending authorized actions. When useful, update Memory.md yourself before Git delivery. Report unfinished work in the handoff. The workflow handles successors and group/project completion separately.",
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     inputSchema: { type: "object", additionalProperties: false, required: ["callId"], properties: {
       callId: CALL_ID_SCHEMA, summary: { type: "string", minLength: 1, maxLength: MAX_TEXT },
@@ -1361,15 +1363,18 @@ async function handle(request: JsonRpcRequest, context: CapabilityContext): Prom
     if (context.terminalPushCoordination) staged.reminders = [...(staged.reminders ?? []),
       "The original receipt incident remains recorded. Decide whether your next action addresses it, requests assistance or continues other authorized work."];
     const gitResult = agentGitResultSummary(action.tool, staged.result);
-    await reply({ content: [{
-      type: "text",
-      text: [controlResultDisplayText(staged.envelope, staged.result, staged.receiptId),
-        ...(staged.reminders ?? []).map(reminder => `Reminder: ${reminder}`)].join("\n\n")
-    }], ...(gitResult ? { structuredContent: { actionAccepted: true, git: gitResult, result: staged.result ?? null } }
+    await reply({ content: [
+      ...(action.tool === "route_to_agent" ? [{ type: "text", text: JSON.stringify(STAGED_ACTION_RECEIPT) }] : []),
+      {
+        type: "text",
+        text: [controlResultDisplayText(staged.envelope, staged.result, staged.receiptId),
+          ...(staged.reminders ?? []).map(reminder => `Reminder: ${reminder}`)].join("\n\n")
+      }
+    ], ...(gitResult ? { structuredContent: { actionAccepted: true, git: gitResult, result: staged.result ?? null } }
       : action.tool === "apply_workflow" && context.mainConversation === "turn" ? { structuredContent: staged.result }
       : action.tool === "finish_task" ? { structuredContent: { actionAccepted: true, status: staged.result === undefined ? "staged" : "recorded",
           result: staged.result ?? null } }
-      : ["publish_artifact", "select_display"].includes(action.tool) ? { structuredContent: { actionAccepted: true, status: "staged", committed: false } } : {}) });
+      : ["route_to_agent", "publish_artifact", "select_display"].includes(action.tool) ? { structuredContent: STAGED_ACTION_RECEIPT } : {}) });
   } catch (error) {
     const rejection = rejectionForError(error, context.stateVersion);
     rpcToolError(request.id, rejection);

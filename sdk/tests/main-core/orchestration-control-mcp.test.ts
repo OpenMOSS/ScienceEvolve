@@ -1255,7 +1255,8 @@ describe("orchestration control MCP", () => {
       { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "route_to_agent", arguments: { callId: "call-1", target: "writing", rationale: "The writing pass is next." } } },
       { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "route_to_agent", arguments: { callId: "call-2", target: "writing", rationale: "Same route with expanded prose." } } },
       { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "route_to_agent", arguments: { callId: "call-3", target: "review", rationale: "Conflicting route." } } },
-      { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "request_user", arguments: { callId: "call-4", message: "No", rationale: "Worker cannot ask." } } }
+      { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "request_user", arguments: { callId: "call-4", message: "No", rationale: "Worker cannot ask." } } },
+      { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "route_to_agent", arguments: { callId: "call-1", target: "review", rationale: "Reuse the same id with a different target." } } }
     ]);
     const byId = new Map(listed.filter((message) => typeof message.id === "number").map((message) => [message.id as number, message]));
     const listedTools = (byId.get(1)?.result as {
@@ -1269,11 +1270,19 @@ describe("orchestration control MCP", () => {
       expect(tool.inputSchema.properties.callId).toMatchObject({ maxLength: 256 });
       expect(tool.inputSchema.properties.callId.description).toContain("every different control-tool action");
     }
-    expect(byId.get(2)?.error).toBeUndefined();
-    expect(byId.get(3)?.error).toBeUndefined();
-    expect(byId.get(4)?.error).toBeUndefined();
-    expect(byId.get(5)?.result).not.toMatchObject({ isError: true });
+    const staged = { actionAccepted: true, status: "staged", committed: false };
+    for (const id of [2, 3, 4, 5]) {
+      const response = byId.get(id);
+      expect(response?.error).toBeUndefined();
+      expect(response?.result).not.toMatchObject({ isError: true });
+      expect(response?.result).toMatchObject({ structuredContent: staged });
+      const content = (response!.result as { content: Array<{ type: string; text: string }> }).content;
+      expect(JSON.parse(content[0]!.text)).toEqual(staged);
+      expect(content.map(item => item.text).join("\n")).toContain("staged for atomic invocation commit");
+    }
     expectRecoverableToolError(byId.get(6), "request_user is not allowed");
+    expectRecoverableToolError(byId.get(7), "callId was already used for a different action");
+    expect(byId.get(7)?.result).not.toMatchObject({ structuredContent: { actionAccepted: true } });
     expect(JSON.parse(await fs.readFile(path.join(root, "actions.json"), "utf8")).map((item: ControlActionEnvelope) => item.callId)).toEqual(["call-1", "call-2", "call-3"]);
   });
 

@@ -1,5 +1,5 @@
 import { promisify } from "node:util";
-import type { GateRun } from "../../src/core/workflow-gate.js";
+import { prepareGateRun, type GateRun } from "../../src/core/workflow-gate.js";
 import type { AsyncCollaborationStateStore } from "../../src/core/collaboration-state/database-worker.js";
 import { checkpointWorkflowRecovery } from "../../src/core/workflow-recovery.js";
 import { hasUserWorkflowPause } from "../../src/core/workflow-recovery.js";
@@ -95,7 +95,8 @@ describe("CollaborationRuntimeCoordinator", () => {
     const work = new Promise<void>(resolve => { release = resolve; });
     const session = { schemaVersion: 1 as const, harnessId: state.agents.main.harness ?? "codex", adapterVersion: "1", nativeId: "project-main",
       generation: 0, durable: true, createdAt: "2026-11-16T00:00:00Z" };
-    const coordinator = new CollaborationRuntimeCoordinator({ storage, gitFactory: options => happyGitFake(options, []),
+    const coordinator = new CollaborationRuntimeCoordinator({ storage, gitFactory: options => ({ ...happyGitFake(options, []),
+      async prepareAgentManagementWorkspace(agentId) { return path.join(options.projectRoot, "git-worktrees", "agents", agentId); } }),
       validateWorkflowConfiguration: async () => {}, residentLauncher: { open: async input => ({
         pause: async () => {}, resume: async () => {}, close: async () => {}, submit: async turn => {
           const request = input.request;
@@ -109,14 +110,19 @@ describe("CollaborationRuntimeCoordinator", () => {
             harnessId: session.harnessId, message: turn.prompt }, session);
           const messageId = turn.prompt.match(/User message (chat_\w+)/)![1];
           if (edit) {
-            const { control, revalidate } = await input.controlAuthorityFactory!({ request, turn });
+            const first = await input.controlAuthorityFactory!({ request, turn });
+            const recovered = { ...turn, inputId: `${turn.inputId}:gateway-recovery:1` };
+            const { control, revalidate } = await input.controlAuthorityFactory!({ request, turn: recovered });
+            expect(control.stagingPath).not.toBe(first.control.stagingPath);
             const file = input.inputs!.workflowAuthoringPath!;
             const draft = JSON.parse(await fs.readFile(file, "utf8"));
             draft.orchestration.decisionPlans.main = "Review the evidence before completing.";
             await fs.writeFile(file, JSON.stringify(draft));
             const service = new ControlActionService({ projectId: state.id, agent: "main", invocationId: turn.invocationId,
               stateVersion: control.stateVersion, capability: control.capability, capabilityHash: control.capabilityHash, stagingPath: control.stagingPath, revalidate });
-            const receipt = await service.stageWithResult(control.capability, "edit-next", { tool: "apply_workflow", path: "workflow.json", rationale: "Review the future decision" });
+            const action = { tool: "apply_workflow" as const, path: "workflow.json", rationale: "Review the future decision" };
+            await expect(service.stageWithResult(first.control.capability, "edit-next", action)).rejects.toThrow("control capability is invalid");
+            const receipt = await service.stageWithResult(control.capability, "edit-next", action);
             expect(receipt.result).toMatchObject({ status: "applied" });
           }
           await request.onReplyToUser!(messageId, "The original task is still running.", "user-reply");
@@ -149,12 +155,17 @@ describe("CollaborationRuntimeCoordinator", () => {
     const starts: string[] = [];
     const session = (agent: string) => ({ schemaVersion: 1 as const, harnessId: "fixture", adapterVersion: "1", generation: 0,
       nativeId: `original-${agent}`, durable: true, createdAt: "2026-11-16T00:00:00.000Z" });
-    const coordinator = new CollaborationRuntimeCoordinator({ storage, gitFactory: options => happyGitFake(options, []),
-      residentLauncher: { open: async input => { if (input.controlScope?.role === "main-assistance") await validateStagedInvocationInputs({ ...input.inputs!, projectId: state.id, invocationId: input.request.invocationId, mainAssistance: true }); return ({ pause: async () => {}, resume: async () => {}, close: async () => {}, submit: async turn => {
+    const coordinator = new CollaborationRuntimeCoordinator({ storage, gitFactory: options => ({ ...happyGitFake(options, []),
+      async prepareAgentManagementWorkspace(agentId) { return path.join(options.projectRoot, "git-worktrees", "agents", agentId); } }),
+      residentLauncher: { open: async input => { if (input.controlScope?.role === "main-assistance") await validateStagedInvocationInputs({ ...input.inputs!, projectId: state.id, invocationId: input.request.invocationId, fixedAgentId: "main", mainAssistance: true }); return ({ pause: async () => {}, resume: async () => {}, close: async () => {}, submit: async turn => {
         const request = input.request; starts.push(request.agent);
         await request.onDurableSessionStarted?.(session(request.agent), session(request.agent).nativeId);
         if (request.agent === "main") {
           mainActive++; maximumMainActive = Math.max(maximumMainActive, mainActive);
+          const first = await input.controlAuthorityFactory!({ request, turn });
+          const recovered = await input.controlAuthorityFactory!({ request, turn: { ...turn, inputId: `${turn.inputId}:gateway-recovery:1` } });
+          expect(recovered.control.capabilityHash).not.toBe(first.control.capabilityHash);
+          expect(recovered.control.stagingPath).not.toBe(first.control.stagingPath);
           await request.onNativeUserInput!({ kind: "user.message", eventId: `received-${turn.inputId}`, invocationId: request.invocationId,
             harnessId: "fixture", message: turn.prompt }, session("main"));
           await waitFor(() => continued);
@@ -354,6 +365,253 @@ describe("CollaborationRuntimeCoordinator", () => {
     expect(projection.nodeRuns.find(node => node.node.nodeId === "execution")?.optionalTask).toContain("Verifier result");
   });
 
+  it.each(["pending", "activated", "missing-session", "ignored", "separate-decider"] as const)("recovers a historical prepared code Gate route (%s)", async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-gate-recovery-")); temporaryRoots.push(root);
+    const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
+    const state = projectState("prj_abababababababababababababababaa");
+    state.git = { enabled: false, status: "disabled" }; state.status = "queued"; state.phase = "collaboration:ready";
+    state.orchestration.input.target = "idea";
+    state.orchestration.gates = [{ id: "quality", name: "Quality", verifier: { kind: "code", interpreter: "node", output: "text", code: 'console.log("checked")' } }];
+    state.orchestration.routes.idea = [{ kind: "strong", target: "quality" }];
+    state.orchestration.routes.quality = [{ kind: "strong", target: "execution" }];
+    state.orchestration.routes.execution = [{ kind: "strong", target: "finish" }]; state.orchestration.termination.agent = "execution";
+    if (mode === "separate-decider") {
+      state.orchestration.gates[0].decisionAgentId = "writing";
+      state.orchestration.routes.quality = [{ kind: "weak", target: "execution" }, { kind: "weak", target: "review" }];
+    }
+    const session = { schemaVersion: 1 as const, harnessId: "codex", adapterVersion: "fixture", generation: 0,
+      nativeId: "retained-idea", durable: true, createdAt: "2026-11-16T00:00:00.000Z" };
+    if (mode !== "missing-session") { state.agentSessions = { ...state.agentSessions, idea: session }; state.agentSessionIds = { ...state.agentSessionIds, idea: session.nativeId }; }
+    await storage.createProject(state);
+    const workspace = path.join(root, "retained-workspace"); await fs.mkdir(workspace);
+    const databasePath = path.join(root, "collaboration.sqlite");
+    const seed = CollaborationStateDatabase.open({ databasePath, serviceId: "gate-seed", hostId: "host-test", topology: "single-host" });
+    seed.createProject({ projectId: state.id, workflowRevision: 1, workflowSnapshot: state.orchestration, git: state.git, workerCapacity: 1, managementCapacity: 1 });
+    seed.activateNode({ projectId: state.id, nodeRunId: "source-node", node: { kind: "agent", nodeId: "idea", agentId: "idea" },
+      activationRequestId: "source-activation", inputSnapshotRef: `project:${state.id}:requirement`, optionalTask: "Original work", activatedByAgentId: "main", workflowRevision: 1 });
+    seed.startStandaloneExecution({ projectId: state.id, nodeRunId: "source-node", taskId: "source-task", executionId: "source-execution",
+      agentId: "idea", assignment: "Original work", worktreePath: workspace, invocationId: "source-invocation" });
+    seed.recordAgentNativeSessionBinding({ projectId: state.id, agentId: "idea", invocationId: "source-invocation", session,
+      runtimePath: path.join(root, "source-runtime"), worktreePath: workspace,
+      executionContext: { role: "delivery", nodeRunId: "source-node", executionId: "source-execution", ownershipEpoch: 1, executionWorktree: workspace } });
+    const gate = prepareGateRun(state.orchestration.gates[0]!, state.orchestration.routes.quality.map(edge => edge.target), { projectId: state.id, sourceRunId: "source-node", nodeId: "idea",
+      executionId: "source-execution", invocationId: "source-invocation", agentId: "idea", workspacePath: workspace, workflowRevision: 1, input: { result: "original" } });
+    seed.saveWorkflowGate(gate, 0);
+    for (const [requestId, type, payload] of [["workspace-finish:source-execution", "execution.workspace.task.completed", {}],
+      ["workspace-return:source-execution", "execution.workspace.returned", { output: "Original result" }]] as const) {
+      seed.appendEvent({ projectId: state.id, requestId, type, payload, agentId: "idea", nodeRunId: "source-node", executionId: "source-execution", ownershipEpoch: 1 });
+    }
+    seed.completeExecution({ projectId: state.id, executionId: "source-execution", ownershipEpoch: 1, output: "Original result" });
+    seed.completeStandaloneNode({ projectId: state.id, nodeRunId: "source-node", executionId: "source-execution", ownershipEpoch: 1,
+      output: "Original result", routeEmissionId: "pending-route", route: { kind: "fixed", targetNodeId: "quality" } });
+    if (mode === "activated") {
+      const activationRequestId = "route-pending-route";
+      const nodeRunId = `node-${createHash("sha256").update(activationRequestId).digest("hex").slice(0, 32)}`;
+      seed.activateNode({ projectId: state.id, nodeRunId, node: { kind: "gate", nodeId: "quality", gateId: "quality", agentId: "idea" }, gateRunId: gate.id,
+        activationRequestId, inputSnapshotRef: "route:pending-route", optionalTask: "Original result", sourceNodeRunId: "source-node", sourceAgentId: "idea", activatedByAgentId: "idea", workflowRevision: 1 });
+      seed.deliverRoute({ projectId: state.id, routeEmissionId: "pending-route", activationRequestId });
+    }
+    seed.relinquishWriterLease(); seed.close();
+    const opens: string[] = []; let reminders = 0;
+    const coordinator = new CollaborationRuntimeCoordinator({ storage, databasePath, serviceId: "gate-recovery", hostId: "host-test",
+      residentLauncher: { open: async input => ({ pause: async () => {}, resume: async () => {}, close: async () => {}, submit: async turn => {
+        if (!turn.supervision) opens.push(input.request.agent);
+        if (input.request.agent === "idea") {
+          expect(input.request.resumeThreadId).toBe(session.nativeId); expect(input.request.sessionContinuity).toBe("strict");
+          expect(input.request.workspacePath).toBe(workspace);
+          if (mode === "ignored") { if (turn.supervision) reminders++; return { handoff: "Gate not reported" }; }
+          const run = await input.request.onWorkflowGateRequest!({ operation: "prepare", gateId: "quality" }, "prepare") as GateRun;
+          const base = { schemaVersion: 1 as const, seq: 1, timestamp: new Date().toISOString(), invocationId: input.request.invocationId, harnessId: "codex" };
+          await input.request.onLiveHarnessEvent!({ ...base, eventId: "started", kind: "tool.started", phase: "started", tool: { name: "bash", toolType: "shell", status: "started", callId: "check", input: { command: run.command } } });
+          const actual = await promisify(execFile)("bash", ["-c", run.command!]);
+          await input.request.onLiveHarnessEvent!({ ...base, eventId: "completed", kind: "tool.completed", phase: "completed", tool: { name: "bash", toolType: "shell", status: "completed", callId: "check", outputPreview: actual.stdout } });
+          await input.request.onWorkflowGateRequest!({ operation: "report", gateId: "quality", result: actual.stdout }, "report");
+          if (mode !== "separate-decider") await input.request.onWorkflowGateRequest!({ operation: "choose", gateId: "quality", target: "execution" }, "choose");
+          return { handoff: "Gate reported" };
+        }
+        if (input.request.agent === "writing") {
+          const reported = await input.request.onWorkflowGateRequest!({ operation: "read", gateId: "quality" }, "read") as GateRun;
+          expect(reported).toMatchObject({ status: "result", result: "checked\n", executorAgentId: "idea", decisionAgentId: "writing" });
+          await input.request.onWorkflowGateRequest!({ operation: "choose", gateId: "quality", target: "execution" }, "choose");
+        }
+        const { envelopes } = await agentFixtureRequests(input, turn, [{ tool: "finish_task", summary: "Downstream complete" }]);
+        return { handoff: "Downstream complete", controlActions: envelopes };
+      } }) } });
+    liveCoordinators.push(coordinator); await coordinator.initialize(); await coordinator.recoverProject(state);
+    await waitFor(() => state.status === "completed" || Boolean(state.lastError));
+    const projection = await coordinator.database().projectState(state.id);
+    if (mode === "missing-session" || mode === "ignored") {
+      expect(state.phase).toBe("collaboration:repair-required"); expect(opens).toEqual(mode === "ignored" ? ["idea"] : []);
+      if (mode === "ignored") expect(reminders).toBe(3);
+      expect(projection.failureAttempts.at(-1)).toMatchObject({ errorCode: "WORKFLOW_GATE_REPAIR_REQUIRED", retryable: false });
+      expect(state.workflowRecovery).toBeUndefined(); expect(state.retryAt).toBeUndefined();
+    } else {
+      expect(state.lastError).toBeUndefined(); expect(state.status).toBe("completed");
+      expect(opens).toEqual(mode === "separate-decider" ? ["idea", "writing", "execution"] : ["idea", "execution"]);
+      expect(projection.executions.find(item => item.id === "source-execution")?.status).toBe("succeeded");
+      expect(projection.nodeRuns.filter(item => item.node.nodeId === "execution")).toHaveLength(1);
+    }
+  });
+
+  it("restores a Git predecessor's code Gate in its retained workspace without a new Git delivery", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-git-gate-recovery-")); temporaryRoots.push(root);
+    const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
+    const state = projectState("prj_abababababababababababababababaf");
+    const projectId = state.id, nodeRunId = "original-node", executionId = "original-execution", invocationId = "original-invocation";
+    const workspace = path.join(root, "original-worktree"), executionBranch = "executions/original-execution";
+    await fs.mkdir(workspace);
+    const session = { schemaVersion: 1 as const, harnessId: "codex", adapterVersion: "test", generation: 0,
+      nativeId: "original-git-session", durable: true, createdAt: "2026-12-01T00:00:00.000Z" };
+    state.agentSessions = { idea: session }; state.agentSessionIds = { idea: session.nativeId };
+    state.git = { enabled: true, status: "ready", provider: "github", repository: { owner: "fixture-owner", name: "git-gate",
+      htmlUrl: "https://github.example/git-gate", private: true, defaultBranch: "main", localPath: path.join(root, "repository") } };
+    state.status = "queued"; state.phase = "collaboration:ready";
+    state.orchestration.input.target = "idea";
+    state.orchestration.gates = [{ id: "quality", name: "Quality", verifier: { kind: "code", interpreter: "node", output: "text", code: 'console.log("verified")' } }];
+    state.orchestration.routes.idea = [{ kind: "strong", target: "quality" }];
+    state.orchestration.routes.quality = [{ kind: "strong", target: "finish" }];
+    await storage.createProject(state);
+    const databasePath = path.join(root, "collaboration.sqlite");
+    const seed = CollaborationStateDatabase.open({ databasePath, serviceId: "seed", hostId: "fixture", topology: "single-host" });
+    seed.createProject({ projectId, workflowRevision: 1, workflowSnapshot: state.orchestration, git: state.git, workerCapacity: 1, managementCapacity: 1 });
+    seed.prepareOperation(projectId, { id: "repo", kind: "repository.create", payloadHash: "repo", status: "prepared" });
+    for (const status of ["observed", "finalized"] as const) seed.transitionOperation(projectId, { id: "repo", payloadHash: "repo", status, remoteFact: repositoryFact("git-gate") });
+    seed.activateNode({ projectId, nodeRunId, node: { kind: "agent", nodeId: "idea", agentId: "idea" }, activationRequestId: "input",
+      inputSnapshotRef: `project:${projectId}:requirement`, activatedByAgentId: "main", workflowRevision: 1 });
+    seed.startStandaloneExecution({ projectId, nodeRunId, taskId: "original-task", executionId, agentId: "idea",
+      assignment: "Original result", executionBranch, worktreePath: workspace, invocationId });
+    seed.recordAgentNativeSessionBinding({ projectId, agentId: "idea", invocationId, session, runtimePath: path.join(root, "runtime"), worktreePath: workspace,
+      executionContext: { role: "delivery", nodeRunId, executionId, ownershipEpoch: 1, executionWorktree: workspace } });
+    const gate = prepareGateRun(state.orchestration.gates[0], ["finish"], { projectId, sourceRunId: nodeRunId, nodeId: "idea", executionId,
+      invocationId, agentId: "idea", workspacePath: workspace, workflowRevision: 1, input: { delivery: "original-result" } });
+    seed.saveWorkflowGate(gate, 0);
+    seed.observePullRequest({ projectId, executionId, ownershipEpoch: 1, pullRequest: {
+      ...pullFact(81, executionId, executionBranch, "main", "b".repeat(40), "merged"), mergeCommitSha: "d".repeat(40) } });
+    seed.completeExecution({ projectId, executionId, ownershipEpoch: 1, output: "Original result" });
+    seed.completeStandaloneNode({ projectId, nodeRunId, executionId, ownershipEpoch: 1, output: "Original result",
+      routeEmissionId: "retained-route", route: { kind: "fixed", targetNodeId: gate.gate.id } });
+    seed.relinquishWriterLease(); seed.close();
+    const calls: string[] = [];
+    const coordinator = new CollaborationRuntimeCoordinator({ storage, databasePath, serviceId: "restore", hostId: "fixture",
+      gitFactory: options => happyGitFake(options, calls),
+      residentLauncher: { open: async input => {
+        expect(input.request.resumeThreadId).toBe(session.nativeId); expect(input.request.workspacePath).toBe(workspace);
+        return { pause: async () => {}, resume: async () => {}, close: async () => {}, submit: async turn => {
+          const req = input.request;
+          const prepared = await req.onWorkflowGateRequest!({ operation: "prepare", gateId: "quality" }, "prepare") as GateRun;
+          expect(prepared.origin.executionId).toBe(executionId); expect(prepared.inputHash).toBe(gate.inputHash);
+          const event = { schemaVersion: 1 as const, seq: 1, timestamp: new Date().toISOString(), invocationId: turn.invocationId, harnessId: "codex" };
+          await req.onLiveHarnessEvent!({ ...event, eventId: "git-check-start", kind: "tool.started", phase: "started",
+            tool: { name: "bash", toolType: "shell", status: "started", callId: "git-check", input: { command: prepared.command } } });
+          const { stdout } = await promisify(execFile)("bash", ["-c", prepared.command!]);
+          await req.onLiveHarnessEvent!({ ...event, eventId: "git-check-end", kind: "tool.completed", phase: "completed",
+            tool: { name: "bash", toolType: "shell", status: "completed", callId: "git-check", outputPreview: stdout } });
+          await req.onWorkflowGateRequest!({ operation: "report", gateId: "quality", result: stdout }, "report");
+          return { handoff: "Confirmed the bound Gate result" };
+        } };
+      } } });
+    liveCoordinators.push(coordinator); await coordinator.initialize(); await coordinator.recoverProject(state);
+    await waitFor(() => state.status === "completed" || Boolean(state.lastError));
+    expect(state.lastError).toBeUndefined(); expect(state.status).toBe("completed");
+    const projection = await coordinator.database().projectState(projectId);
+    expect(calls.filter(call => call.startsWith("worktree:"))).toEqual([]);
+    expect(projection.pullRequests).toHaveLength(1);
+    expect(projection.executions.find(item => item.id === executionId)).toMatchObject({ status: "succeeded", ownershipEpoch: 1, executionBranch });
+    expect(projection.executions.filter(item => item.id !== executionId)).toEqual([
+      expect.objectContaining({ agentId: "idea", status: "succeeded", executionBranch, worktreePath: workspace })
+    ]);
+    expect(await coordinator.database().workflowGate(projectId, gate.id)).toMatchObject({ selectedTarget: "finish", result: "verified\n" });
+  });
+
+  it.each(["reported", "unused", "ignored", "truncated"] as const)("supervises the predecessor's selected code Gate before retirement (%s)", async mode => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-code-gate-retirement-")); temporaryRoots.push(root);
+    const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
+    const state = projectState("prj_abababababababababababababababac");
+    const git = mode === "ignored" || mode === "truncated";
+    if (!git) {
+      state.git = { enabled: false, status: "disabled" };
+      state.status = "queued";
+      state.phase = "collaboration:ready";
+    }
+    state.orchestration.input.target = "idea";
+    state.orchestration.gates = [{ id: "quality", name: "Quality", verifier: {
+      kind: "code", interpreter: "node", output: "text", code: 'console.log("checked")'
+    } }];
+    state.orchestration.routes.idea = [{ kind: "strong", target: "quality" }];
+    state.orchestration.routes.quality = [{ kind: "strong", target: "execution" }];
+    state.orchestration.routes.execution = [{ kind: "strong", target: "finish" }];
+    state.orchestration.termination.agent = "execution";
+    if (mode === "reported") {
+      state.orchestration.loops = [{ id: "bounded", from: "idea", to: "review", maxIterations: 1, exitTo: "quality" }];
+      state.orchestration.routes.idea = [{ kind: "strong", target: "review" }];
+      state.orchestration.routes.review = [{ kind: "strong", target: "idea" }];
+      state.orchestration.gates[0].decisionAgentId = "writing";
+      state.orchestration.routes.quality = [{ kind: "weak", target: "execution" }, { kind: "weak", target: "review" }];
+    } else if (mode === "unused") {
+      state.agents.idea.decisionBy = "agent";
+      state.orchestration.routes.idea = [{ kind: "weak", target: "quality" }, { kind: "weak", target: "execution" }];
+    }
+    await storage.createProject(state);
+    const opened: string[] = [], closed: string[] = [], reminders: string[] = [];
+    const coordinator = new CollaborationRuntimeCoordinator({ storage, gitFactory: options => happyGitFake(options, []),
+      residentLauncher: { open: async input => {
+        const agent = input.request.agent;
+        opened.push(agent);
+        return { pause: async () => {}, resume: async () => {}, close: async () => { closed.push(agent); },
+          submit: async turn => {
+            const handoff = "The assigned business task is complete.";
+            if (!turn.supervision) {
+              if (agent === "writing") await input.request.onWorkflowGateRequest!({ operation: "choose", gateId: "quality", target: "execution" }, "choose");
+              if (git) return agentFixtureDelivery(input, turn, { handoff }, coordinator);
+              const { envelopes } = await agentFixtureRequests(input, turn, [{ tool: "finish_task", summary: handoff }]);
+              if (agent === "idea" && mode === "unused") {
+                const authority = await input.controlAuthorityFactory!({ request: input.request, turn });
+                const service = new ControlActionService({ projectId: state.id, agent, invocationId: turn.invocationId,
+                  ...authority.control, revalidate: authority.revalidate });
+                envelopes.push(await service.stage(authority.control.capability, "direct-route",
+                  { tool: "route_to_agent", target: "execution", assignment: "Use the direct route" }));
+              }
+              return { handoff, controlActions: envelopes };
+            }
+            expect(closed).not.toContain(agent);
+            expect(agent).toBe("idea");
+            reminders.push(turn.prompt);
+            if (mode !== "ignored") {
+              const { request } = await input.turnRequestFactory({ baseRequest: input.request, turn });
+              const record = await request.onWorkflowGateRequest!({ operation: "prepare", gateId: "quality" }, "prepare") as GateRun;
+              const signal = { schemaVersion: 1 as const, seq: 1, timestamp: new Date().toISOString(), invocationId: turn.invocationId, harnessId: "fixture" };
+              await request.onLiveHarnessEvent!({ ...signal, eventId: "check-start", kind: "tool.started", phase: "started",
+                tool: { name: "bash", toolType: "shell", status: "started", callId: "check", input: { command: record.command } } });
+              const actual = await promisify(execFile)("bash", ["-c", record.command!]);
+              await request.onLiveHarnessEvent!({ ...signal, eventId: "check-end", kind: "tool.completed", phase: "completed",
+                tool: { name: "bash", toolType: "shell", status: "completed", callId: "check", outputPreview: actual.stdout, truncated: mode === "truncated" } });
+              if (mode === "reported") await request.onWorkflowGateRequest!({ operation: "report", gateId: "quality", result: actual.stdout }, "report");
+            }
+            return { handoff };
+          }
+        };
+      } } });
+    liveCoordinators.push(coordinator); await coordinator.initialize(); await coordinator.createProject(state, git ? { enabled: true, provider: "github" } : { enabled: false });
+    await waitFor(() => state.status === "completed" || state.status === "interrupted" || Boolean(state.lastError));
+    expect(reminders, JSON.stringify({ opened, reminders, error: state.lastError })).toHaveLength(mode === "unused" ? 0 : mode === "ignored" ? 3 : 1);
+    expect(reminders.every(text => text.includes('gateId "quality"') && text.includes("report") && !text.includes("Call finish_task"))).toBe(true);
+    const projection = await coordinator.database().projectState(state.id);
+    if (mode === "unused") {
+      expect(state.lastError).toBeUndefined(); expect(state.status).toBe("completed");
+      expect(opened).toEqual(["idea", "execution"]);
+      expect(projection.nodeRuns.every(node => node.node.kind !== "gate")).toBe(true);
+    } else if (mode === "reported") {
+      expect(state.lastError).toBeUndefined(); expect(state.status).toBe("completed");
+      expect(opened).toEqual(["idea", "writing", "execution"]);
+    } else {
+      expect(state.phase).toBe("collaboration:repair-required");
+      expect(state.lastError).toContain(mode === "ignored" ? "exhausted" : "Gate tool output is truncated");
+      expect(opened).toEqual(["idea"]); expect(closed).toEqual(["idea"]);
+      expect(projection.routeOutbox).toHaveLength(0);
+      expect(projection.failureAttempts.at(-1)?.retryable).toBe(false);
+    }
+  });
+
   it.each([false, true])("preserves Git tool error retryability in the durable journal (%s)", async retryable => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "git-tool-retryability-")); temporaryRoots.push(root);
     const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
@@ -461,6 +719,41 @@ describe("CollaborationRuntimeCoordinator", () => {
     expect(state.executionCounts?.main ?? 0).toBe(0);
     expect((await coordinator.database().projectState(state.id)).executions).toEqual([]);
   });
+
+  it("reads project card progress and recovery from the same SQLite facts as the detail view", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-project-card-"));
+    temporaryRoots.push(root);
+    const storage = new ProjectStorage(root, new EventHub());
+    await storage.initialize();
+    const state = projectState("prj_abababababababababababababababab");
+    await storage.createProject(state);
+    const coordinator = new CollaborationRuntimeCoordinator({ storage, serviceId: "project-card", hostId: "fixture" });
+    liveCoordinators.push(coordinator);
+    await coordinator.initialize();
+    const database = coordinator.database();
+    await database.createProject({ projectId: state.id, workflowRevision: 1, workflowSnapshot: state.orchestration,
+      git: state.git, workerCapacity: 1, managementCapacity: 1 });
+    await database.appendEvent({ projectId: state.id, agentId: "main", invocationId: "card-invocation",
+      type: "agent.native_binding.opened", payload: {} });
+    state.status = "interrupted"; state.phase = "collaboration:repair-required"; state.lastError = "missing harness";
+    const detail = await coordinator.projectReadModel(state);
+    const fullRead = vi.spyOn(coordinator, "projectReadModel");
+    try {
+      const card = await coordinator.readProjectSummary(state, true);
+      if (!card) throw new Error("Expected the project card to be visible");
+      expect(card.stateRevision).toBe(detail.collaboration?.stateRevision);
+      expect(card.state).toMatchObject({
+        workflowRevision: detail.workflowRevision, orchestration: detail.orchestration,
+        git: detail.git, pullRequests: detail.pullRequests, runtime: detail.runtime,
+        status: detail.status, phase: detail.phase, executionCounts: detail.executionCounts,
+        nodeRuns: detail.nodeRuns, failureSummary: detail.failureSummary,
+        failureAttempts: detail.failureAttempts, gitRetryScheduling: detail.gitRetryScheduling
+      });
+      expect(card.state.executionCounts?.main).toBe(1);
+      expect(card.state.runtime?.waiting?.reason).toBe("missing harness");
+      expect(fullRead).not.toHaveBeenCalled();
+    } finally { fullRead.mockRestore(); }
+  }, 20_000);
   it("delivers only known foreign late system messages during Main's next normal input without waking a project", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-late-main-")); temporaryRoots.push(root);
     const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
@@ -642,6 +935,99 @@ describe("CollaborationRuntimeCoordinator", () => {
     expect(state.workflowRecovery?.nextRetryAt).toBeUndefined();
     expect((await coordinator.database().failureAttempts(state.id)).at(-1)).toMatchObject({ retryable: false, errorCode: "HARNESS_CONFIGURATION_INVALID" });
     await coordinator.shutdown();
+  });
+
+  it("stops a workspace task after its bounded finish_task repairs are exhausted", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-workspace-repair-required-")); temporaryRoots.push(root);
+    const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
+    const state = projectState("prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaabd");
+    state.git = { enabled: false, status: "disabled" };
+    state.status = "queued";
+    state.phase = "collaboration:ready";
+    await storage.createProject(state);
+    let submissions = 0;
+    const coordinator = new CollaborationRuntimeCoordinator({
+      storage,
+      serviceId: "workspace-repair-required",
+      hostId: "fixture",
+      residentLauncher: {
+        async open() {
+          return {
+            pause: async () => {},
+            resume: async () => {},
+            close: async () => {},
+            submit: async turn => {
+              submissions += 1;
+              if (submissions > 1) {
+                expect(turn.supervision).toBe(true);
+                expect(turn.prompt).toContain("Call finish_task");
+                expect(turn.prompt).not.toContain("Latest recorded failure");
+              }
+              return { handoff: "The business result is available, but finish_task was omitted." };
+            }
+          };
+        }
+      }
+    });
+    liveCoordinators.push(coordinator);
+    await coordinator.initialize();
+    await coordinator.createProject(state, { enabled: false });
+    await waitFor(() => state.status === "interrupted" || Boolean(state.lastError), 15_000);
+    expect(state.status).toBe("interrupted");
+    expect(state.phase).toBe("collaboration:repair-required");
+    expect(state.lastError).toContain("Workspace task supervision ended");
+    expect(submissions).toBe(4);
+    expect((await coordinator.database().failureAttempts(state.id)).at(-1)).toMatchObject({
+      retryable: false,
+      errorCode: "WORKSPACE_TASK_REPAIR_REQUIRED"
+    });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(submissions).toBe(4);
+  }, 20_000);
+
+  it("carries an accepted workspace completion into the recovered ownership epoch", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-workspace-epoch-binding-")); temporaryRoots.push(root);
+    const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
+    const state = projectState("prj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaabe");
+    state.git = { enabled: false, status: "disabled" };
+    await storage.createProject(state);
+    const coordinator = new CollaborationRuntimeCoordinator({ storage, serviceId: "workspace-epoch-binding", hostId: "fixture" });
+    liveCoordinators.push(coordinator); await coordinator.initialize();
+    const database = coordinator.database();
+    await database.createProject({ projectId: state.id, workflowRevision: 1, workflowSnapshot: state.orchestration,
+      git: state.git, workerCapacity: 1, managementCapacity: 1 });
+    await database.activateNode({ projectId: state.id, nodeRunId: "node-workspace-epoch", node: { kind: "agent", nodeId: "idea", agentId: "idea" },
+      activationRequestId: "activate-workspace-epoch", inputSnapshotRef: "fixture", activatedByAgentId: "main", workflowRevision: 1 });
+    const started = await database.startStandaloneExecution({ projectId: state.id, nodeRunId: "node-workspace-epoch", taskId: "task-workspace-epoch",
+      executionId: "execution-workspace-epoch", agentId: "idea", assignment: "Complete the workspace task", worktreePath: path.join(root, "workspace"), invocationId: "inv_workspace_one" });
+    const execution = started.execution;
+    const completion = await storage.requestTaskCompletion(state, execution.id, {
+      projectId: state.id, agent: "idea", invocationId: "inv_workspace_one", callId: "finish-workspace-one",
+      receivedAt: new Date().toISOString(), stateVersion: 1, capabilityHash: "capability-hash",
+      action: { tool: "finish_task", summary: "The original workspace task is complete" }
+    });
+    await storage.writeHandoff(state, "idea", execution.invocationId!, "The original workspace task is complete");
+    await database.appendEvent({ projectId: state.id, nodeRunId: execution.nodeRunId, agentId: execution.agentId,
+      executionId: execution.id, invocationId: execution.invocationId, ownershipEpoch: 1,
+      requestId: `workspace-finish:${execution.id}-epoch-1`, type: "execution.workspace.task.completed", payload: { callId: completion.callId } });
+    await database.requestExecutionStop({ projectId: state.id, executionId: execution.id, ownershipEpoch: 1,
+      reason: "service_restart_reconcile", requestId: "workspace-epoch-stop" });
+    await database.confirmExecutionStopped({ projectId: state.id, executionId: execution.id, ownershipEpoch: 1,
+      stopped: true, evidence: { source: "fixture" }, requestId: "workspace-epoch-stop-confirmed" });
+    const recovered = (await database.recoverStandaloneExecution({ projectId: state.id, executionId: execution.id,
+      predecessorOwnershipEpoch: 1, invocationId: "inv_workspace_two", requestId: "workspace-epoch-recovered" })).execution;
+    await (coordinator as unknown as { carryWorkspaceTaskCompletionToCurrentEpoch(state: ProjectState, execution: MemberExecution): Promise<void> })
+      .carryWorkspaceTaskCompletionToCurrentEpoch(state, recovered);
+    expect(await database.eventByRequestId(state.id, `workspace-finish:${execution.id}-epoch-2`)).toMatchObject({
+      type: "execution.workspace.task.completed", ownershipEpoch: 2,
+      payload: { source: "recovered_task_completion", originalInvocationId: "inv_workspace_one" }
+    });
+    await database.appendEvent({ projectId: state.id, nodeRunId: recovered.nodeRunId, agentId: recovered.agentId,
+      executionId: recovered.id, invocationId: recovered.invocationId, ownershipEpoch: 2,
+      requestId: `workspace-return:${recovered.id}-epoch-2`, type: "execution.workspace.returned", payload: { output: "Recovered result" } });
+    const completed = await database.completeExecution({ projectId: state.id, executionId: recovered.id,
+      ownershipEpoch: 2, output: "Recovered result" });
+    expect(completed.execution).toMatchObject({ id: recovered.id, ownershipEpoch: 2, status: "succeeded" });
   });
 
   it("keeps a permanent scheduling cause when writing its failure record also fails", async () => {
@@ -1944,7 +2330,8 @@ describe("CollaborationRuntimeCoordinator", () => {
             if (failedTurn) throw new Error("Native turn failed and its process exited");
           } else {
             expect(fresh.request.resumeThreadId).toBe(lease.session.nativeId);
-            expect(turn.prompt).toContain("finish_task for this original management task is already accepted");
+            expect(turn.prompt).toContain("Submit your next decision");
+            expect(turn.prompt).not.toContain("Call finish_task");
           }
           const authority = await input.controlAuthorityFactory!({ request: fresh.request, turn });
           const service = new ControlActionService({ projectId: state.id, agent: "main", invocationId: turn.invocationId,
@@ -2382,7 +2769,7 @@ describe("CollaborationRuntimeCoordinator", () => {
     } finally { releaseNative(); await coordinator.shutdown(); }
   }, 15_000);
 
-  it.each(["missing_finish", "receipt_failure", "missing_decision", "rejected_finish", "native_failure", "project_completion", "authoring_supplement", "historical_failure", "authoring_native_failure"] as const)(
+  it.each(["missing_finish", "receipt_failure", "missing_decision", "rejected_finish", "native_failure", "project_completion", "authoring_supplement", "historical_failure", "authoring_native_failure", "recovered_receipt"] as const)(
     "keeps Main's actual production handle and original task while Agent repairs %s", async (mode) => {
       const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-main-finish-native-"));
       temporaryRoots.push(root);
@@ -2391,8 +2778,8 @@ describe("CollaborationRuntimeCoordinator", () => {
       state.orchestration = { ...state.orchestration, agents: [state.orchestration.agents.find((item) => item.name === "main")!],
         input: { source: "input", target: "main" }, routes: { main: [] },
         termination: { ...state.orchestration.termination, agent: "main" } };
-      const authoring = mode === "authoring_supplement" || mode === "authoring_native_failure";
-      const nativeFailure = mode === "native_failure" || mode === "authoring_native_failure";
+      const authoring = mode === "authoring_supplement" || mode === "authoring_native_failure" || mode === "recovered_receipt";
+      const nativeFailure = mode === "native_failure" || mode === "authoring_native_failure" || mode === "recovered_receipt";
       if (authoring) state.orchestration = { ...state.orchestration,
         schemaVersion: 3, allowMainReconfiguration: true,
         scopedWorkflow: { schemaVersion: 1, rootAgentIds: ["main"], groups: [] } };
@@ -2511,17 +2898,17 @@ describe("CollaborationRuntimeCoordinator", () => {
           expect(turns).toBe(2);
           expect(state.userIntervention).toBeUndefined();
           if (mode === "missing_decision" || mode === "authoring_supplement" || mode === "historical_failure") {
-            expect(turn.prompt).toContain("formal Main orchestration action");
-            const tools = JSON.parse(turn.prompt.match(/Current authorized formal decision tools: (\[[^\n]*?\])/u)![1]!) as string[];
-            expect(tools).toContain("request_user");
-            expect(tools.includes("apply_workflow")).toBe(mode === "authoring_supplement");
-            expect(turn.prompt).toContain("not current tool receipts");
+            expect(turn.prompt).toContain("Submit your next decision");
+            expect(turn.prompt).toContain("request_user");
+            expect(turn.prompt.includes("apply_workflow")).toBe(mode === "authoring_supplement");
+            expect(turn.prompt).not.toContain("remembered from a prior turn");
+            expect(turn.prompt).not.toContain(state.requirement);
             if (mode === "historical_failure") {
               expect(Object.keys(state.taskCompletions ?? {})).toHaveLength(0);
               expect(turn.prompt).toContain("Call finish_task");
               await finishTask();
             } else {
-              expect(turn.prompt).toContain("finish_task for this original management task is already accepted");
+              expect(turn.prompt).not.toContain("Call finish_task");
             }
             await call(request);
           } else {
@@ -2532,8 +2919,18 @@ describe("CollaborationRuntimeCoordinator", () => {
               await expect(oldAuthority.revalidate({ ...oldEnvelope, callId: "stale-native-finish", action: finish }, []))
                 .rejects.toThrow("stale route epoch");
             }
-            await expect(call({ ...request, message: "Replace the already accepted request" }))
-              .rejects.toThrow("accepted formal action cannot be replaced");
+            if (mode === "recovered_receipt") {
+              expect(turn.prompt).toContain("Already recorded: request_user");
+              expect(turn.prompt).not.toContain(request.message);
+              expect(turn.prompt).not.toContain(state.requirement);
+              expect(turn.prompt).not.toContain("Latest recorded failure");
+              expect(await fs.readFile(input.inputs!.inboxPath, "utf8")).toContain(state.requirement);
+              expect(input.request.contextSources?.find(source => source.key === "main-route-accepted-actions")?.records)
+                .toEqual([expect.objectContaining({ action: request })]);
+            } else {
+              await expect(call({ ...request, message: "Replace the already accepted request" }))
+                .rejects.toThrow("accepted formal action cannot be replaced");
+            }
             await finishTask(); await finishTask();
           }
           return { handoff: "The same Main Agent completed its own task", controlActions: actions };
@@ -2729,8 +3126,8 @@ describe("CollaborationRuntimeCoordinator", () => {
             return { handoff: "Agent returned before finishing", controlActions: [envelope] };
           }
           if (turns > 1 && mode !== "missing_finish") {
-            expect(turn.prompt).toContain("A text handoff or finish_task alone");
-            expect(turn.prompt.includes("call request_user with the specific question")).toBe(mode !== "finish_only");
+            expect(turn.prompt).toContain("Submit your next decision");
+            expect(turn.prompt.includes("request_user")).toBe(mode !== "finish_only");
           }
           return { handoff: "Still no required mechanism tools" };
         }, async pause() {}, async resume() {}, async probe() { return lease; }, async close() { closes += 1; } };
@@ -3022,7 +3419,10 @@ describe("CollaborationRuntimeCoordinator", () => {
             createdAt: new Date().toISOString() }, "unfinished-leader-session");
           else {
             expect(fresh.request.resumeThreadId).toBe("unfinished-leader-session");
-            expect(turn.prompt).toContain("previous turn ended without a formal group control decision");
+            expect(turn.supervision).toBe(true);
+            expect(turn.prompt).toContain("Submit your group decision");
+            expect(turn.prompt).toContain("assign_group_tasks");
+            expect(turn.prompt).not.toContain(state.requirement);
           }
           return { handoff: "I returned without a formal control action" };
         }, async pause() {}, async resume() {}, async close() { closed += 1; } };

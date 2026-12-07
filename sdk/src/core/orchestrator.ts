@@ -440,8 +440,13 @@ export class Orchestrator {
     return Object.assign(project, this.projectProgress(liveState));
   }
 
-  private async projectSummary(state: ProjectState): Promise<ProjectListItem> {
-    return projectListSummary(await this.projectView(state, true));
+  private async projectSummary(state: ProjectState, includeArchived: boolean, signal?: AbortSignal): Promise<ProjectListItem | undefined> {
+    if (!this.collaborationRuntime?.readProjectSummary) return this.readStableProject(state, async stable =>
+      includeArchived || !stable.archivedAt ? projectListSummary(await this.projectView(stable, true)) : undefined, signal);
+    const snapshot = await this.collaborationRuntime.readProjectSummary(state, includeArchived, signal);
+    if (!snapshot) return undefined;
+    const { state: live, stateRevision } = snapshot;
+    return projectListSummary({ ...live, ...this.projectProgress(live), collaboration: { stateRevision } });
   }
 
   private projectProgress(liveState: ProjectState) {
@@ -1112,51 +1117,58 @@ export class Orchestrator {
     return this.runtimes.has(projectId) || (await this.storage.tryLoadState(projectId)) !== undefined;
   }
 
-  async getProject(projectId: string, summaryOnly = false): Promise<ProjectView | undefined> {
-    return this.readProject(projectId, state => this.projectView(state, summaryOnly));
+  async getProject(projectId: string, summaryOnly = false, signal?: AbortSignal): Promise<ProjectView | undefined> {
+    return this.readProject(projectId, state => this.projectView(state, summaryOnly), signal);
   }
 
   async getProjectSummary(projectId: string, signal?: AbortSignal): Promise<ProjectListItem | undefined> {
-    return this.readProject(projectId, state => this.projectSummary(state), signal);
+    const state = this.runtimes.get(projectId)?.state ?? await this.storage.tryLoadState(projectId);
+    signal?.throwIfAborted();
+    return state ? this.projectSummary(state, true, signal) : undefined;
   }
 
   private async readProject<T>(projectId: string, read: (state: ProjectState) => Promise<T>, signal?: AbortSignal): Promise<T | undefined> {
     const runtime = this.runtimes.get(projectId);
-    if (runtime) return this.readRegisteredProject(runtime, read, signal);
+    if (runtime) return this.readStableProject(runtime.state, read, signal);
     const state = await this.storage.tryLoadState(projectId);
     signal?.throwIfAborted();
     return state ? read(state) : undefined;
   }
 
-  private async readRegisteredProject<T>(runtime: RuntimeProject, read: (state: ProjectState) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  private async readStableProject<T>(state: ProjectState, read: (state: ProjectState) => Promise<T>, signal?: AbortSignal): Promise<T> {
     signal?.throwIfAborted();
-    if (runtime.state.phase === "storage-recovery-required") return read(runtime.state);
-    const committed = await this.collaborationRuntime?.committedProjectState?.(runtime.state);
+    if (state.phase === "storage-recovery-required") return read(state);
+    const committed = await this.collaborationRuntime?.committedProjectState?.(state);
     signal?.throwIfAborted();
     if (committed) return read(committed);
-    return this.storage.withStableProjectSnapshot(runtime.state.id, () => read(runtime.state), signal);
+    return this.storage.withStableProjectSnapshot(state.id, () => read(state), signal);
   }
 
   async listProjects(includeArchived = false, summaryOnly = false): Promise<ProjectView[]> {
-    return this.listProjectRows(includeArchived, state => this.projectView(state, summaryOnly));
+    return this.listProjectRows(state => this.readStableProject(state, async stable =>
+      includeArchived || !stable.archivedAt ? this.projectView(stable, summaryOnly) : undefined));
   }
 
   async listProjectSummaries(includeArchived = false, onProject?: (project: ProjectListItem) => Promise<void>, signal?: AbortSignal) {
-    return this.listProjectRows(includeArchived, state => this.projectSummary(state), onProject, signal);
+    return this.listProjectRows(state => this.projectSummary(state, includeArchived, signal), onProject, signal);
   }
 
-  private async listProjectRows<T extends { updatedAt: string; archivedAt?: string }>(includeArchived: boolean,
-    read: (state: ProjectState) => Promise<T>, onProject?: (project: T) => Promise<void>, signal?: AbortSignal): Promise<T[]> {
-    const rows = await Promise.all([...this.runtimes.values()].map(async runtime => {
-      const row = await this.readRegisteredProject(runtime, state => this.captureListingProjectView(() => {
+  private async listProjectRows<T extends { updatedAt: string }>(
+    read: (state: ProjectState) => Promise<T | undefined>, onProject?: (project: T) => Promise<void>, signal?: AbortSignal): Promise<T[]> {
+    const runtimes = [...this.runtimes.values()];
+    // Stream newly created projects early even when older projects share a busy database worker.
+    if (onProject) runtimes.sort((a, b) => b.state.createdAt.localeCompare(a.state.createdAt));
+    const rows = await Promise.all(runtimes.map(async runtime => {
+      const row = await this.captureListingProjectView(() => {
         signal?.throwIfAborted();
-        return read(state);
-      }), signal);
+        return read(runtime.state);
+      });
       signal?.throwIfAborted();
-      if (includeArchived || !row.archivedAt) await onProject?.(row);
+      if (row) await onProject?.(row);
       return row;
     }));
-    return rows.filter(row => includeArchived || !row.archivedAt).sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+    return rows.filter((row): row is NonNullable<typeof row> => row !== undefined)
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
   }
 
   // Yield between projection starts without making independent projects wait for each other's I/O.

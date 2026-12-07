@@ -9,6 +9,7 @@ import { WriterOwner, type WriterOwnerAttachment } from "./writer-owner.js";
 import * as stateErrors from "./errors.js";
 import * as gitErrors from "../collaboration-git/errors.js";
 import { ZodError } from "zod";
+import { WorkflowGateRepairError } from "../workflow-gate.js";
 
 type Methods = Omit<CollaborationStateDatabase, "health" | "operationsForProject" | "bindWriterAvailabilityCheck" | "assertWriterAvailable">;
 /** Local state-machine tests may use the same interface without a thread. */
@@ -34,7 +35,7 @@ function saveError(value: unknown): SavedError {
     ...(error.cause instanceof Error ? { cause: saveError(error.cause) } : {}) };
 }
 function restoreError(saved: SavedError): Error {
-  const constructors = { ...stateErrors, ...gitErrors, ZodError } as Record<string, { prototype: Error }>;
+  const constructors = { ...stateErrors, ...gitErrors, ZodError, WorkflowGateRepairError } as Record<string, { prototype: Error }>;
   const error = new Error(saved.message, saved.cause ? { cause: restoreError(saved.cause) } : undefined);
   const constructor = Object.hasOwn(constructors, saved.name) ? constructors[saved.name] : undefined;
   if (constructor) Object.setPrototypeOf(error, constructor.prototype);

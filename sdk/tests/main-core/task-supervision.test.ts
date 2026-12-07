@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { HarnessRuntimeError, SessionResumeError } from "../../src/core/harness-runtime/errors.js";
-import { MAX_TASK_REPAIR_WAKEUPS, superviseTask, supervisionHandoff, type TaskSupervisionInput } from "../../src/core/task-supervision.js";
+import { MAX_TASK_REPAIR_WAKEUPS, superviseTask, supervisionHandoff, taskRepairPrompt, type TaskSupervisionInput } from "../../src/core/task-supervision.js";
 
 function fixture(key: string, count = 0) {
   let remaining = ["Uncommitted task file", "Owned process still running", "New mechanical fact without a dedicated tool branch"];
@@ -13,6 +13,16 @@ function fixture(key: string, count = 0) {
 }
 
 describe("shared task supervision", () => {
+  it("asks for a receipt only while it is missing and retains concrete process and operation evidence", () => {
+    const process = "Wait for the task's python3 process (pid 1234)";
+    const git = "git_reconcile_push for retained operationId=op123";
+    expect(taskRepairPrompt(["finish_task"])).toContain("a callId you choose for this receipt");
+    const reminder = taskRepairPrompt([process, git]);
+    expect(reminder).toContain(process);
+    expect(reminder).toContain(git);
+    expect(reminder).not.toContain("finish_task");
+  });
+
   it("keeps ended supervision out of a successor's requirements even before a long Agent result is bounded", () => {
     const output = "PR remains open; I am merging it.\n" + "Existing business evidence. ".repeat(500);
     const handoff = supervisionHandoff(output, { outcome: "exhausted", remaining: ["github_merge_pr"] });

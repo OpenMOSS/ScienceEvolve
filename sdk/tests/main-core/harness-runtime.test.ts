@@ -2045,7 +2045,8 @@ describe("HarnessRuntimeFacade", () => {
     const recovered = adapter.contexts[1]!;
     expect(recovered.request.resumeThreadId).toBe("fixture:fixture-native-0");
     expect(recovered.spec.prompt).toContain("single context-limit recovery for the SAME invocation");
-    expect(recovered.spec.prompt).toContain("Inspect existing deliverables and memory");
+    expect(recovered.spec.prompt).toContain("inspect previous calls and their durable results");
+    expect(recovered.spec.prompt).toContain("repeat only the unfinished part");
     expect(recovered.spec.prompt).toContain(currentTask);
     expect(recovered.spec.prompt).not.toContain("old evidence");
     expect(await fs.readFile(recovered.spec.inputs.inboxPath, "utf8")).toBe(currentTask);

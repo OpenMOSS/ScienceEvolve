@@ -1,4 +1,4 @@
-import { WorkflowGateSession, gateRunId, type GateRun, type GateOrigin } from "../../src/core/workflow-gate.js";
+import { WorkflowGateSession, gateRunId, projectGateJournal, type GateRun, type GateOrigin } from "../../src/core/workflow-gate.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
@@ -124,7 +124,7 @@ async function fixture(options: Parameters<typeof definitions>[0] = {}) {
           executionId: input.execution.id, invocationId: input.invocationId, workspacePath: root, workflowRevision: 1,
           input: { assignment: "original scoped research", arrival: input.arrival.requestId } };
         const gateSession = new WorkflowGateSession(origin, [{ gate, targets: input.workflow.routes.quality.map(edge => edge.target) }],
-          { read: async id => database.workflowGate("p", id), save: async (run, version) => database.saveWorkflowGate(run, version) },
+          projectGateJournal("p", () => database),
           { agentId: input.execution.agentId, invocationId: input.invocationId }, async () => {});
         if (gate.verifier.kind === "code") {
           const record = await gateSession.request({ operation: "prepare", gateId: gate.id }, "prepare") as GateRun;
