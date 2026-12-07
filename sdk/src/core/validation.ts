@@ -34,7 +34,7 @@ import {
   workflowOuterNodeIds
 } from "./agent-orchestration.js";
 import { assertMcpServerIdentity, normalizeMcpServerSelection } from "./mcp-directory.js";
-import { HANDOFF_CHARACTER_LIMIT } from "./content-limits.js";
+import { HANDOFF_CHARACTER_LIMIT, handoffCharacters } from "./content-limits.js";
 import { GATEWAY_REASONING_PARAMETER_PATHS } from "./gateway-reasoning.js";
 import { migrateLegacyGatewayReasoning, type LegacyReasoningEffort } from "./gateway-reasoning.js";
 import { validateWorkflowLoops } from "./internal/shared/workflow-loop-validation.js";
@@ -975,7 +975,8 @@ export const projectExplainerConfigSchema = z.object({
 }).strict();
 
 /** Agent turns return one opaque handoff; state-changing intent uses control MCP. */
-export const naturalLanguageHandoffSchema = z.string().trim().min(1).max(HANDOFF_CHARACTER_LIMIT);
+export const naturalLanguageHandoffSchema = z.string().trim().min(1).refine(
+  value => handoffCharacters(value) <= HANDOFF_CHARACTER_LIMIT, `Handoff exceeds ${HANDOFF_CHARACTER_LIMIT} characters`);
 export const resumeProjectSchema = z.object({ preserveRecoveryBudget: z.boolean().optional() }).strict();
 export const cancelProjectSchema = z.object({
   actor: z.enum(["user", "deadline-monitor", "system", "admin"]).optional(),

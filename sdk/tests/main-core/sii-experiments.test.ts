@@ -80,6 +80,17 @@ async function fixture(nativeSession: SessionRef = session) {
 }
 
 describe("SII asynchronous experiments", () => {
+  it("leaves offline Workflow projects out of experiment polling", async () => {
+    const f = await fixture();
+    const offline = "prj_" + "b".repeat(32);
+    await fs.mkdir(path.join(f.options.projectsRoot, offline));
+    const monitor = new SiiExperimentService({ ...f.options, skipProject: id => id === offline });
+    services.push(monitor);
+    const documents = vi.spyOn(monitor, "document");
+    await monitor.refreshNow();
+    expect(documents.mock.calls.map(([directory]) => directory)).toEqual([path.join(f.options.projectsRoot, PROJECT)]);
+  });
+
   it("returns explicit platform rejections as MCP errors while preserving submission and observation facts", async () => {
     const f = await fixture();
     f.runJson.mockImplementation(async args => args.includes("--large") ? { success: false, message: "quota rejected".repeat(10000) }

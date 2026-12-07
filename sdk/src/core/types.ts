@@ -1813,6 +1813,11 @@ export interface HarnessRecoveryEvent {
 }
 
 export interface AgentRunRequest {
+  /** Server-only preflight for a direct handoff. Restage the receiver Inbox after
+   * checking the author's revision against the fully compiled receiver prompt. */
+  onOversizedHandoff?: (remaining: (inbox: string) => number) => Promise<void>;
+  /** A short editorial request in the original author's confirmed task Session. */
+  handoffRewrite?: boolean;
   /** Exact Storage-authored optional sections, never inferred from task text. */
   contextBackgrounds?: import("./context-injection-budget.js").ContextReplacement[];
   additionalContextIndexes?: import("./agent-context-index.js").AgentContextIndex[];

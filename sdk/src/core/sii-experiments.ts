@@ -109,6 +109,7 @@ export interface SiiExperimentDocument { version: 1; experiments: SiiExperiment[
 type Document = SiiExperimentDocument;
 interface Options {
   projectsRoot: string;
+  skipProject?: (projectId: string) => boolean;
   inspireBin: string;
   configPath?: string;
   noProxy?: string[];
@@ -473,7 +474,7 @@ export class SiiExperimentService {
     // Bounded serial probes avoid flooding the platform and overlapping mutations.
     for (const entry of entries) {
       if (this.controller.signal.aborted) return;
-      if (!entry.isDirectory() || !/^prj_[a-f0-9]{32}$/.test(entry.name)) continue;
+      if (!entry.isDirectory() || !/^prj_[a-f0-9]{32}$/.test(entry.name) || this.options.skipProject?.(entry.name)) continue;
       const projectPath = path.join(this.options.projectsRoot, entry.name);
       for (const experiment of (await this.document(projectPath)).experiments) {
         if (TERMINAL.has(experiment.status) || experiment.nextCheckAt > Date.now()) continue;

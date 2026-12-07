@@ -449,6 +449,8 @@ describe("agent configuration defaults", () => {
   it("accepts one natural-language handoff and rejects legacy result objects", () => {
     const handoff = "## Result\nThe workspace was inspected and the evidence path is recorded.";
     expect(naturalLanguageHandoffSchema.parse(handoff)).toBe(handoff);
+    expect(naturalLanguageHandoffSchema.parse("𠮷".repeat(10_000))).toHaveLength(20_000);
+    expect(() => naturalLanguageHandoffSchema.parse("𠮷".repeat(10_001))).toThrow("10000");
     expect(() => naturalLanguageHandoffSchema.parse({ summary: "legacy" })).toThrow();
     expect(() => naturalLanguageHandoffSchema.parse("   ")).toThrow();
   });

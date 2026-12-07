@@ -384,6 +384,32 @@ interface PendingCheckpoint {
 }
 
 export class ProjectStorage {
+  private readonly offlineWorkflowV2Projects = new Set<string>();
+
+  isOfflineWorkflowV2Project(projectId: string): boolean {
+    return this.offlineWorkflowV2Projects.has(projectId);
+  }
+
+  async identifyOfflineWorkflowV2Projects(): Promise<void> {
+    await this.initialize();
+    const entries = await fs.readdir(this.projectsDir(), { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !/^prj_[a-f0-9]{32}$/.test(entry.name)) continue;
+      let state: unknown;
+      try { state = await this.readStateSnapshot(entry.name); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT" &&
+          !(await this.projectStateStore?.domain(entry.name))) continue;
+        throw error;
+      }
+      if (!state) throw new Error(`Project ${entry.name} is missing its checkpoint`);
+      if (isRecord(state) && state.id === entry.name && isRecord(state.orchestration) && state.orchestration.schemaVersion === 2) {
+        this.offlineWorkflowV2Projects.add(entry.name);
+        console.warn(`Project ${entry.name} skipped at startup: Workflow v2 requires offline Workflow v3 migration`);
+      }
+    }
+  }
+
   private readonly eventLogs = new EventLogIndex(isAgentTimelineEvent);
   private readonly workflowReplayLogs = new EventLogIndex(isWorkflowReplayEvent);
   private contextIndexPublisher?: (input: { projectId: string; projectPath: string; inboxPath: string; sources: readonly AgentContextSource[] }) => Promise<AgentContextIndex | undefined>;
@@ -697,7 +723,7 @@ ${rolePrompts ? `## Role prompts\n\n${rolePrompts}\n` : ""}
     const entries = await fs.readdir(this.projectsDir(), { withFileTypes: true });
     const states = await Promise.all(
       entries
-        .filter((entry) => entry.isDirectory() && entry.name.startsWith("prj_"))
+        .filter((entry) => entry.isDirectory() && entry.name.startsWith("prj_") && !this.isOfflineWorkflowV2Project(entry.name))
         .map(async (entry) => {
           await this.waitForInvocationCommit(entry.name);
           return this.tryLoadState(entry.name);
@@ -1363,7 +1389,7 @@ ${rolePrompts ? `## Role prompts\n\n${rolePrompts}\n` : ""}
     for (const project of projects) {
       if (
         !project.isDirectory() ||
-        !/^prj_[a-f0-9]{32}$/.test(project.name)
+        !/^prj_[a-f0-9]{32}$/.test(project.name) || this.isOfflineWorkflowV2Project(project.name)
       ) {
         continue;
       }
@@ -1433,6 +1459,10 @@ ${rolePrompts ? `## Role prompts\n\n${rolePrompts}\n` : ""}
   }
 
   async readHandoff(projectId: string, invocationId: string, expectedAgent?: AgentName): Promise<string> {
+    return fs.readFile(await this.savedHandoffPath(projectId, invocationId, expectedAgent), "utf8");
+  }
+
+  async savedHandoffPath(projectId: string, invocationId: string, expectedAgent?: AgentName): Promise<string> {
     this.assertInvocationId(invocationId);
     const root = await fs.realpath(this.projectDir(projectId));
     const directory = await fs.realpath(path.join(root, "messages"));
@@ -1444,7 +1474,7 @@ ${rolePrompts ? `## Role prompts\n\n${rolePrompts}\n` : ""}
     if (files.length !== 1) throw new Error(`Saved handoff not found or ambiguous: ${projectId}/${expectedAgent ?? "*"}/${invocationId}`);
     const file = await fs.realpath(path.join(directory, files[0]));
     this.assertDescendant(directory, file, "handoff");
-    return fs.readFile(file, "utf8");
+    return file;
   }
 
   /**

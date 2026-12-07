@@ -167,6 +167,61 @@ async function fixture(harness: Harness, large = false, echo = true, initialCode
 }
 
 describe("Ordinary workflow notification input through the actual built-in process transports", () => {
+  it.each([262144, 524288])("admits a 15A-sized handoff against the actual Pi receiver window %i before sending native input", async window => {
+    const f = await fixture("pi");
+    const config = f.request.project.agents.main;
+    config.gatewaySnapshot!.modelContextWindows = { [config.model]: window };
+    const body = "界".repeat(39_837) + "OK";
+    expect(Buffer.byteLength(body)).toBe(119_513);
+    const inbox = (text: string) => `来源：auditor\n内容：${text}\n\n来源：user\n内容：保留待办 X`;
+    const compact = inbox("证据在 results/check.md；需要决定 X。");
+    await writeFile(f.request.inboxPath, inbox(body));
+    const revise = vi.fn(async (remaining: (input: string) => number) => {
+      expect(remaining(inbox(body))).toBeLessThan(0);
+      expect(remaining(compact)).toBeGreaterThan(0);
+      expect(f.nativeInputs).toHaveLength(0);
+      await writeFile(f.request.inboxPath, compact);
+    });
+    f.request.onOversizedHandoff = revise;
+    await f.runtime.run(f.request, async () => undefined, new AbortController().signal);
+    expect(revise).toHaveBeenCalledTimes(window === 262144 ? 1 : 0);
+    expect(f.nativeInputs).toHaveLength(1);
+    expect(f.nativeInputs[0]).toContain(window === 262144 ? compact : inbox(body));
+    if (window === 262144) expect(f.nativeInputs[0]).not.toContain(body);
+  }, 15_000);
+
+  it("accounts for notifications prepared at native send time without shortening them", async () => {
+    const f = await fixture("pi");
+    const body = "源".repeat(24_000), notice = "新".repeat(15_000), compact = "short handoff and evidence path";
+    await writeFile(f.request.inboxPath, body);
+    f.request.onPrepareWorkflowAdjustmentInput = async () => notice;
+    const revise = vi.fn(async (remaining: (input: string) => number) => {
+      expect(remaining(body)).toBeLessThan(0);
+      expect(remaining(compact)).toBeGreaterThan(0);
+      await writeFile(f.request.inboxPath, compact);
+    });
+    f.request.onOversizedHandoff = revise;
+    await f.runtime.run(f.request, async () => undefined, new AbortController().signal);
+    expect(revise).toHaveBeenCalledTimes(1);
+    expect(f.nativeInputs).toHaveLength(1);
+    expect(f.nativeInputs[0]).toContain(notice); expect(f.nativeInputs[0]).toContain(compact);
+    expect(f.nativeInputs[0]).not.toContain(body);
+  });
+
+  it("sends the editorial message alone to the author's confirmed Pi task session", async () => {
+    const f = await fixture("pi");
+    const initial = await f.runtime.run(f.request, async () => undefined, new AbortController().signal);
+    const session = f.actualSessions.at(-1)!;
+    f.request.project.taskSessionRefs = { "original-task": session };
+    f.request.project.taskSessionIds = { "original-task": initial.threadId! };
+    const message = "请简写交接。保留结论、证据路径和风险。";
+    await writeFile(f.request.inboxPath, message);
+    const revision = await f.runtime.run({ ...f.request, handoffRewrite: true, taskSessionId: "original-task",
+      resumeThreadId: initial.threadId, sessionContinuity: "strict", onPrepareWorkflowAdjustmentInput: undefined
+    }, async () => undefined, new AbortController().signal);
+    expect(revision.threadId).toBe(initial.threadId); expect(f.nativeInputs.at(-1)?.trim()).toBe(message);
+  });
+
   it.each<Harness>(["codex", "dsh", "pi"])("%s carries complete large accepted facts and records the actual native Session once", async harness => {
     const f = await fixture(harness, true);
     const result = await f.runtime.run(f.request, async () => undefined, new AbortController().signal);

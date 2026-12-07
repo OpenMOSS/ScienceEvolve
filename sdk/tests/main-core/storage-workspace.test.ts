@@ -931,6 +931,46 @@ describe("ProjectStorage project workspace", () => {
     expect((await storage.listStates()).map((state) => state.id)).toEqual([current.id]);
   });
 
+  it("skips explicit Workflow v2 before recovery and lists v3 without modifying the old project", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "workflow-v2-startup-"));
+    temporaryRoots.push(root);
+    const storage = new ProjectStorage(root, new EventHub());
+    const current = minimalState("prj_" + "a".repeat(32));
+    current.git = { enabled: false, status: "disabled" };
+    await storage.createProject(current);
+    const legacy = { ...current, id: "prj_" + "b".repeat(32), orchestration: { ...current.orchestration, schemaVersion: 2 } };
+    const file = path.join(storage.projectDir(legacy.id), "state.json");
+    const transaction = path.join(storage.projectDir(legacy.id), ".transactions", "inv_" + "1".repeat(32));
+    await fs.mkdir(transaction, { recursive: true });
+    const bytes = JSON.stringify(legacy);
+    await fs.writeFile(file, bytes);
+    const warn = vi.spyOn(console, "warn");
+    try {
+      await expect(storage.listStates()).rejects.toThrow(legacy.id);
+      await storage.identifyOfflineWorkflowV2Projects();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(legacy.id));
+      await storage.recoverIncompleteCommits();
+      expect((await storage.listStates()).map(state => state.id)).toEqual([current.id]);
+      await expect(storage.loadState(legacy.id)).rejects.toThrow("requires offline Workflow v3 migration");
+      expect(await fs.readFile(file, "utf8")).toBe(bytes);
+      expect((await fs.stat(transaction)).isDirectory()).toBe(true);
+    } finally { warn.mockRestore(); }
+  });
+
+  it("keeps unreadable checkpoints and unknown Workflow versions visible as startup failures", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "workflow-version-startup-"));
+    temporaryRoots.push(root);
+    const storage = new ProjectStorage(root, new EventHub());
+    const state = minimalState("prj_" + "c".repeat(32));
+    await storage.createProject(state);
+    const file = path.join(storage.projectDir(state.id), "state.json");
+    await fs.writeFile(file, "{");
+    await expect(storage.identifyOfflineWorkflowV2Projects()).rejects.toThrow(SyntaxError);
+    await fs.writeFile(file, JSON.stringify({ ...state, orchestration: { ...state.orchestration, schemaVersion: 4 } }));
+    await storage.identifyOfflineWorkflowV2Projects();
+    await expect(storage.listStates()).rejects.toThrow(state.id);
+  });
+
   it("hides project states using the removed Main natural-language fields", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-storage-main-output-"));
     temporaryRoots.push(root);

@@ -2,7 +2,13 @@
 export const ASSISTANT_DISPLAY_CHARACTER_LIMIT = 200_000;
 
 /** Upper bound for one durable natural-language Agent handoff. */
-export const HANDOFF_CHARACTER_LIMIT = 1_000_000;
+export const HANDOFF_CHARACTER_LIMIT = 10_000;
+
+export function handoffCharacters(value: string): number {
+  let characters = 0;
+  for (const _ of value) characters++;
+  return characters;
+}
 
 /** Prefix truncation that never leaves a UTF-16 surrogate pair split. */
 export function truncateUnicodePrefix(value: string, maximum: number): string {

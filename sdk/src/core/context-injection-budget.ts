@@ -41,6 +41,12 @@ export function assertInjectionBudget(prompt: string, window: unknown, extra = "
   return budget;
 }
 
+/** Leave the same headroom for native tool definitions when admitting a handoff
+ * as when fitting the rest of the context. The gateway checks the actual tools. */
+export function injectionTarget(contextWindow: number): number {
+  return Math.floor(contextWindow / 2) - Math.min(8192, Math.floor(contextWindow / 10));
+}
+
 /** Only explicitly designated background views may be coarsened. Never slice
  * an assembled prompt: current tasks, corrections and permissions are exact. */
 export function fitContextInjection(prompt: string, window: unknown, replacements: readonly ContextReplacement[] = [], extra = ""):
@@ -49,7 +55,7 @@ export function fitContextInjection(prompt: string, window: unknown, replacement
   const contextWindow = configuredModelContextWindow(window);
   // Coarsen optional views early to leave room for native-discovered tools.
   // Actual definitions are still counted and enforced by the gateway.
-  const target = Math.max(0, Math.floor(contextWindow / 2) - Math.min(8192, Math.floor(contextWindow / 10)));
+  const target = injectionTarget(contextWindow);
   for (const replacement of replacements) {
     let previous = replacement.text;
     for (const alternative of replacement.alternatives) {

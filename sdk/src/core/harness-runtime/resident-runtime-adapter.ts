@@ -78,6 +78,7 @@ import type {
 } from "./resident-native-driver.js";
 import {
   HarnessRuntimeFacade,
+  OversizedHandoffError,
   type ResidentTurnFrameSink
 } from "./runtime.js";
 
@@ -547,6 +548,7 @@ class FacadeResidentHandle implements HarnessRuntimeResidentHandle {
       let round = 0;
       let inputId = input.inputId;
       let actionsBeforeReminder: ControlActionEnvelope[] | undefined;
+      let oversized: OversizedHandoffError | undefined;
       for (;;) {
         this.#assertOpen();
         while ((await this.#runtime.probeResident(this.#nextAuthority())).state === "paused") {
@@ -557,7 +559,21 @@ class FacadeResidentHandle implements HarnessRuntimeResidentHandle {
         if (notification && experimentNotice) await this.#broker.beginExperimentResume();
         const current = { ...input, inputId, prompt: notification ?? input.prompt,
           ...(notification ? { nativeNotice: notification } : {}) };
-        const result = await this.#submitWithRecovery(current);
+        let result: AgentRunResult;
+        try {
+          result = await this.#submitWithRecovery(current);
+        } catch (error) {
+          if (!(error instanceof OversizedHandoffError) || actionsBeforeReminder) throw error;
+          oversized = error;
+          actionsBeforeReminder = error.actions;
+          notification = error.rewritePrompt;
+          await this.#broker.trace("status", notification, { ...error.details, inputId, invocationId: input.invocationId });
+          experimentNotice = false;
+          inputId = `${input.inputId}:handoff-reminder`;
+          continue;
+        }
+        if (oversized && !result.handoff?.trim()) throw new HarnessRuntimeError("HARNESS_CONTRACT_VIOLATION",
+          "The requested rewrite of the oversized handoff was empty", oversized.details, { source: "adapter" });
         notification = this.#broker.siiEnabled ? await this.#broker.waitForExperiments(result.handoff) : undefined;
         experimentNotice = Boolean(notification);
         if (!notification) {

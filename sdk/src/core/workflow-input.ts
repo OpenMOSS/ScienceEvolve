@@ -1,10 +1,12 @@
-import type { ProjectState, ProjectUserInput } from "./types.js";
+import type { HandoffRecord, ProjectState, ProjectUserInput } from "./types.js";
 
 /** Current communications are never context previews or summaries. */
 export interface WorkflowDirectMessage {
   sender: string;
   body: string;
   sourcePath?: string;
+  /** Set only for the original Agent result, never for a user message or assignment. */
+  handoff?: HandoffRecord;
 }
 
 export interface MinimalWorkflowInput {
@@ -43,20 +45,21 @@ export function serialWorkflowMessages(state: ProjectState, agent: string,
     if (state.latestHandoff?.invocationId === pending.sourceInvocationId && state.latestHandoff.agent === pending.sourceAgent) {
       const body = state.latestHandoff.body ?? state.latestHandoff.markdown;
       if (!body.trim()) throw new Error(`Pending Main source ${pending.sourceInvocationId} has an empty handoff`);
-      messages.push({ sender: pending.sourceAgent, body });
+      messages.push({ sender: pending.sourceAgent, body, handoff: state.latestHandoff });
     } else if (!serialMainSourceIsDiagnostic(state)) {
       throw new Error(`Pending Main source handoff is missing: ${pending.sourceAgent}/${pending.sourceInvocationId}`);
     }
     if (pending.diagnostic) messages.push({ sender: "ScienceEvolve", body: pending.diagnostic });
   } else if (state.latestHandoff?.gate?.target === agent) {
     messages.push({ sender: `${state.latestHandoff.agent} / Gate ${state.latestHandoff.gate.nodeId}`,
-      body: state.latestHandoff.body ?? state.latestHandoff.markdown });
+      body: state.latestHandoff.body ?? state.latestHandoff.markdown, handoff: state.latestHandoff });
   } else if (assignment) {
     messages.push({ sender: "main", body: [assignment.message,
       ...(assignment.successCriteria?.length ? ["验收要求：", ...assignment.successCriteria] : [])].join("\n\n") });
   } else if (state.latestHandoff &&
     (state.orchestration.routes[state.latestHandoff.agent] ?? []).some(edge => edge.target === agent)) {
-    messages.push({ sender: state.latestHandoff.agent, body: state.latestHandoff.body ?? state.latestHandoff.markdown });
+    messages.push({ sender: state.latestHandoff.agent, body: state.latestHandoff.body ?? state.latestHandoff.markdown,
+      handoff: state.latestHandoff });
   } else if (!resumedByUser) {
     messages.push({ sender: "user", body: state.requirement });
     if (state.inputDescription) messages.push({ sender: "user", body: state.inputDescription });

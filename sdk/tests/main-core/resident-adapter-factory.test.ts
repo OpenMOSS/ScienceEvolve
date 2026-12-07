@@ -73,9 +73,10 @@ describe.runIf(process.platform === "linux")("openBuiltinResidentAdapter", () =>
   it.each(["pi", "dsh", "codex"] as const)("requests a blank %s handoff once on the original resident and retains its route", async harnessId => {
     const adapter = harnessId === "pi" ? new PiAdapter() : harnessId === "dsh" ? new DshAdapter() : new CodexAdapter();
     const fixture = await createFixture(harnessId, adapter);
-    // One recovered handoff, then two blank turns, then an ordinary handoff.
+    // Exercise both reminder paths on one long-lived native session.
     const text = `'${harnessId}-'+n`;
-    const source = fakeSource(harnessId, true).replace(`text:${text}`, `text:([1,3,4].includes(n) ? '  ' : ${text})`);
+    const source = fakeSource(harnessId, true).replace(`text:${text}`,
+      `text:([1,3,4,11].includes(n) ? '  ' : n===6 ? '文'.repeat(10000) : [5,7,8,10].includes(n) ? '文'.repeat(10001) : ${text})`);
     await fs.writeFile(fixture.launch.executable, source);
     const configured = configuredAdapter(harnessId, fixture.launch.executable);
     const facade = new HarnessRuntimeFacade({ adapters: harnessId === "codex" ? [configured] : [new CodexAdapter(), configured] });
@@ -96,7 +97,7 @@ describe.runIf(process.platform === "linux")("openBuiltinResidentAdapter", () =>
       }, revalidate: async () => undefined }),
       turnRequestFactory: async ({ baseRequest, turn }) => ({ request: { ...baseRequest, invocationId: turn.invocationId },
         onTrace: async (_kind, message) => {
-          if (message === "Resident turn authority activated" && turn.inputId === "original")
+          if (message === "Resident turn authority activated" && ["original", "oversized"].includes(turn.inputId))
             await service.stage(turn.inputId, "original-route", { tool: "route_to_agent", target: "next-node" });
         } }) });
     try {
@@ -107,11 +108,19 @@ describe.runIf(process.platform === "linux")("openBuiltinResidentAdapter", () =>
       expect(submits.mock.calls[1][1].prompt).not.toContain("Carry out the original assignment");
       const blank = await handle.submit({ inputId: "blank", invocationId: "blank-task", prompt: "Second assignment" });
       expect(blank.handoff).toBeUndefined();
-      const next = await handle.submit({ inputId: "next", invocationId: "next-task", prompt: "Third assignment" });
-      expect(next.handoff).toBe(`${harnessId}-5`);
+      const rewritten = await handle.submit({ inputId: "oversized", invocationId: "next-task", prompt: "Third assignment" });
+      expect(rewritten.handoff).toBe("文".repeat(10_000));
+      expect(rewritten.controlActions?.map(action => action.callId)).toEqual(["original-route"]);
+      expect(submits.mock.calls[5][1].prompt).toContain("10001");
       expect(submits.mock.calls.map(([, turn]) => [turn.invocationId, turn.inputId])).toEqual([
         ["original-task", "original"], ["original-task", "original:handoff-reminder"],
-        ["blank-task", "blank"], ["blank-task", "blank:handoff-reminder"], ["next-task", "next"]]);
+        ["blank-task", "blank"], ["blank-task", "blank:handoff-reminder"], ["next-task", "oversized"], ["next-task", "oversized:handoff-reminder"]]);
+      await expect(handle.submit({ inputId: "again", invocationId: "still-long", prompt: "Rewrite" }))
+        .rejects.toMatchObject({ details: { characters: 10_001, limit: 10_000 } });
+      await expect(handle.submit({ inputId: "ordinary", invocationId: "next", prompt: "Continue" }))
+        .resolves.toMatchObject({ handoff: `${harnessId}-9` });
+      await expect(handle.submit({ inputId: "empty-rewrite", invocationId: "empty", prompt: "Continue" }))
+        .rejects.toThrow("rewrite of the oversized handoff was empty");
       expect((await handle.probe()).pid).toBe(handle.initialLease.pid);
     } finally { await handle.close(); }
   }, 15_000);

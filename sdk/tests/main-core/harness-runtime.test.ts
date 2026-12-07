@@ -1630,6 +1630,26 @@ describe("HarnessRuntimeFacade", () => {
     });
   });
 
+  it("requests one short handoff in the confirmed original session", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-runtime-long-handoff-"));
+    roots.push(root);
+    const adapter = new FixtureAdapter();
+    const prompts: string[] = [];
+    adapter.run = async context => {
+      const session = context.spec.session!;
+      prompts.push(context.spec.prompt);
+      await context.onSessionStarted?.(session);
+      return { handoff: "文".repeat(prompts.length === 1 ? 10_001 : 10_000), threadId: session.nativeId };
+    };
+    const { facade } = runtime(adapter);
+    const runRequest = await request(root, { taskSessionId: "task-original", sessionContinuity: "strict" });
+    const result = await facade.run(runRequest, () => undefined, new AbortController().signal);
+    expect(result.handoff).toBe("文".repeat(10_000));
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("10001");
+    expect(adapter.createdGenerations).toEqual([0]);
+  });
+
   it("rejects a non-plain object at the public Adapter result boundary", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-runtime-exotic-result-"));
     roots.push(root);

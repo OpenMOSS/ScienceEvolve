@@ -668,6 +668,18 @@ describe.runIf(process.platform === "linux")("built-in resident native protocols
     await driver.close();
   });
 
+  it.each([true, false])("validates Codex account rate-limit notifications after turn completion (valid=%s)", async valid => {
+    const source = codexUsageTailSource(1).replace("const usage=()=>", `send({method:'account/rateLimits/updated',params:{rateLimits:${valid ? "{primary:{usedPercent:1}}" : "null"}}});const usage=()=>`);
+    const child = await fakeNative("codex-app-server", source);
+    const driver = await ResidentNativeDriver.open({ child, session: session("codex", "pending:fixture"),
+      codec: codexAppServerCodec({ cwd: process.cwd(), model: "fixture", sandbox: "read-only" }),
+      turnAuthority: inertAuthority(), ownershipEpoch: 1 });
+    try {
+      if (valid) await expect(driver.submit(turn(1))).resolves.toMatchObject({ handoff: "codex-tail-complete" });
+      else await expect(driver.submit(turn(1))).rejects.toThrow(/unexpected completion-tail frame.*account\/rateLimits/);
+    } finally { await driver.close(); }
+  });
+
   it("consumes a delayed same-turn Codex usage tail", async () => {
     const child = await fakeNative("codex-app-server", `
       const r=require('node:readline').createInterface({input:process.stdin});
@@ -752,13 +764,15 @@ describe.runIf(process.platform === "linux")("built-in resident native protocols
     }
   );
 
-  it("keeps the native quiet deadline when a late finite tail has slow delivery", async () => {
+  it("delivers all 19 finite Codex usage updates even when persistence crosses the quiet deadline", async () => {
     const child = await fakeNative("codex-app-server", codexUsageTailSource(19, 50));
+    const usage: number[] = [];
     const driver = await ResidentNativeDriver.open({
       child, session: session("codex", "pending:fixture"),
       codec: codexAppServerCodec({ cwd: process.cwd(), model: "fixture", sandbox: "read-only" }),
       turnAuthority: inertAuthority(), ownershipEpoch: 1,
       onFrame: async (frame) => {
+        if (frame.method === "thread/tokenUsage/updated") usage.push((frame.params as { tokenUsage: { total: { totalTokens: number } } }).tokenUsage.total.totalTokens);
         if (frame.method === "thread/tokenUsage/updated" &&
           (frame.params as { tokenUsage: { total: { totalTokens: number } } })
             .tokenUsage.total.totalTokens === 19) {
@@ -767,15 +781,15 @@ describe.runIf(process.platform === "linux")("built-in resident native protocols
       }
     });
 
-    await expect(driver.submit(turn(1))).rejects.toThrow(
-      /completion tail did not quiesce within its bounded window/
-    );
-    await expect.poll(async () => (await driver.probe()).alive).toBe(false);
+    await expect(driver.submit(turn(1))).resolves.toMatchObject({ handoff: "codex-tail-complete" });
+    await driver.close();
+    expect(usage).toEqual(Array.from({ length: 19 }, (_, i) => i + 1));
   });
 
-  it("still stops a continuously producing native completion tail during slow delivery", async () => {
+  it("delivers the parent handoff and attributes a continuous Codex usage tail to its original turn across the next receipt", async () => {
     const child = await fakeNative("codex-app-server", codexUsageTailSource("continuous"));
     const releases: Array<{ outcome: string; alive: boolean }> = [];
+    const owners = new Set<string | undefined>();
     const driver = await ResidentNativeDriver.open({
       child, session: session("codex", "pending:fixture"),
       codec: codexAppServerCodec({ cwd: process.cwd(), model: "fixture", sandbox: "read-only" }),
@@ -784,17 +798,31 @@ describe.runIf(process.platform === "linux")("built-in resident native protocols
         release: async (outcome) => { releases.push({ outcome, alive: (await driver.probe()).alive }); }
       }) },
       ownershipEpoch: 1,
-      onFrame: async (frame) => {
+      onFrame: async (frame, owner) => {
         if (frame.method === "thread/tokenUsage/updated") {
-          await new Promise((resolve) => setTimeout(resolve, 20));
+          owners.add(owner?.inputId);
+          await new Promise((resolve) => setTimeout(resolve, 12));
         }
       }
     });
 
-    await expect(driver.submit(turn(1))).rejects.toThrow(
-      /completion tail did not quiesce within its bounded window/
-    );
-    expect(releases).toEqual([{ outcome: "failed", alive: false }]);
+    try {
+      await expect(driver.submit(turn(1))).resolves.toMatchObject({ handoff: "codex-tail-complete" });
+      await expect(driver.submit(turn(2))).resolves.toMatchObject({ handoff: "second" });
+      expect(releases).toEqual([{ outcome: "completed", alive: true }, { outcome: "completed", alive: true }]);
+      expect([...owners]).toEqual(["input-1"]);
+    } finally { await driver.close(); }
+  });
+
+  it("rejects an unrelated Codex turn received while unsubscribing from a completed session", async () => {
+    const source = codexUsageTailSource(1).replace("if(q.method==='thread/unsubscribe')return send({id:q.id,result:{}});",
+      "if(q.method==='thread/unsubscribe'){send({method:'turn/completed',params:{threadId:'unrelated',turn:{id:'other',status:'completed'}}});return send({id:q.id,result:{}});}");
+    const child = await fakeNative("codex-app-server", source);
+    const driver = await ResidentNativeDriver.open({ child, session: session("codex", "pending:fixture"),
+      codec: codexAppServerCodec({ cwd: process.cwd(), model: "fixture", sandbox: "read-only" }),
+      turnAuthority: inertAuthority(), ownershipEpoch: 1 });
+    await expect(driver.submit(turn(1))).resolves.toMatchObject({ handoff: "codex-tail-complete" });
+    await expect(driver.close()).rejects.toThrow(/Unexpected Codex notification.*turn\/completed/);
   });
 
   it("holds the Pi turn through the native two-second retry backoff and isolates the next turn", async () => {
@@ -1062,7 +1090,7 @@ describe.runIf(process.platform === "linux")("built-in resident native protocols
     await expect.poll(async () => (await driver.probe()).alive).toBe(false);
   });
 
-  it.each(["active", "tail", "idle", "child-failure", "resume", "rejected-resume", "late"])("keeps Codex native subagents inside their parent execution (%s)", async mode => {
+  it.each(["active", "early-start", "tail", "busy-tail", "idle", "child-failure", "resume", "rejected-resume", "late"])("keeps Codex native subagents inside their parent execution (%s)", async mode => {
     const child = await fakeNative("codex-app-server", codexSubagentSource(mode));
     const delivered: Array<{ frame: Readonly<Record<string, unknown>>; turn?: ResidentTurn }> = [];
     const releases: string[] = [];
@@ -1084,7 +1112,7 @@ describe.runIf(process.platform === "linux")("built-in resident native protocols
     expect(releases).toEqual(["input-1:completed", "input-2:completed"]);
     const childMessages = delivered.filter(({ frame }) => ["child-thread", "grandchild-thread"].includes(
       (frame.params as { threadId?: string } | undefined)?.threadId ?? ""));
-    if (mode === "late") {
+    if (mode === "late" || mode === "busy-tail") {
       expect(childMessages.length).toBeGreaterThan(0);
       expect(childMessages.every(event => event.turn?.inputId === "input-1")).toBe(true);
     } else expect(childMessages).toEqual([]);
@@ -1095,7 +1123,7 @@ describe.runIf(process.platform === "linux")("built-in resident native protocols
     await driver.close();
   });
 
-  it.each(["foreign-turn", "wrong-child-turn", "missing-child-turn", "bad-status", "bad-flag", "missing-thread", "request-frame", "bad-spawn"])(
+  it.each(["foreign-turn", "wrong-child-turn", "missing-child-turn", "bad-status", "bad-flag", "missing-thread", "request-frame", "bad-spawn", "early-foreign", "early-wrong-turn", "early-no-receipt", "early-unmatched-receipt", "early-overflow"])(
     "rejects invalid Codex subagent protocol evidence (%s)", async mode => {
       const child = await fakeNative("codex-app-server", codexSubagentSource(mode));
       const releases: string[] = [];
@@ -1493,13 +1521,21 @@ function codexSubagentSource(mode: string): string {
       send({id:q.id,result:{turn:{id:tid}}});
       const usage={totalTokens:17,inputTokens:10,cachedInputTokens:0,outputTokens:7,reasoningOutputTokens:0};
       send({method:'thread/tokenUsage/updated',params:{threadId:'codex-thread',turnId:tid,tokenUsage:{total:usage,last:usage,modelContextWindow:null}}});
-      if(mode!=='late'||turn===1){
+      if(!['late','busy-tail'].includes(mode)||turn===1){
       collab('codex-thread',tid,'spawn-'+turn,'child-thread',false);
       // Native 0.153.4 broadcasts these before the spawn result identifies the child.
       status('child-thread');
       send({method:'warning',params:{threadId:'child-thread',message:'Native child warning'}});
       if(mode==='bad-spawn')return collab('codex-thread',tid,'spawn-'+turn,'codex-thread',true);
-      collab('codex-thread',tid,'spawn-'+turn,'child-thread',true);
+      if(mode.startsWith('early-') && turn===1){
+        const threadId=mode==='early-foreign'?'unrelated-thread':'child-thread';
+        send({method:'turn/started',params:{threadId,turn:{id:'child-early',status:'inProgress',items:[]}}});
+        const count=mode==='early-overflow'?300:1;
+        for(let n=0;n<count;n++)send({method:'item/started',params:{threadId,turnId:mode==='early-wrong-turn'?'wrong':'child-early',item:{type:'agentMessage',id:'early-'+n}}});
+        send({method:'turn/completed',params:{threadId,turn:{id:'child-early',status:'completed',items:[{type:'agentMessage',text:'Child result only.'}]}}});
+        if(mode==='early-no-receipt')return send({method:'turn/completed',params:{threadId:'codex-thread',turn:{id:tid,status:'completed',items:[{type:'agentMessage',text:'Unverified parent result.'}]}}});
+      }
+      collab('codex-thread',tid,mode==='early-unmatched-receipt'?'another-call':'spawn-'+turn,'child-thread',true);
       }
       if(mode==='rejected-resume'){
         for(const status of ['inProgress','failed'])send({method:status==='failed'?'item/completed':'item/started',params:{threadId:'codex-thread',turnId:tid,item:{type:'collabAgentToolCall',id:'rejected-resume-'+turn,tool:'resumeAgent',status,senderThreadId:'codex-thread',receiverThreadIds:['codex-thread'],agentsStates:{}}}});
@@ -1514,8 +1550,17 @@ function codexSubagentSource(mode: string): string {
       if(mode==='missing-thread')return status('');
       if(mode==='request-frame')return send({id:999,method:'thread/status/changed',params:{threadId:'child-thread',status:{type:'idle'}}});
       if(['active','child-failure','resume','rejected-resume'].includes(mode)||mode==='late'&&turn===2)childEvents();
+      if(mode==='busy-tail' && turn===2)send({method:'item/agentMessage/delta',params:{threadId:'child-thread',turnId:'background',itemId:'message',delta:'late progress'}});
       send({method:'turn/completed',params:{threadId:'codex-thread',turn:{id:tid,status:'completed',items:[{type:'agentMessage',text:'parent-'+turn}]}}});
       if(mode==='tail')childEvents();
+      if(mode==='busy-tail' && turn===1){
+        send({method:'turn/started',params:{threadId:'child-thread',turn:{id:'background',status:'inProgress'}}});
+        let count=0;
+        const timer=setInterval(()=>{
+          send({method:'item/agentMessage/delta',params:{threadId:'child-thread',turnId:'background',itemId:'message',delta:'progress'}});
+          if(++count===90)clearInterval(timer);
+        },15);
+      }
       if(mode==='idle')setTimeout(childEvents,175);
     });
   `;
@@ -1525,10 +1570,18 @@ function codexUsageTailSource(frameCount: number | "continuous", intervalMs = 0)
   return `
     const r=require('node:readline').createInterface({input:process.stdin});
     const send=v=>process.stdout.write(JSON.stringify(v)+'\\n');
+    let timer;
     r.on('line',line=>{const q=JSON.parse(line);
       if(q.method==='initialize')return send({id:q.id,result:{}});
       if(q.method==='thread/start')return send({id:q.id,result:{thread:{id:'codex-thread'}}});
       if(q.method==='turn/start'){
+        if(timer){
+          clearInterval(timer);
+          send({id:q.id,result:{turn:{id:'second'}}});
+          const total={totalTokens:500,inputTokens:500,cachedInputTokens:0,outputTokens:0,reasoningOutputTokens:0};
+          send({method:'thread/tokenUsage/updated',params:{threadId:'codex-thread',turnId:'turn-tail',tokenUsage:{total,last:total,modelContextWindow:null}}});
+          return send({method:'turn/completed',params:{threadId:'codex-thread',turn:{id:'second',status:'completed',items:[{type:'agentMessage',text:'second'}]}}});
+        }
         const id='turn-tail'; let count=0;
         send({id:q.id,result:{turn:{id}}});
         send({method:'turn/completed',params:{threadId:'codex-thread',turn:{id,status:'completed',items:[{type:'agentMessage',text:'codex-tail-complete'}]}}});
@@ -1537,9 +1590,9 @@ function codexUsageTailSource(frameCount: number | "continuous", intervalMs = 0)
           send({method:'thread/tokenUsage/updated',params:{threadId:'codex-thread',turnId:id,tokenUsage:{total,last:total,modelContextWindow:null}}});
         };
         ${frameCount === "continuous"
-          ? "return setInterval(usage,10);"
+          ? "timer=setInterval(usage,10);return;"
           : intervalMs > 0
-            ? `const timer=setInterval(()=>{usage();if(count===${frameCount})clearInterval(timer);},${intervalMs});return;`
+            ? `timer=setInterval(()=>{usage();if(count===${frameCount})clearInterval(timer);},${intervalMs});return;`
             : `return setTimeout(()=>{for(let index=0;index<${frameCount};index++)usage();},20);`}
       }
       if(q.method==='thread/unsubscribe')return send({id:q.id,result:{}});

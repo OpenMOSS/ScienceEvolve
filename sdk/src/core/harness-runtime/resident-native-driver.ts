@@ -98,6 +98,7 @@ export interface ResidentProtocolConnection<T extends ProtocolTurn = ResidentTur
     label: string
   ): Promise<Record<string, unknown>>;
   notify(frame: Record<string, unknown>, turn?: T): Promise<void> | void;
+  drainBufferedNotifications(consume: (frame: Record<string, unknown>) => Promise<void> | void): Promise<void>;
   /** Consume only Adapter-declared, non-business initialization notifications. */
   consumeInitializationNotifications(
     predicate: (frame: Readonly<Record<string, unknown>>) => boolean,
@@ -521,7 +522,7 @@ export class ResidentNativeDriver implements ResidentHarnessDriver {
     }
     this.#consumeFreshTurnAuthority(turn);
     await this.#codec.settleIdle?.(this.#connection, this.session);
-    this.#connection.assertQuiescent("before a resident turn");
+    this.#assertTurnBoundary("before a resident turn");
     this.#active = true;
     let authority: ResidentTurnAuthorityLease;
     try {
@@ -560,7 +561,7 @@ export class ResidentNativeDriver implements ResidentHarnessDriver {
         this.session,
         nativeTurn
       );
-      this.#connection.assertQuiescent("after a resident turn completion");
+      this.#assertTurnBoundary("after a resident turn completion");
       this.#connection.clearInputEcho();
       this.#submittedInputIds.add(turn.inputId);
     } catch (originalError) {
@@ -586,7 +587,7 @@ export class ResidentNativeDriver implements ResidentHarnessDriver {
         let idle = false;
         try {
           await this.#connection.settleCompletionTail(this.#codec.completionTail, this.session, turn);
-          this.#connection.assertQuiescent("after a failed native turn");
+          this.#assertTurnBoundary("after a failed native turn");
           idle = true;
         } catch (tailError) { error = tailError; }
         if (idle) {
@@ -711,6 +712,14 @@ export class ResidentNativeDriver implements ResidentHarnessDriver {
     });
   }
 
+  #assertTurnBoundary(label: string): void {
+    // Codex broadcasts events independently of the parent's confirmed terminal frame.
+    // Buffered notifications are validated at the next idle or active boundary.
+    if (this.#codec.protocol !== "codex-app-server" || !this.#codec.completionTail.isComplete()) {
+      this.#connection.assertQuiescent(label);
+    }
+  }
+
   async #performClose(): Promise<void> {
     if (this.#processSignal?.aborted || !(await this.probe()).alive) {
       // The root can exit before its paused lease is closed. The common host
@@ -724,7 +733,7 @@ export class ResidentNativeDriver implements ResidentHarnessDriver {
     let shutdownFailure: unknown;
     try {
       await this.#codec.settleIdle?.(this.#connection, this.session);
-      this.#connection.assertQuiescent("before resident shutdown");
+      this.#assertTurnBoundary("before resident shutdown");
       await residentDeadline(
         this.#codec.close(this.#connection, this.session),
         5_000,
@@ -947,6 +956,19 @@ export class JsonLineConnection<T extends ProtocolTurn = ResidentTurn> implement
     return this.#onFrame?.(frame, turn);
   }
 
+  async drainBufferedNotifications(consume: (frame: Record<string, unknown>) => Promise<void> | void): Promise<void> {
+    // Snapshot the bounded FIFO so a live producer cannot extend this drain.
+    const count = this.#bufferedFrameCount();
+    for (let i = 0; i < count; i++) {
+      const frame = await this.next(() => true, "buffered native notification");
+      try { await consume(frame); } catch (error) {
+        const failure = error instanceof Error ? error : driverError("Buffered notification delivery failed", error);
+        this.#fatal(failure);
+        throw failure;
+      }
+    }
+  }
+
   async consumeInitializationNotifications(
     predicate: (frame: Readonly<Record<string, unknown>>) => boolean,
     label: string
@@ -1006,6 +1028,9 @@ export class JsonLineConnection<T extends ProtocolTurn = ResidentTurn> implement
   ): Promise<void> {
     const startedAt = this.#protocolTime();
     const maximumDeadline = startedAt + RESIDENT_COMPLETION_TAIL_MAX_MS;
+    const confirmedCodexTurn = this.#protocol === "codex-app-server" && policy.isComplete();
+    const wallDeadline = Date.now() + RESIDENT_COMPLETION_TAIL_MAX_MS;
+    let deliveredFrames = 0;
     let quietDeadline = startedAt + RESIDENT_COMPLETION_TAIL_QUIET_MS;
     const failUnsettled = (): never => {
       const error = driverError(
@@ -1016,48 +1041,48 @@ export class JsonLineConnection<T extends ProtocolTurn = ResidentTurn> implement
       this.#fatal(error);
       throw error;
     };
+    const deliver = async (frame: Record<string, unknown>) => {
+      try {
+        if (!policy.accept(frame, session)) {
+          throw driverError(`Resident protocol emitted an unexpected completion-tail frame (${protocolFrameShape(frame)})`);
+        }
+        if (this.#protocol !== "codex-app-server" || !isRecord(frame.params) ||
+          frame.params.threadId === undefined || frame.params.threadId === session.nativeId) {
+          await this.notify(frame, turn);
+        }
+      } catch (error) {
+        const failure = error instanceof HarnessRuntimeError ? error : driverError("Resident completion-tail delivery failed", error);
+        this.#fatal(failure);
+        throw failure;
+      }
+    };
     for (;;) {
       if (this.#failure) throw this.#failure;
+      // Backpressure pauses protocol time. Once a full queue has been delivered,
+      // a continuing producer must also respect the elapsed collection window.
+      if (confirmedCodexTurn && (this.#protocolTime() >= maximumDeadline ||
+        deliveredFrames >= RESIDENT_PROTOCOL_BUFFER_CAPACITY && Date.now() >= wallDeadline)) {
+        await this.drainBufferedNotifications(deliver);
+        return;
+      }
       const frame = this.#frames.shift();
       if (frame) {
         // Bound native production, not our durable delivery of already received events.
         // The reader stays active during delivery and still records a non-quiescing producer.
         const receivedAt = this.#frameReceivedAt.get(frame)!;
-        if (receivedAt >= maximumDeadline) failUnsettled();
+        if (!confirmedCodexTurn && receivedAt >= maximumDeadline) failUnsettled();
         this.#resumeReader();
-        let accepted = false;
-        try { accepted = policy.accept(frame, session); } catch (error) {
-          const failure = driverError("Resident completion-tail predicate failed", error);
-          this.#fatal(failure);
-          throw failure;
-        }
-        if (!accepted) {
-          const failure = driverError(
-            `Resident protocol emitted an unexpected completion-tail frame (${protocolFrameShape(frame)})`
-          );
-          this.#fatal(failure);
-          throw failure;
-        }
-        try {
-          // Codex broadcasts native child-thread events on the parent's pipe.
-          // The codec validates them, but they are not this outer turn's input,
-          // output or completion. Their native transcripts remain authoritative.
-          if (this.#protocol !== "codex-app-server" ||
-            !isRecord(frame.params) || frame.params.threadId === undefined ||
-            frame.params.threadId === session.nativeId) {
-            await this.notify(frame, turn);
-          }
-        } catch (error) {
-          const failure = driverError("Resident completion-tail delivery failed", error);
-          this.#fatal(failure);
-          throw failure;
-        }
+        await deliver(frame);
+        deliveredFrames++;
         quietDeadline = Math.max(startedAt, receivedAt) + RESIDENT_COMPLETION_TAIL_QUIET_MS;
         continue;
       }
       const now = this.#protocolTime();
       if (policy.isComplete() && now >= quietDeadline && quietDeadline < maximumDeadline) return;
-      if (now >= maximumDeadline) failUnsettled();
+      if (now >= maximumDeadline) {
+        if (confirmedCodexTurn) return;
+        failUnsettled();
+      }
       const waitUntil = policy.isComplete()
         ? Math.min(quietDeadline, maximumDeadline)
         : maximumDeadline;
@@ -1574,6 +1599,13 @@ export function codexAppServerCodec<T extends ProtocolTurn = ResidentTurn>(optio
     return owner && params?.threadId === threadId && params.turnId === owner.nativeTurnId ? owner : undefined;
   };
   let activeTurn: T | undefined;
+  const completedTurns = new Map<string, T>();
+  const completedUsage = (frame: Readonly<Record<string, unknown>>) => {
+    if (!codexThreadTokenUsageNotification(frame, threadId)) return undefined;
+    const nativeTurnId = (frame.params as { turnId: string }).turnId;
+    const turn = completedTurns.get(nativeTurnId);
+    return turn && { nativeTurnId, turn };
+  };
   const subagentThreads = new Map<string, { nativeTurnId: string; turn: T }>();
   const lateSubagent = (frame: Readonly<Record<string, unknown>>) => {
     if (typeof frame.method !== "string" || !/^(?:item\/|turn\/|error$)/.test(frame.method)) return undefined;
@@ -1581,20 +1613,33 @@ export function codexAppServerCodec<T extends ProtocolTurn = ResidentTurn>(optio
     return source && source.nativeTurnId !== activeTurnId ? source : undefined;
   };
   const subagentTurns = new Map<string, string>();
+  const pendingSpawns = new Set<string>();
+  const early: Array<{ thread: string; frame: Record<string, unknown>; bytes: number }> = [];
   const rememberSubagents = (frame: Readonly<Record<string, unknown>>, senderThreadId: string, senderTurnId: string) => {
     if (!["item/started", "item/updated", "item/completed"].includes(String(frame.method))) return;
     const params = maybeRecord(frame.params), item = maybeRecord(params?.item);
-    if (item?.type !== "collabAgentToolCall" ||
-      !["spawnAgent", "resumeAgent"].includes(String(item.tool)) ||
-      item.status !== "completed") return;
-    if (params?.turnId !== senderTurnId || item.senderThreadId !== senderThreadId || !Array.isArray(item.receiverThreadIds) ||
+    if (item?.type !== "collabAgentToolCall" || !["spawnAgent", "resumeAgent"].includes(String(item.tool))) return;
+    if (params?.turnId !== senderTurnId || item.senderThreadId !== senderThreadId || !activityString(item.id)) {
+      throw driverError("Codex native subagent call reported invalid sender identity");
+    }
+    const key = JSON.stringify([senderThreadId, senderTurnId, item.tool, item.id]);
+    if (frame.method === "item/started" && item.status === "inProgress") pendingSpawns.add(key);
+    const started = pendingSpawns.has(key);
+    if (frame.method === "item/completed") pendingSpawns.delete(key);
+    if (item.status !== "completed") return;
+    if (!Array.isArray(item.receiverThreadIds) ||
       !item.receiverThreadIds.every(id => activityString(id) !== undefined && id !== threadId && id !== senderThreadId)) {
       throw driverError("Codex native subagent call reported invalid thread identities");
     }
     const owner = senderThreadId === threadId && activeTurn ? { nativeTurnId: senderTurnId, turn: activeTurn }
       : subagentThreads.get(senderThreadId);
     if (!owner) throw driverError("Codex native subagent has no known parent task");
-    for (const id of item.receiverThreadIds) subagentThreads.set(id as string, owner);
+    for (const id of item.receiverThreadIds) {
+      if (!started && early.some(entry => entry.thread === id)) {
+        throw driverError("Codex child notifications have no matching spawn receipt for the original call");
+      }
+      subagentThreads.set(id as string, owner);
+    }
   };
   const acceptSubagentNotification = (frame: Readonly<Record<string, unknown>>): boolean => {
     const params = maybeRecord(frame.params);
@@ -1618,11 +1663,38 @@ export function codexAppServerCodec<T extends ProtocolTurn = ResidentTurn>(optio
     rememberSubagents(frame, childThreadId, reportedTurnId);
     return true;
   };
+  const deliverIdleFrame = async (connection: ResidentProtocolConnection<T>, frame: Record<string, unknown>) => {
+    const owner = ownedItem(frame) ?? completedUsage(frame);
+    if (owner) return connection.notify(frame, owner.turn);
+    if (acceptSubagentNotification(frame)) {
+      const origin = lateSubagent(frame);
+      if (origin) await connection.notify(frame, origin.turn);
+      return;
+    }
+    if (!codexBackgroundNotification(frame, threadId)) {
+      throw driverError(`Unexpected Codex notification after a completed turn (${protocolFrameShape(frame)})`);
+    }
+  };
+  const waitForReceipt = async (connection: ResidentProtocolConnection<T>, id: number, label: string, closing = false) => {
+    if (!completedTurns.size) return jsonRpcResult(connection, id, label);
+    // Read old notifications while awaiting the reply: a full pipe can otherwise
+    // backpressure the native receipt behind events from the previous turn.
+    for (;;) {
+      const frame = await connection.next(candidate => closing || candidate.id === id || candidate.id === undefined && (
+        Boolean(ownedItem(candidate) ?? completedUsage(candidate)) ||
+        subagentThreads.has(String(maybeRecord(candidate.params)?.threadId)) ||
+        codexBackgroundNotification(candidate, threadId)), label);
+      if (frame.id === id) return checkedJsonRpcResult(frame, label);
+      if (closing && frame.id === undefined && frame.method === "thread/closed" && maybeRecord(frame.params)?.threadId === threadId) continue;
+      await deliverIdleFrame(connection, frame);
+    }
+  };
   return {
     protocol: "codex-app-server",
     recoveryStrategy: "native-session-resume",
-    eventTurn: frame => (ownedItem(frame) ?? lateSubagent(frame))?.turn,
+    eventTurn: frame => (ownedItem(frame) ?? lateSubagent(frame) ?? completedUsage(frame))?.turn,
     observe: frame => {
+      if (completedUsage(frame)) return undefined;
       const origin = ownedItem(frame) ?? lateSubagent(frame);
       if (origin && origin.nativeTurnId !== activeTurnId) return undefined;
       const reportedThreadId = maybeRecord(frame.params)?.threadId;
@@ -1638,9 +1710,13 @@ export function codexAppServerCodec<T extends ProtocolTurn = ResidentTurn>(optio
     completionTail: {
       isComplete: () => completedTurnId.length > 0,
       accept: (frame, session) => session.nativeId === threadId &&
-        (Boolean(ownedItem(frame)) || acceptSubagentNotification(frame) || codexCompletionTailNotification(frame, threadId, completedTurnId))
+        (Boolean(ownedItem(frame) ?? completedUsage(frame)) || acceptSubagentNotification(frame) || codexCompletionTailNotification(frame, threadId, completedTurnId))
     },
     settleIdle: async (connection) => {
+      if (completedTurnId) {
+        await connection.drainBufferedNotifications(frame => deliverIdleFrame(connection, frame));
+        return;
+      }
       const late: Record<string, unknown>[] = [];
       await connection.consumeInitializationNotifications(frame => {
         if (ownedItem(frame)) { late.push(frame as Record<string, unknown>); return true; }
@@ -1708,6 +1784,7 @@ export function codexAppServerCodec<T extends ProtocolTurn = ResidentTurn>(optio
     },
     async submit(connection, session, turn, liveInput) {
       if (session.nativeId !== threadId) throw driverError("Codex driver SessionRef changed");
+      pendingSpawns.clear();
       completedTurnId = "";
       const requestId = connection.requestId();
       connection.expectInputEcho?.(session, turn.prompt);
@@ -1720,7 +1797,7 @@ export function codexAppServerCodec<T extends ProtocolTurn = ResidentTurn>(optio
           input: [{ type: "text", text: turn.prompt, text_elements: [] }]
         }
       });
-      const response = await jsonRpcResult(connection, requestId, "Codex turn start");
+      const response = await waitForReceipt(connection, requestId, "Codex turn start");
       const turnId = stringField(recordField(recordField(response, "result"), "turn"), "id", "Codex turn identity");
       activeTurnId = turnId; activeTurn = turn;
       await connection.notify(response, turn);
@@ -1733,8 +1810,16 @@ export function codexAppServerCodec<T extends ProtocolTurn = ResidentTurn>(optio
         }
       };
       let completed: Record<string, unknown>;
+      // A child can publish its first turn while its parent's spawn is still in flight.
+      // Retain wire order per thread until Codex identifies the receiver. Unconfirmed
+      // notifications never reach the parent or outlive the current native turn.
+      let earlyBytes = 0;
       for (;;) {
-        const frame = await connection.next(() => true, "Codex turn event");
+        const ready = early.findIndex(entry => subagentThreads.has(entry.thread));
+        const queued = ready >= 0 ? early.splice(ready, 1)[0] : undefined;
+        if (queued) earlyBytes -= queued.bytes;
+        else if (early.length && !pendingSpawns.size) throw codexUnconfirmedThread(early[0]!.frame);
+        const frame = queued?.frame ?? await connection.next(() => true, "Codex turn event");
         // Only native collaboration items on an already-owned thread establish
         // child authority. Child events stay in native history; the outer
         // Workflow advances only on the parent's own terminal evidence.
@@ -1748,8 +1833,22 @@ export function codexAppServerCodec<T extends ProtocolTurn = ResidentTurn>(optio
         // they race with turn one, so consume them without turn attribution.
         if (codexGoalUpdatedNotification(frame, threadId, turnId)) { await connection.notify(frame, turn); continue; }
         if (codexBackgroundNotification(frame, threadId)) continue;
-        if (codexTurnMetadataNotification(frame, threadId, turnId)) {
-          await connection.notify(frame, turn);
+        const paramsRecord = maybeRecord(frame.params);
+        const reportedThread = activityString(paramsRecord?.threadId);
+        if (pendingSpawns.size && frame.id === undefined && reportedThread && reportedThread !== threadId &&
+          !subagentThreads.has(reportedThread) && (frame.method === "turn/started" && activityString(maybeRecord(paramsRecord?.turn)?.id) ||
+          early.some(entry => entry.thread === reportedThread))) {
+          const bytes = Buffer.byteLength(JSON.stringify(frame));
+          if (early.length >= RESIDENT_PROTOCOL_BUFFER_CAPACITY || earlyBytes + bytes > RESIDENT_PROTOCOL_MAX_FRAME_BYTES) {
+            throw driverError("Codex exceeded the buffer for child notifications awaiting a spawn receipt");
+          }
+          early.push({ thread: reportedThread, frame, bytes });
+          earlyBytes += bytes;
+          continue;
+        }
+        const priorUsage = completedUsage(frame);
+        if (priorUsage || codexTurnMetadataNotification(frame, threadId, turnId)) {
+          await connection.notify(frame, priorUsage?.turn ?? turn);
           continue;
         }
         // Official app-server error notifications precede either a native
@@ -1769,7 +1868,7 @@ export function codexAppServerCodec<T extends ProtocolTurn = ResidentTurn>(optio
         }
         const params = recordField(frame, "params");
         if (params.threadId !== threadId) {
-          throw driverError("Codex emitted a different native thread identity");
+          throw codexUnconfirmedThread(frame);
         }
         const frameTurn = maybeRecord(params.turn);
         const frameTurnId = typeof params.turnId === "string"
@@ -1802,6 +1901,7 @@ export function codexAppServerCodec<T extends ProtocolTurn = ResidentTurn>(optio
           }
         }
         if (frame.method !== "turn/completed") continue;
+        if (early.length) throw codexUnconfirmedThread(early[0]!.frame);
         if (frameTurnId !== turnId) {
           throw driverError("Codex turn completion omitted its native turn identity");
         }
@@ -1809,6 +1909,7 @@ export function codexAppServerCodec<T extends ProtocolTurn = ResidentTurn>(optio
         break;
       }
       const nativeTurn = recordField(recordField(completed, "params"), "turn");
+      completedTurns.set(turnId, turn);
       if (nativeTurn.status !== "completed") {
         const error = maybeRecord(nativeTurn.error);
         const detail = typeof error?.message === "string" ? redactTrace(error.message).slice(0, 1_000) : "";
@@ -1826,9 +1927,15 @@ export function codexAppServerCodec<T extends ProtocolTurn = ResidentTurn>(optio
       if (!threadId) return;
       const requestId = connection.requestId();
       await connection.send({ id: requestId, method: "thread/unsubscribe", params: { threadId } });
-      await jsonRpcResult(connection, requestId, "Codex thread unsubscribe");
+      await waitForReceipt(connection, requestId, "Codex thread unsubscribe", true);
     }
   };
+}
+
+function codexUnconfirmedThread(frame: Readonly<Record<string, unknown>>): HarnessRuntimeError {
+  const params = maybeRecord(frame.params);
+  const id = (value: unknown) => typeof value === "string" && /^[a-zA-Z0-9._:/-]{1,128}$/.test(value) ? value : "<invalid>";
+  return driverError(`Codex emitted a different native thread identity (method=${id(frame.method)}, threadId=${id(params?.threadId)}, turnId=${id(params?.turnId ?? maybeRecord(params?.turn)?.id)})`);
 }
 
 const CODEX_INITIALIZATION_NOTIFICATIONS = new Set([
@@ -1988,7 +2095,7 @@ function codexCompletionTailNotification(
     return codexBackgroundNotification(frame, threadId) &&
       (frame.params.threadId !== threadId || maybeRecord(frame.params.status)?.type === "idle");
   }
-  if (frame.method === "warning") {
+  if (frame.method === "warning" || frame.method === "account/rateLimits/updated") {
     return codexBackgroundNotification(frame, threadId);
   }
   return frame.method === "thread/goal/cleared" && frame.params.threadId === threadId;
@@ -2502,6 +2609,10 @@ async function jsonRpcResult(
   label: string
 ): Promise<Record<string, unknown>> {
   const frame = await connection.next((candidate) => candidate.id === id, label);
+  return checkedJsonRpcResult(frame, label);
+}
+
+function checkedJsonRpcResult(frame: Record<string, unknown>, label: string): Record<string, unknown> {
   if (frame.error !== undefined || !isRecord(frame.result)) {
     throw driverError(
       `${label} returned an invalid JSON-RPC result (${protocolFrameShape(frame)})`

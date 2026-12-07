@@ -7,7 +7,7 @@ import type {
   ProjectUserInput,
   UserIntervention
 } from "./types.js";
-import { HANDOFF_CHARACTER_LIMIT } from "./content-limits.js";
+import { HANDOFF_CHARACTER_LIMIT, handoffCharacters } from "./content-limits.js";
 import { MAIN_AGENT_ORCHESTRATION_CURRENT_FILE } from "./main-workflow-files.js";
 import {
   agentTemplateFor,
@@ -357,7 +357,7 @@ export function projectUserInputMarkdown(state: ProjectState, input: ProjectUser
 }
 
 export function workerHandoffMarkdown(state: ProjectState, agent: AgentName, invocationId: string, handoff: string): string {
-  if (handoff.length > HANDOFF_CHARACTER_LIMIT) throw new Error("Handoff exceeds the communication character limit");
+  if (handoffCharacters(handoff) > HANDOFF_CHARACTER_LIMIT) throw new Error(`Handoff exceeds ${HANDOFF_CHARACTER_LIMIT} characters`);
   const bounded = handoff;
   return `---\nproject_id: ${state.id}\ninvocation_id: ${invocationId}\nagent: ${agent}\nkind: natural_language_handoff\nfrom: ${agent}\nto: main\n---\n\n# ${agent} handoff\n\n${bounded}\n`;
 }
