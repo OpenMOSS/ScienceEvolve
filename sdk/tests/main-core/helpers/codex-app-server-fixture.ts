@@ -21,10 +21,15 @@ async function openCodexTurn(newId, chooseId) {
   const raw = process.argv.find(arg => arg.startsWith("mcp_servers="));
   const { parse } = (await import("node:module")).createRequire(import.meta.url)(${JSON.stringify(createRequire(import.meta.url).resolve("smol-toml"))});
   const { mcp_servers } = parse(raw);
-  mcp_servers.unselected = { command: "unselected" };
-  rpcWrite({ id: readConfig.id, result: { config: { mcp_servers }, origins: {} } });
+  // Include an inherited server and a config/read-only field. Neither may
+  // leak back into the trusted invocation table used to open the thread.
+  const effective = structuredClone(mcp_servers);
+  effective.unselected = { command: "unselected" };
+  for (const server of Object.values(effective)) server.tool_timeout_sec ??= null;
+  rpcWrite({ id: readConfig.id, result: { config: { mcp_servers: effective }, origins: {} } });
   rpcOpen = await rpcRead("thread/start", "thread/resume");
-  if (rpcOpen.params.config.mcp_servers.unselected?.enabled !== false) throw Error("Unexpected inherited MCP server");
+  const { deepStrictEqual } = await import("node:assert/strict");
+  deepStrictEqual(rpcOpen.params.config.mcp_servers, JSON.parse(JSON.stringify(mcp_servers)));
   rpcThread = chooseId ? chooseId(rpcOpen) : rpcOpen.params.threadId ?? newId;
   rpcWrite({ id: rpcOpen.id, result: { thread: { id: rpcThread } } });
   const start = await rpcRead("turn/start");

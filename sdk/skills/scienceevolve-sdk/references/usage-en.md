@@ -2,7 +2,7 @@
 
 [← Back to SDK README](../../../README.md) · **English** | [简体中文](usage.md)
 
-Requires Node.js 24+. Install Codex/DSH as needed; pi is packaged. Each main dataDir is an explicit absolute path, separate from legacy/Web/other runtime revisions. Only one host may open it at a time. Keep credentials out of workflows, requirements, and output.
+Requires Node.js 24+. Install Codex, DSH or Antigravity (agy) as needed. The SDK includes Pi. Each main dataDir is an explicit absolute path, separate from legacy/Web/other runtime revisions. Only one host may open it at a time. Keep credentials out of workflows, requirements, and output.
 
 ## GitHub credentials (Git-on)
 
@@ -29,7 +29,7 @@ scievolve start workflow.json research_proposal.txt --data-dir /absolute/new-mai
   --gateway GATEWAY_ID
 ```
 
-The templates use high. Before import, define the model mapping with SDK_CODEX_REASONING_FILE or JSON. Other Harnesses use SDK_PI / SDK_DSH prefixes. If the provider actually supports Responses reasoning.effort:
+The templates use high. Before import, define the model mapping with SDK_CODEX_REASONING_FILE or JSON. Pi and DSH imports use SDK_PI / SDK_DSH prefixes. If the provider actually supports Responses reasoning.effort:
 
 ```json
 {"ACTUAL_MODEL":{"parameter":"reasoning.effort","options":[{"id":"high","label":"High","value":"high"}]}}
@@ -38,6 +38,10 @@ The templates use high. Before import, define the model mapping with SDK_CODEX_R
 Use the provider's actual parameter/value. gateway add --reasoning-file also configures mappings. Supported paths: reasoning_effort, reasoning.effort, chat_template_kwargs.reasoning_effort, thinking.effort. Do not remove required reasoning options merely to bypass probes. New configurations without such requirements may explicitly use provider defaults. Test every Harness/model/option combination.
 
 Profile import copies API-key configuration once; it is distinct from native Codex OAuth. Custom API-key providers also use gateways. Profile defaults do not override workflow models.
+
+For Antigravity, install `agy` on the host or point `SCIENCEEVOLVE_AGY_BIN` to the executable.
+Use `gateway add` to configure an upstream gateway and test it with `gateway test GATEWAY_ID --data-dir /absolute/new-main-data --model ACTUAL_MODEL --harness agy`.
+AGY speaks Gemini to the local proxy. Choose `responses`, `chat-completions` or `anthropic-messages` for the upstream gateway.
 
 For multiple gateways, use --gateway-bindings FILE instead of --gateway:
 
@@ -83,7 +87,7 @@ scievolve run export RUN_ID --data-dir /absolute/new-main-data --output /absolut
 scievolve run sync-workspace RUN_ID --data-dir /absolute/new-main-data
 ```
 
-Git-off cancel is terminal, while Ctrl+C requests safe pause. Git-on cancel is native recoverable Stop; resume after confirmation. Safe pause may wait for a call to finish; repeated signals do not force-kill. After confirmed close, a colored resume command preserves dataDir/runtime-config; stdout stays JSONL. run export requires completed Git-on and a new destination. For Git-off, copy required deliverables after shutdown.
+Explicit cancel requests a resumable Stop in both Git modes. Ctrl+C requests a safe pause for Git-off and a Stop for Git-on. A safe pause may wait for a call to finish. Repeated signals do not force-kill. After confirmed close, a resume command preserves dataDir/runtime-config. Standard output stays JSONL. run export requires completed Git-on and a new destination. For Git-off, copy required deliverables after shutdown.
 
 list/show/events open the host and may recover tasks. Do not concurrently monitor the same directory; use foreground events. resume does not replace respond; added input may reopen a completed task. Exit codes: signal with safe pause 130, successful command/explicit pause 0, unsuccessful task/probe 2, argument/operation error 1.
 

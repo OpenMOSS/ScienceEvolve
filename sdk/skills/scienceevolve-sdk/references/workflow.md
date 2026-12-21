@@ -11,7 +11,7 @@
 | Agent 字段 | 用法 |
 | --- | --- |
 | `model` | 实际可用的模型 ID；profile 默认模型不覆盖它 |
-| `harness` | `codex` / `pi` / `dsh` |
+| `harness` | `codex` / `pi` / `dsh` / `agy`。Antigravity（`agy`）必须绑定网关。 |
 | `proxy` | 弃用兼容字段，main 规范化时移除；新配置省略。Agent 脚本沿用宿主统一启动环境，网络要求在部署中配置。 |
 | `gatewayReasoningOption` | 模型级网关思考选项 ID，例如 high/xhigh；必须配置对应映射并通过精确探测，原生 OAuth 不使用此字段 |
 | `instructions` | 角色职责与可执行的交接规则 |

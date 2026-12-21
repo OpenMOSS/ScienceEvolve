@@ -81,7 +81,7 @@ export class GitConflictError extends CollaborationGitError {
 export class GitHubAuthorizationError extends CollaborationGitError {
   readonly projectStatus = "waiting_for_github" as const;
 
-  constructor(status: 401 | 403, message = "GitHub authorization is unavailable") {
+  constructor(status: 401 | 403 | 503, message = "GitHub authorization is unavailable") {
     super(
       "GITHUB_WAITING_FOR_AUTHORIZATION",
       message,

@@ -29,12 +29,19 @@ export type AsyncCollaborationStateStore = {
 interface SavedError { name: string; message: string; stack?: string; properties: Record<string, unknown>; cause?: SavedError }
 function saveError(value: unknown): SavedError {
   const error = value instanceof Error ? value : new Error(String(value));
-  const properties = Object.fromEntries(Object.entries(error).filter(([key]) => key !== "cause"));
-  if (error instanceof ZodError) properties.issues = error.issues;
+  // Zod 3 attaches enumerable addIssue/addIssues functions. Posting those
+  // throws DataCloneError and can fence an otherwise healthy database writer.
+  const properties = error instanceof ZodError ? { issues: error.issues }
+    : Object.fromEntries(Object.entries(error).filter(([key]) => key !== "cause"));
   return { name: error.name, message: error.message, stack: error.stack, properties,
     ...(error.cause instanceof Error ? { cause: saveError(error.cause) } : {}) };
 }
 function restoreError(saved: SavedError): Error {
+  if (saved.name === "ZodError" && Array.isArray(saved.properties.issues)) {
+    const error = new ZodError(saved.properties.issues);
+    error.stack = saved.stack;
+    return error;
+  }
   const constructors = { ...stateErrors, ...gitErrors, ZodError, WorkflowGateRepairError } as Record<string, { prototype: Error }>;
   const error = new Error(saved.message, saved.cause ? { cause: restoreError(saved.cause) } : undefined);
   const constructor = Object.hasOwn(constructors, saved.name) ? constructors[saved.name] : undefined;
@@ -59,7 +66,7 @@ class DatabaseWorkerClient {
   readonly gate = new Int32Array(new SharedArrayBuffer(4));
   readonly clock?: BigInt64Array;
   readonly callbacks = new Map<number, (...args: unknown[]) => unknown>();
-  readonly pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; callbacks: number[] }>();
+  readonly pending = new Map<number, { method: string; resolve(value: unknown): void; reject(error: Error): void; callbacks: number[] }>();
   readonly callbackContext = new AsyncLocalStorage<boolean>();
   readonly ready: Promise<DatabaseHealth | undefined>;
   private sequence = 0;
@@ -132,7 +139,11 @@ class DatabaseWorkerClient {
             if (reply.ownerFailure) this.fenceWriter(restoreError(reply.ownerFailure));
             else if (error instanceof stateErrors.CollaborationStateError &&
                 ["WRITER_COMMIT_UNCONFIRMED", "WRITER_LEASE_STALE"].includes(error.code)) this.fenceWriter(error);
-          } else pending.resolve(reply.value);
+          } else {
+            // The worker can exit immediately after acknowledging close, before the awaiting caller resumes.
+            if (pending.method === "close") this.closed = true;
+            pending.resolve(reply.value);
+          }
           this.releaseIdle();
         }
       });
@@ -204,7 +215,7 @@ class DatabaseWorkerClient {
     const id = ++this.sequence, callbacks: number[] = [];
     const encoded = this.encode(args, callbacks) as unknown[];
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, callbacks }); this.worker.ref();
+      this.pending.set(id, { method, resolve, reject, callbacks }); this.worker.ref();
       try { this.worker.postMessage({ id, method, args: encoded, ...(operations ? { operations } : {}) } satisfies Request); }
       catch (error) {
         this.pending.delete(id); for (const callback of callbacks) this.callbacks.delete(callback);

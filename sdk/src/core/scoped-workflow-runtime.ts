@@ -1,10 +1,10 @@
 import { gitDeliveryRef } from "./collaboration-git/contracts.js";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { transientHarnessFailure, type HarnessRuntimeError } from "./harness-runtime/errors.js";
+import { HarnessRuntimeError, modelToolFormatError, transientHarnessFailure } from "./harness-runtime/errors.js";
 import type { CollaborationGitFacade } from "./collaboration-git/facade.js";
 import type { GitHubRepositoryFact } from "./collaboration-git/contracts.js";
-import { OperationStoreViolationError } from "./collaboration-git/errors.js";
+import { CollaborationGitError, OperationStoreViolationError } from "./collaboration-git/errors.js";
 import type { CollaborationStateStore as CollaborationStateDatabase } from "./collaboration-state/database-worker.js";
 import { CollaborationStateError } from "./collaboration-state/errors.js";
 import type { ActivatedScopedGroup, ActivateScopedGroupInput, ScopedGroupRunRecord } from "./collaboration-state/contracts.js";
@@ -37,6 +37,11 @@ export interface ScopedRuntimeIssue {
   message: string;
   /** Internal scheduler evidence; never inferred from a displayed message. */
   transientFailure?: HarnessRuntimeError;
+  gitFailure?: Pick<CollaborationGitError, "code" | "retryable">;
+  phase?: string;
+  /** A retained failure read from storage, with no new failed action. */
+  observed?: boolean;
+  skippedContinuationExhausted?: boolean;
 }
 export interface ScopedRuntimeAdvanceResult {
   status: "completed" | "waiting";
@@ -52,7 +57,7 @@ export interface ScopedWorkflowManagement {
   recoverGroup?(group: ScopedGroupRunRecord, arrivalRequestIds: string[]): Promise<void>;
   assistMember?(group: ScopedGroupRunRecord, request: import("./collaboration-state/contracts.js").CollaborationEvent): Promise<void>;
   recoverGlobal?(root: ScopedGroupRunRecord): Promise<void>;
-  continueSkipped?(group: ScopedGroupRunRecord, arrivalRequestId: string): Promise<void>;
+  continueSkipped?(group: ScopedGroupRunRecord, arrivalRequestId: string): Promise<void | { exhaustedReason: string }>;
 }
 
 export class ScopedManagementDeferredError extends Error {
@@ -62,6 +67,19 @@ export class ScopedManagementDeferredError extends Error {
 function isScopedManagementOccupancy(error: unknown): error is CollaborationStateError {
   return error instanceof CollaborationStateError && error.code === "ACTIVE_NODE_CONFLICT" &&
     ["management-occupancy", "native-occupancy"].includes(String(error.details.reason));
+}
+
+/** Native and management wrappers retain the cause. Respect the first
+ * typed failure so stale inner errors cannot override a recovery decision. */
+function scopedActionFailure(error: unknown): HarnessRuntimeError | CollaborationGitError | undefined {
+  const seen = new Set<Error>();
+  for (let cause = error; cause instanceof Error && !seen.has(cause); cause = cause.cause) {
+    seen.add(cause);
+    if (cause instanceof CollaborationGitError) return cause;
+    if (cause instanceof HarnessRuntimeError) return modelToolFormatError(cause) ?? cause;
+    if ("code" in cause) break;
+  }
+  return modelToolFormatError(error);
 }
 
 function stableIdentity(prefix: string, parts: string[]): string {
@@ -284,6 +302,7 @@ export class ScopedWorkflowRuntime {
     const deferred = new Map<string, number>();
     const pending = new Map<string, Promise<void>>();
     const issues: ScopedRuntimeIssue[] = [];
+    let modelBlocker: HarnessRuntimeError | undefined;
     const recoveryKey = async (groupRunId: string, candidate: Awaited<ReturnType<CollaborationStateDatabase["scopedRecoveryCandidates"]>>[number], globalMain = false) => {
       const attempts = (await this.database.scopedManagementFailures(input.projectId, true)).filter(failure =>
         failure.groupRunId === groupRunId && failure.globalMain === globalMain && failure.purpose === "recover" &&
@@ -299,6 +318,7 @@ export class ScopedWorkflowRuntime {
     };
     const schedule = async (key: string, groupRunId: string, action: () => Promise<void>, executionId?: string, arrivalRequestId?: string) => {
       if (attempted.has(key) && !(deferred.has(key) && (await this.database.projectState(input.projectId)).stateRevision > deferred.get(key)!)) return;
+      if (modelBlocker) return;
       attempted.add(key);
       const job = Promise.resolve().then(action).catch(async (error) => {
         if (error instanceof ScopedManagementDeferredError || isScopedManagementOccupancy(error) ||
@@ -315,9 +335,18 @@ export class ScopedWorkflowRuntime {
           }
           return;
         }
+        // Keep deterministic rejections out of Leader repair loops. Existing
+        // turns must still settle through the normal stop fence below.
+        const cause = scopedActionFailure(error);
+        if (cause instanceof HarnessRuntimeError && !cause.retryable) { modelBlocker ??= cause; return; }
+        const git = cause instanceof CollaborationGitError ? cause : undefined;
+        const transient = git ? undefined : transientHarnessFailure(error);
+        const message = git?.message ?? (error instanceof Error ? error.message : "Scoped runtime phase failed");
         issues.push({ kind: "failure", severity: "failure", groupRunId, executionId, arrivalRequestId,
-          ...(transientHarnessFailure(error) ? { transientFailure: transientHarnessFailure(error) } : {}),
-          message: error instanceof Error ? redactTrace(error.message).trim().slice(0, 1_000) : "Scoped runtime phase failed" });
+          phase: key.split(":", 1)[0],
+          ...(git ? { gitFailure: { code: git.code, retryable: git.retryable } } : {}),
+          ...(transient ? { transientFailure: transient } : {}),
+          message: redactTrace(message).trim().slice(0, 1_000) });
       }).finally(() => { pending.delete(key); });
       pending.set(key, job);
     };
@@ -325,6 +354,7 @@ export class ScopedWorkflowRuntime {
       while (true) {
         const generation = this.wakeGeneration;
         input.signal?.throwIfAborted();
+        if (modelBlocker) break;
         await this.assertRepository(input.projectId, input.repository);
         await this.options.beforeAdmission?.();
         const projection = await this.database.projectState(input.projectId);
@@ -356,7 +386,7 @@ export class ScopedWorkflowRuntime {
           const group = groupById.get(arrival.groupRunId)!;
           if (group.status !== "running" || arrival.status !== "queued" || unplanned.has(group.id)) continue;
           if ((await this.database.scopedGroupIssues(input.projectId)).some((issue) => issue.groupRunId === group.id &&
-            issue.kind === "initialization" && issue.arrivalRequestId === arrival.requestId)) continue;
+            (issue.kind === "initialization" || issue.kind === "gate-review") && issue.arrivalRequestId === arrival.requestId)) continue;
           if (!arrival.pathContext && (await this.database.scopedGroupWorkflow(input.projectId, group.id)).loops?.length) {
             if (!attempted.has(`path:${arrival.requestId}`)) {
               attempted.add(`path:${arrival.requestId}`);
@@ -447,7 +477,7 @@ export class ScopedWorkflowRuntime {
                       try { await this.management!.resolveChildRoute(parent, group, parentArrival.requestId); }
                       catch (error) { if (!(error instanceof ScopedManagementDeferredError)) await this.database.recordScopedGroupIssue({ projectId: input.projectId, groupRunId: parent.id,
                         kind: "route", arrivalRequestId: parentArrival.requestId, reason: error instanceof Error ? redactTrace(error.message) : "Child route management failed" }); throw error; }
-                    });
+                    }, undefined, parentArrival.requestId);
                 } else if (!attempted.has(`route:${group.id}`)) {
                 attempted.add(`route:${group.id}`);
                 issues.push({ kind: "waiting_for_route", groupRunId: group.id,
@@ -503,7 +533,10 @@ export class ScopedWorkflowRuntime {
             continue;
           }
           if ((await this.database.scopedGroupIssues(input.projectId)).some((issue) => issue.groupRunId === group.id && issue.kind === "final")) continue;
-          await schedule(`final:${group.id}:${(await this.database.scopedGroupIssueGeneration(input.projectId, group.id))}:${integrationRequest?.integrationOwnerAgentId ?? "legacy"}:${(await this.database.scopedFinalIntegration(input.projectId, group.id))?.ownershipEpoch ?? 0}`, group.id, async () => {
+          // The first reservation persists epoch 1. Seeing that reservation
+          // again is not a second dispatch after a failed Git call.
+          const finalEpoch = (await this.database.scopedFinalIntegration(input.projectId, group.id))?.ownershipEpoch ?? 1;
+          await schedule(`final:${group.id}:${(await this.database.scopedGroupIssueGeneration(input.projectId, group.id))}:${integrationRequest?.integrationOwnerAgentId ?? "legacy"}:${finalEpoch}`, group.id, async () => {
             const result = await this.atTarget(input.projectId, gitDeliveryRef(group.integrationTarget), async () => this.finals!.integrate({
               projectId: input.projectId, groupRunId: group.id, repository, signal: input.signal,
               deferCompletion: Boolean(this.management),
@@ -579,7 +612,11 @@ export class ScopedWorkflowRuntime {
           if (!["running", "integrating"].includes(group.status)) continue;
           for (const arrival of arrivals.filter(item => item.groupRunId === group.id && item.status === "skipped")) {
             if ((await this.database.eventByRequestId(input.projectId, `scoped-skip-continuation:${arrival.requestId}`))) continue;
-            await schedule(`skip-continuation:${arrival.requestId}`, group.id, () => this.management!.continueSkipped!(group, arrival.requestId));
+            await schedule(`skip-continuation:${arrival.requestId}`, group.id, async () => {
+              const result = await this.management!.continueSkipped!(group, arrival.requestId);
+              if (result) issues.push({ kind: "failure", severity: "failure", groupRunId: group.id, arrivalRequestId: arrival.requestId,
+                skippedContinuationExhausted: true, message: result.exhaustedReason });
+            }, undefined, arrival.requestId);
           }
         }
         if (!pending.size) break;
@@ -598,17 +635,19 @@ export class ScopedWorkflowRuntime {
       // including abort/error paths; the native driver must confirm its close.
       await Promise.all(pending.values());
     }
+    if (modelBlocker) throw modelBlocker;
     const groupRun = (await this.database.scopedGroupRun(input.projectId, root.id))!;
     for (const issue of (await this.database.scopedGroupIssues(input.projectId))) {
       const owner = await this.database.scopedGroupRun(input.projectId, issue.groupRunId);
-      if (owner && (await this.isDescendant(input.projectId, owner, root.id))) issues.push({ kind: "waiting_for_management", severity: "failure", groupRunId: owner.id,
-        arrivalRequestId: issue.arrivalRequestId, message: `${issue.kind} recovery: ${issue.reason}` });
+      if (owner && (await this.isDescendant(input.projectId, owner, root.id))) issues.push({ kind: "waiting_for_management",
+        severity: issue.kind === "gate-review" ? "waiting" : "failure", groupRunId: owner.id,
+        arrivalRequestId: issue.arrivalRequestId, message: issue.kind === "gate-review" ? issue.reason : `${issue.kind} recovery: ${issue.reason}` });
     }
     for (const arrival of (await this.database.projectState(input.projectId)).scopedArrivals ?? []) {
       const group = await this.database.scopedGroupRun(input.projectId, arrival.groupRunId);
       if (arrival.status === "failed" && group && (await this.isDescendant(input.projectId, group, root.id)) &&
         !issues.some((issue) => issue.arrivalRequestId === arrival.requestId)) {
-        issues.push({ kind: "failure", severity: "failure", groupRunId: group.id, arrivalRequestId: arrival.requestId,
+        issues.push({ kind: "failure", severity: "failure", groupRunId: group.id, arrivalRequestId: arrival.requestId, observed: true,
           message: "Failed necessary arrival awaits its scoped Leader recovery; the Agent FIFO remains held" });
       }
     }

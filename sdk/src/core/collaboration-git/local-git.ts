@@ -735,8 +735,33 @@ export class LocalCollaborationGitService {
       "worktree.create"
     );
     const baseRef = this.deliveryBaseRef(base);
-    await this.assertRefOrCommitExists(baseRef, signal);
+    if (base.kind === "commit" && this.worktreeMode === "agent" && execution.groupRunId) {
+      // A scoped reservation pins the provider's group head. Reading that
+      // ref via the API does not make its objects available to this clone.
+      if (!await this.hasCommit(baseRef, signal)) {
+        await this.importGroupBase(execution.groupRunId, baseRef, signal);
+        await this.assertAuthority(execution, expectedOwnershipEpoch, branch, "worktree.create");
+      }
+    } else {
+      await this.assertRefOrCommitExists(baseRef, signal);
+    }
     return this.ensureWorktree(execution, branch, baseRef, true, signal);
+  }
+
+  /** Import only the reserved group's objects. Do not advance any delivery,
+   * group or tracking ref, or create a merge receipt for another execution. */
+  private async importGroupBase(groupRunId: GroupRunId, expected: string, signal?: AbortSignal): Promise<void> {
+    await this.assertBareRepository();
+    const branch = this.groupBranch(groupRunId);
+    // No destination ref. Even if the branch advanced while fetching, only
+    // the exact commit pinned by this reservation can become the checkout.
+    await this.command(this.repositoryPath, [
+      "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin",
+      `refs/heads/${branch}`
+    ], signal);
+    if (!await this.hasCommit(expected, signal)) {
+      throw new GitInputError("Fetched group history does not contain the observed group head");
+    }
   }
 
   async createFinalIntegrationWorktree(
@@ -2154,14 +2179,18 @@ export class LocalCollaborationGitService {
     }
   }
 
-  private async assertCommitExists(commit: string, signal?: AbortSignal): Promise<void> {
+  private async hasCommit(commit: string, signal?: AbortSignal): Promise<boolean> {
     const result = await this.command(
       this.repositoryPath,
       ["cat-file", "-e", `${commit}^{commit}`],
       signal,
       [0, 1, 128]
     );
-    if (result.code !== 0) throw new GitInputError("Commit does not exist in the project repository");
+    return result.code === 0;
+  }
+
+  private async assertCommitExists(commit: string, signal?: AbortSignal): Promise<void> {
+    if (!await this.hasCommit(commit, signal)) throw new GitInputError("Commit does not exist in the project repository");
   }
 
   private async assertRefOrCommitExists(value: string, signal?: AbortSignal): Promise<void> {

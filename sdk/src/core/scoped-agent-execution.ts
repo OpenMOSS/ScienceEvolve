@@ -12,10 +12,11 @@ import type { ScopedWorkflow } from "./scoped-workflow-contract.js";
 import { redactTrace } from "./utils.js";
 import type { ControlActionEnvelope } from "./types.js";
 import { executionWorktreeClosingActions } from "./execution-worktree-closing.js";
+import { ScopedMergeRecovery } from "./agent-git-synchronization.js";
 
 export type ScopedAgentExecutionGit = Pick<CollaborationGitFacade,
   "sessionBegin" | "checkpointAndPush" | "observeRemoteRef" | "observeRetainedExecution"> &
-  Partial<Pick<CollaborationGitFacade, "prepareConflictResolution" | "refreshRecoveryBase" | "restoreRetainedExecutionBase" | "observeExecutionWorktree" | "observeDeliveryPreparation">>;
+  Partial<Pick<CollaborationGitFacade, "reconcileMergedPullRequest" | "prepareConflictResolution" | "refreshRecoveryBase" | "restoreRetainedExecutionBase" | "observeExecutionWorktree" | "observeDeliveryPreparation">>;
 
 export interface ScopedAgentTurnInput {
   execution: ScopedExecutionRecord;
@@ -103,6 +104,7 @@ export interface PreparedScopedAgentDelivery {
  * Legacy automatic-checkpoint fixtures retain their separate old contract. */
 export class ScopedAgentExecutionRunner {
   private readonly inFlight = new Set<string>();
+  private readonly mergeRecovery = new ScopedMergeRecovery();
 
   constructor(private readonly database: CollaborationStateDatabase,
     private readonly gitService: ScopedAgentExecutionGit | undefined, private readonly invoker: ScopedAgentTurnInvoker,
@@ -363,12 +365,15 @@ export class ScopedAgentExecutionRunner {
         signal: input.signal,
         inspect: async () => {
           const recoveredPull = await this.database.scopedRecoveryPull(input.projectId, execution.id, execution.ownershipEpoch);
-          const delivery = await this.database.scopedAgentGitDeliveryStatus(input.projectId, execution.id, execution.ownershipEpoch,
-            report!.headSha, Boolean(this.options.requireAgentGitDeliveryFacts));
+          const missing = await this.mergeRecovery.missingActions({
+            execution, repository: input.repository, git: this.git, database: this.database, signal: input.signal,
+            inspect: async () => this.database.scopedAgentGitDeliveryStatus(input.projectId, execution.id, execution.ownershipEpoch,
+              report!.headSha, Boolean(this.options.requireAgentGitDeliveryFacts))
+          });
           return [!(await this.database.scopedAgentTaskCompleted(input.projectId, execution.id, execution.ownershipEpoch,
             report!.invocationId)) && "finish_task", !report!.headSha && (recoveredPull?.status === "merged"
               ? "github_get_pr for the retained merged PR head" : "git_push"),
-            ...delivery.missingActions.filter(action => action !== "git_push"),
+            ...missing.filter(action => action !== "git_push"),
             ...(this.options.requireAgentGitDeliveryFacts ? await executionWorktreeClosingActions(this.git, authority, input.signal) : [])
           ].filter((item): item is string => Boolean(item));
         },
@@ -467,7 +472,10 @@ export class ScopedAgentExecutionRunner {
     // A recovered writer may be reporting a missing delivery fact after the
     // original writer already persisted the native stop. Do not require the
     // new writer to mutate an old turn just to fence the same failure again.
-    if (turn?.status === "opened" || preparationStoppedBeforeNativeOpen && turn?.status === "reserved") {
+    const rejectedBeforeLaunch = error instanceof ScopedAgentTurnFailure && error.residentStopConfirmed &&
+      error.details.phase === "prepare" && error.details.executionId === execution.id &&
+      error.details.ownershipEpoch === execution.ownershipEpoch && error.details.invocationId === invocationId;
+    if (turn?.status === "opened" || (preparationStoppedBeforeNativeOpen || rejectedBeforeLaunch) && turn?.status === "reserved") {
       await this.database.stopScopedAgentTurn({ projectId: input.projectId, executionId: execution.id,
         ownershipEpoch: execution.ownershipEpoch, invocationId, residentStopConfirmed: true });
       turn = (await this.database.scopedAgentTurn(input.projectId, execution.id, execution.ownershipEpoch));

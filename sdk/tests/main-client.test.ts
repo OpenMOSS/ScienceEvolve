@@ -6,7 +6,9 @@ import { createMainResearchSdk, createMainSdkClient, type MainResearchSdk } from
 import { createMainApplicationRuntime, type MainApplicationRuntime } from "../src/main-runtime.js";
 import { validateMainWorkflowConfig } from "../src/main-config.js";
 import { mainRedactor } from "../src/main-redaction.js";
-import type { AgentRunner, AgentRunRequest, AgentRunResult } from "../src/core/types.js";
+import { SearchTreeRequestError, type SearchTreeSnapshot } from "../src/index.js";
+import type { AgentRunner, AgentRunRequest } from "../src/core/types.js";
+import { agentFixtureMainDecision } from "./main-core/helpers/agent-git-native-fixture.js";
 import { harnessCatalogRegistry, toPublicHarnessDescriptor } from "../src/core/harness-runtime/registry.js";
 import type { GatewayStoreOptions } from "../src/core/agent-runtime.js";
 
@@ -20,7 +22,10 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })));
 });
 async function directory() {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-main-client-")); roots.push(root); return root;
+  // The workspace guard compares real paths. On macOS /var is an alias for /private/var.
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "scienceevolve-main-client-"));
+  roots.push(root);
+  return root;
 }
 function mainOnly(git = false) {
   return validateMainWorkflowConfig({ git: { enabled: git }, agents: { main: { model: "fixture", skills: [], autoSkills: [] } },
@@ -29,19 +34,24 @@ function mainOnly(git = false) {
       termination: { agent: "main", condition: "Fixture complete", decisionBy: "main", automatic: false },
       resultFormat: { presets: [], custom: "" } } });
 }
-async function fixture(run?: AgentRunner["run"], gatewayOptions: GatewayStoreOptions = { autoReasoning: false }) {
+type MainDecision = Parameters<typeof agentFixtureMainDecision>[1];
+async function fixture(decide?: (request: AgentRunRequest) => Promise<MainDecision>, gatewayOptions: GatewayStoreOptions = { autoReasoning: false }) {
   const root = await directory();
   const runner: AgentRunner = {
     harnessCatalog: async () => harnessCatalogRegistry.list().map((descriptor) => toPublicHarnessDescriptor(descriptor, { available: true })),
-    run: run ?? (async (request: AgentRunRequest): Promise<AgentRunResult> => ({ handoff: "fixture completion", controlActions: [{
-      projectId: request.project.id, agent: request.agent, invocationId: request.invocationId,
-      callId: `${request.invocationId}-complete`, stateVersion: request.control!.stateVersion,
-      capabilityHash: request.control!.capabilityHash, receivedAt: new Date().toISOString(),
-      action: { tool: "complete_project", rationale: "Fixture acceptance satisfied" }
-    }] }))
+    run: async () => { throw new Error("Unexpected serial execution in Main-only fixture"); }
   };
   const runtime = await createMainApplicationRuntime({ dataDir: root, skillRoots: [], gatewayOptions, internal: {
-    runner, residentLauncher: { open: async () => { throw new Error("Git-off must not open resident"); } }
+    runner, residentLauncher: {
+      async open() { throw new Error("Unexpected worker in Main-only fixture"); },
+      async decideRoute(input) {
+        await input.open.onOpened?.();
+        const choice = decide ? await decide(input.open.request) : {
+          targetNodeId: "finish", decisionRequestId: input.turn.invocationId + "-complete", output: "Fixture acceptance satisfied"
+        };
+        return agentFixtureMainDecision(input, choice);
+      }
+    }
   } });
   runtimes.push(runtime);
   const sdk = await createMainSdkClient(runtime); sdks.push(sdk);
@@ -57,10 +67,7 @@ describe("explicit main SDK facade (no real model/GitHub)", () => {
       generation: 0, durable: true, createdAt: "2026-11-16T00:00:00Z" };
     const { sdk, runtime, gateway } = await fixture(async request => {
       active = request; await request.onDurableSessionStarted!(session, session.nativeId); await gate;
-      return { handoff: "Completed the original task", controlActions: [{ projectId: request.project.id, agent: request.agent,
-        invocationId: request.invocationId, callId: request.invocationId + "-complete", stateVersion: request.control!.stateVersion,
-        capabilityHash: request.control!.capabilityHash, receivedAt: new Date().toISOString(),
-        action: { tool: "complete_project", rationale: "Checked results" } }] };
+      return { targetNodeId: "finish", decisionRequestId: request.invocationId + "-complete", output: "Checked results" };
     });
     const run = await sdk.start({ title: "Chat", requirement: "Verify the original task", workflow: mainOnly(), gatewayBindings: { defaultGatewayId: gateway.id } });
     const submit = vi.spyOn(runtime.orchestrator, "addProjectUserInput");
@@ -78,8 +85,8 @@ describe("explicit main SDK facade (no real model/GitHub)", () => {
       expect(submit).toHaveBeenCalledWith(run.id, "Formal follow-up", "wait", "wait-1");
       expect(wait.mainConversation).toHaveLength(1);
     } finally { release(); }
-    await run.wait();
-    await expect(run.addInput("New chat", { mode: "chat", requestId: "ended" })).rejects.toThrow(/running/);
+    expect((await run.wait()).status).toBe("completed");
+    await expect(run.addInput("New chat", { mode: "chat", requestId: "ended" })).rejects.toThrow("not accepting Main messages");
   });
 
   it("creates and queries the optional Git-backed search tree without a Web server", async () => {
@@ -87,12 +94,63 @@ describe("explicit main SDK facade (no real model/GitHub)", () => {
     const workflow = { ...mainOnly(), searchTree: { root: { name: "Root" }, directions: [] } };
     const run = await sdk.start({ title: "Search tree", requirement: "Keep exploration records separate from task delivery.", workflow,
       gatewayBindings: { defaultGatewayId: gateway.id } });
-    await run.wait();
+    expect((await run.wait()).status).toBe("completed");
     expect((await run.snapshot()).searchTree).toEqual(workflow.searchTree);
     const initial = await run.searchTree({ operation: "overview" }) as { revision: string };
     await run.searchTree({ operation: "put", requestId: "direction", expectedRevision: initial.revision,
       node: { id: "speed", kind: "direction", name: "Speed", parentId: "root" } });
     expect(await (await sdk.getRun(run.id)).searchTree({ operation: "overview" })).toMatchObject({ nodes: [{ id: "speed" }] });
+  });
+  it("uses user permissions for search nodes, retains receipts and distinguishes stale writes from denied claims", async () => {
+    const { sdk, gateway } = await fixture();
+    const workflow = { ...mainOnly(), searchTree: { root: { name: "Plan" }, nodes: [
+      { id: "baseline", parentId: "root", name: "Baseline", required: true }
+    ] } };
+    const run = await sdk.start({ title: "Shared tree", requirement: "Review the plan.", workflow,
+      gatewayBindings: { defaultGatewayId: gateway.id } });
+    expect((await run.wait()).status).toBe("completed");
+    const { revision } = await run.searchTree({ operation: "overview" }) as { revision: string };
+    await expect(run.searchTree({ operation: "claim", nodeId: "baseline", requestId: "claim", expectedRevision: revision }))
+      .rejects.toMatchObject({ name: "SearchTreeRequestError", status: 403 });
+    const write = { operation: "put" as const, requestId: "review", expectedRevision: revision,
+      node: { id: "verify", name: "Verify", parentId: "root", reviewOf: "baseline" } };
+    const saved = await run.searchTree(write) as SearchTreeSnapshot;
+    expect(saved.tree).toMatchObject({ schemaVersion: 2, update: { actor: { kind: "user" } },
+      nodes: [{ id: "baseline", kind: "node", required: true }, { id: "verify", kind: "node", reviewOf: "baseline" }] });
+    const reopened = await sdk.getRun(run.id);
+    expect(await reopened.searchTree(write)).toEqual(saved);
+    await expect(reopened.searchTree({ ...write, requestId: "stale" }))
+      .rejects.toMatchObject({ name: "SearchTreeRequestError", status: 409 });
+    await expect(reopened.searchTree({ operation: "node", nodeId: "opaque-fixture-key" }))
+      .rejects.toMatchObject({ status: 404, message: expect.stringContaining("[REDACTED]") });
+    await expect(reopened.searchTree({ operation: "node", nodeId: "missing" })).rejects.toBeInstanceOf(SearchTreeRequestError);
+  });
+  it("binds a response to the pending intervention and refuses an obsolete question", async () => {
+    let turns = 0;
+    const session = { schemaVersion: 1 as const, harnessId: "codex", adapterVersion: "1", nativeId: "sdk-intervention",
+      generation: 0, durable: true, createdAt: "2026-11-16T00:00:00Z" };
+    const { sdk, gateway } = await fixture(async request => {
+      await request.onDurableSessionStarted!(session, session.nativeId);
+      return ++turns === 1
+        ? { targetNodeId: "user", decisionRequestId: request.invocationId + "-ask",
+            intervention: { tool: "request_user", message: "Which baseline?", rationale: "Choose a baseline" } }
+        : { targetNodeId: "finish", decisionRequestId: request.invocationId + "-complete", output: "Choice accepted" };
+    });
+    const run = await sdk.start({ title: "Intervention", requirement: "Ask for a baseline.", workflow: mainOnly(),
+      gatewayBindings: { defaultGatewayId: gateway.id } });
+    const waiting = await run.wait();
+    expect(waiting).toMatchObject({ status: "retrying", phase: "user-intervention-required" });
+    const pending = waiting.userIntervention!;
+    expect(pending.status).toBe("pending");
+    const events = run.events({ afterSeq: waiting.eventSeq });
+    expect((await events[Symbol.asyncIterator]().next()).done).toBe(true);
+    await expect(run.respond("A", { expectedInterventionId: "" })).rejects.toThrow();
+    await expect(run.respond("A", { expectedInterventionId: "stale" })).rejects.toThrow("no longer pending");
+    expect((await run.snapshot()).userIntervention).toMatchObject({ id: pending.id, status: "pending" });
+    await run.respond("A", { expectedInterventionId: pending.id });
+    expect((await run.wait()).status).toBe("completed");
+    await expect(run.respond("A", { expectedInterventionId: pending.id })).resolves.toMatchObject({ status: "completed" });
+    await expect(run.respond("B", { expectedInterventionId: pending.id })).rejects.toThrow("different formal response");
   });
   it("retains Main assistance facts in snapshots and after SDK reconnect", async () => {
     const { sdk, runtime, gateway } = await fixture();
@@ -216,8 +274,8 @@ describe("explicit main SDK facade (no real model/GitHub)", () => {
     const iterator = run.events({ signal: abort.signal })[Symbol.asyncIterator]();
     await iterator.next(); abort.abort();
     await expect(iterator.next()).rejects.toThrow();
-    expect((await run.snapshot()).status).not.toBe("cancelled");
-    expect((await run.cancel()).status).toMatch(/cancel/);
+    expect((await run.snapshot()).status).not.toMatch(/paused|cancel/);
+    expect(await run.cancel()).toMatchObject({ status: "paused", phase: "collaboration:user-cancelled" });
     await runtime.orchestrator.waitForIdle(run.id);
     const state = await runtime.storage.loadState(run.id);
     const view = await runtime.orchestrator.getProject(run.id);

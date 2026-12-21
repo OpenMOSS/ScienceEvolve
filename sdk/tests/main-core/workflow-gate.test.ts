@@ -14,7 +14,7 @@ import type { HarnessEvent } from "../../src/core/harness-runtime/contracts.js";
 import { OfficialEventBridge } from "../../src/core/harness-runtime/official-event-bridge.js";
 import { BUILTIN_HARNESS_DESCRIPTORS } from "../../src/core/harness-runtime/registry.js";
 import { mapPiOfficialEvent } from "../../src/core/harness-runtime/adapters/pi-event-mapper.js";
-import { bindWorkflowGates } from "../../src/core/workflow-gate-binding.js";
+import { bindWorkflowGates, gateInputSources } from "../../src/core/workflow-gate-binding.js";
 import type { AgentRunRequest } from "../../src/core/types.js";
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true }))); });
@@ -24,7 +24,7 @@ const gate: WorkflowGate = { id: "quality", name: "Quality", verifier: { kind: "
     { target: "middle", all: [{ path: ["score"], operator: "gte", value: 60 }, { path: ["score"], operator: "lt", value: 80 }] },
     { target: "low", all: [{ path: ["score"], operator: "lt", value: 60 }] } ] };
 async function fixture(definition = gate, score = 76) {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-gate-")); roots.push(root);
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-gate-"))); roots.push(root);
   const records = new Map<string, GateRun>();
   const outputs = new Map<string, GateShellOutput>();
   const journal: GateJournal = { read: async id => records.has(id) ? structuredClone(records.get(id)!) : undefined,
@@ -155,7 +155,9 @@ describe("Workflow Gate actual execution contract", () => {
     await f.session.request({ operation: "choose", gateId: "quality", target }, "choose");
     const choice = requireGateChoice(await f.read(), f.origin, "quality");
     expect(choice.selectedTarget).toBe(target);
-    expect(gateFeedback(choice)).toContain('"originalTask":"research"');
+    expect(choice.origin.input).toMatchObject({ originalTask: "research" });
+    expect(gateFeedback(choice)).toContain(choice.id);
+    expect(gateFeedback(choice)).not.toContain('"originalTask":"research"');
     expect(choice.evidence?.callId).toBe("actual-tool-call");
   });
   it("GT-04 passes negative feedback on a sole unfiltered edge", async () => {
@@ -225,6 +227,9 @@ describe("Workflow Gate actual execution contract", () => {
     await expect(f.session.request({ operation: "report", gateId: "quality", result: "feedback" }, "wrong")).rejects.toThrow("different checker");
     const checker = new WorkflowGateSession(f.origin, [{ gate: definition, targets: f.targets }], f.journal, { agentId: "reviewer", invocationId: "review1" }, async () => {});
     await checker.bindChecker("quality");
+    const retained = await checker.request({ operation: "prepare", gateId: "quality" }, "repeat");
+    expect(retained).toMatchObject({ status: "running", checkerInvocationId: "review1" });
+    await expect(f.session.request({ operation: "prepare", gateId: "quality" }, "foreign")).rejects.toThrow("outcome is unknown");
     await checker.request({ operation: "report", gateId: "quality", result: { category: "needs changes", notes: ["missing comparison"] } }, "real-report");
     expect(requireGateChoice(await f.read(), f.origin, "quality")).toMatchObject({ selectedTarget: "next", evidence: { invocationId: "review1", callId: "real-report" } });
   });
@@ -360,7 +365,8 @@ describe("Workflow Gate durable execution and migration", () => {
       db.close(); db = CollaborationStateDatabase.open(options);
       expect(db.workflowGate("p", recorded.id)).toEqual(recorded);
       const outbox = db.completeCodeGateNode("p", "check").outbox;
-      expect(outbox.payload.output).toContain('"originalTask":"research"');
+      expect(outbox.payload.output).toContain(recorded.id);
+      expect(outbox.payload.output).not.toContain('"originalTask":"research"');
       expect(() => db.saveWorkflowGate({ ...recorded, version: recorded.version + 1, inputHash: "changed" }, recorded.version)).toThrow("immutable");
       const delivery = { projectId: "p", routeEmissionId: outbox.routeEmissionId, activationRequestId: `route-${outbox.routeEmissionId}` };
       expect(() => db.deliverRoute(delivery)).toThrow(/actual selected downstream/);
@@ -370,6 +376,8 @@ describe("Workflow Gate durable execution and migration", () => {
       expect(db.deliverRoute(delivery).activationInserted).toBe(true);
       expect(db.deliverRoute(delivery).activationInserted).toBe(false);
       expect(db.workflowGate("p", recorded.id)).toMatchObject({ status: "delivered", deliveredTo: { nodeRunId: "next-run" } });
+      expect(gateInputSources(db.workflowGates("p"), { projectId: "p", sourceRunId: "next-run", nodeId: "next" })[0].records)
+        .toMatchObject([{ id: recorded.id, input: { originalTask: "research" }, result: recorded.result, evidence: recorded.evidence }]);
     } finally { db.close(); }
   });
   it.each([false, true])("migrates v28 node and arrival constraints while preserving records and references (existing gate column=%s)", async existingGateColumn => {

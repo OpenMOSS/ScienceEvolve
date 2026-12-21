@@ -181,7 +181,7 @@ export async function prepareAdapterRuntime(
   const sourceProtocol = route.sourceProtocol;
   const routedGateway = {
     ...originalGateway,
-    url: sourceProtocol === "anthropic-messages"
+    url: sourceProtocol === "anthropic-messages" || sourceProtocol === "gemini"
       ? route.baseUrl.replace(/\/v1\/?$/, "")
       : route.baseUrl,
     apiKey: route.token,

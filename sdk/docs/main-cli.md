@@ -40,6 +40,24 @@ scievolve run start D:/research/workflow.json D:/research/task.txt `
 
 Workflows must pass main validation; Git-on configurations normalize to v3. `--model` and `--harness` can override roles together. URLs, model names, and IDs above are placeholders; they do not provision models or fabricate successful probes. Git-on creates and pushes real GitHub repositories and PRs: check repository name, visibility, and account permissions before starting. Gateway tests and runs call real models and may incur charges.
 
+### Antigravity (agy)
+
+Install `agy` on the host and put it on PATH. You can also set `SCIENCEEVOLVE_AGY_BIN` or use a
+`--runtime-config` file containing `{"harnesses":{"agy":"D:/tools/agy.exe"}}`.
+Set `"harness": "agy"` for each selected Agent and bind a gateway with `--gateway` or
+`--gateway-bindings`. In the SDK API, use `gatewayBindings`, for example
+`{"agents":{"main":"GATEWAY_ID"}}` for a Main-only workflow.
+
+AGY uses Gemini to communicate with the SDK's local proxy. For the upstream gateway, set
+`gateway add --protocol` to `responses`, `chat-completions` or `anthropic-messages`.
+AGY does not support personal profile imports or native Codex authentication.
+
+```powershell
+scievolve gateway test GATEWAY_ID --data-dir D:/runs/main-data --model your-model --harness agy
+```
+
+`--harness all` tests Codex, Pi, DSH and AGY. To test a single installed runtime, specify its ID.
+
 ### Reasoning options
 
 The basic configuration uses the provider's default reasoning policy. If a workflow specifies `gatewayReasoningOption`, pass the corresponding mapping through `--reasoning-file` when adding the gateway. For a model that supports Chat Completions `reasoning_effort: high`, save this as `reasoning.json` and replace the model ID:
@@ -305,11 +323,13 @@ Without tokenEnv, Git uses main's credential helper, with no Web OAuth login or 
 scievolve run resume RUN_ID --engine main --data-dir D:/runs/main-data
 scievolve run retry-git RUN_ID --engine main --data-dir D:/runs/main-data
 scievolve run events RUN_ID --engine main --data-dir D:/runs/main-data --after-seq 42
+scievolve run respond RUN_ID D:/research/answer.txt --data-dir D:/runs/main-data --expected-intervention-id INTERVENTION_ID
 scievolve run export RUN_ID --engine main --data-dir D:/runs/main-data --output D:/deliveries/new-result
 ```
 
-- Git-on `run cancel` is main F13 **recoverable Stop**. Confirmed native Stop leaves paused / collaboration:user-cancelled and retains execution/session/Git state, rather than fabricating terminal cancellation.
-- Git-off `run cancel` remains terminal cancellation. Ctrl+C/SIGTERM requests safe pause.
+- `run respond` accepts an optional intervention ID. If the pending question changes, the SDK rejects the stale reply.
+- `run cancel` requests a resumable Stop in both Git modes. Once confirmed, the run has status `paused` and phase `collaboration:user-cancelled`. Continue it with `run resume`. Existing `cancelled` runs remain terminal.
+- Ctrl+C/SIGTERM requests Stop in Git-on mode and a safe-point pause in Git-off mode.
 - `run pause` follows safe-point rules and may wait for the current turn; it does not forcibly kill processes.
 - A signal during initialization/recovery waits for safe open and close, skipping a command that has not started. For an active command, the signal is latched and Stop is requested once a RunHandle exists. Initialization has no artificial overall timeout.
 - Repeated signals do not force-kill. The resume command prints only after confirmed close and lock release, including engine, absolute dataDir, and original runtime-config. Failed Stop does not print a misleading success message.

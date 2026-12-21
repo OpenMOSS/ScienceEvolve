@@ -96,7 +96,8 @@ export const mapCodexOfficialEvent: OfficialEventMapper = (event) => {
           ? { server: eventString(item.server)! } : {}),
         status,
         ...(input !== undefined ? { input } : {}),
-        ...(bounded ? { outputPreview: bounded.text, truncated: bounded.truncated } : {}),
+        ...(bounded ? { outputPreview: bounded.text,
+          ...(bounded.outputEstimate !== undefined && { outputEstimate: bounded.outputEstimate }), truncated: bounded.truncated } : {}),
         ...(status === "failed" ? { isError: true } : {})
       }
     }];

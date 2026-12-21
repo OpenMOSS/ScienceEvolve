@@ -68,6 +68,7 @@ function sensitiveEnvironmentValue(key: string): boolean {
 const PROVIDER_CREDENTIALS = [
   "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID",
   "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+  "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL",
   "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_ENDPOINT", "DEEPSEEK_API_KEY",
   "SII_API_KEY", "AIGW_API_KEY", "AIGW_BASE_URL", "SCIENCEEVOLVE_GATEWAY_API_KEY",
   "SCIENCEEVOLVE_GATEWAY_ID"
@@ -93,7 +94,8 @@ const COMMON_INVOCATION_ENV = new Set([
   "SCIENCEEVOLVE_INSPIRE_WORKSPACE_ROOT", "SCIENCEEVOLVE_INSPIRE_WORKLOAD_LEDGER",
   "NATURE_FIGURE_CONFIG", "MPLBACKEND", "INSPIRE_GLOBAL_CONFIG_PATH",
   "OPENAI_API_KEY", "OPENAI_BASE_URL",
-  "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"
+  "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+  "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"
 ]);
 
 const COMPUTE_ONLY_ENV = new Set([
@@ -104,7 +106,7 @@ const COMPUTE_ONLY_ENV = new Set([
   "INSPIRE_GLOBAL_CONFIG_PATH"
 ]);
 
-const SPECIAL_BOUND_ENV = new Set(["HOME", "CODEX_HOME", "NATURE_FIGURE_CONFIG", "MPLBACKEND"]);
+const SPECIAL_BOUND_ENV = new Set(["HOME", "USERPROFILE", "CODEX_HOME", "NATURE_FIGURE_CONFIG", "MPLBACKEND"]);
 const MARKER_LIMIT_BYTES = 16 * 1024;
 const NO_FOLLOW = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
 const NON_BLOCK = typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0;
@@ -1062,6 +1064,20 @@ function assertAuthorizedLaunchPlan(
     if (!homeInsideProject && !authorizedHostHome) {
       reject("Harness launch HOME is outside the permitted invocation boundary");
     }
+    const userProfile = plan.env.USERPROFILE;
+    if (userProfile !== undefined) {
+      const expectedHostProfile = binding.commonEnvironment?.USERPROFILE ??
+        binding.hostHome ??
+        hostEnvironmentValue(process.env, "USERPROFILE");
+      const matchesHostProfile = expectedHostProfile !== undefined &&
+        path.resolve(userProfile) === path.resolve(expectedHostProfile);
+      const profileInsideProject = path.isAbsolute(userProfile) && (
+        pathIsWithin(userProfile, projectRoot) || pathIsWithin(userProfile, binding.runtimePath)
+      );
+      if (!matchesHostProfile && !profileInsideProject) {
+        reject("Harness launch USERPROFILE is outside the permitted invocation boundary");
+      }
+    }
     const trustedNativeHome = harnessSupportsNativeProfile(binding.harnessId) && binding.route && "nativeCodexProfileHome" in binding.route
       ? binding.route.nativeCodexProfileHome : undefined;
     if (trustedNativeHome && codexHome !== trustedNativeHome) reject("Harness launch did not install its trusted native Codex profile");
@@ -1091,7 +1107,7 @@ function assertAuthorizedLaunchPlan(
   if (binding.route && "nativeCodexProfileHome" in binding.route) {
     if (!harnessSupportsNativeProfile(binding.harnessId) || plan.env.CODEX_HOME !== binding.route.nativeCodexProfileHome ||
       !path.isAbsolute(binding.route.nativeCodexProfileHome)) reject("Invalid native Codex profile authority");
-    for (const key of ["SCIENCEEVOLVE_GATEWAY_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"]) {
+    for (const key of ["SCIENCEEVOLVE_GATEWAY_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"]) {
       if (plan.env[key] !== undefined) reject(`Native Codex profile launch injected provider environment key ${key}`);
     }
   } else if (binding.route) {
@@ -1105,7 +1121,9 @@ function assertAuthorizedLaunchPlan(
         reject("Harness launch omitted the OpenAI-compatible invocation Gateway binding");
       }
       if (plan.env.ANTHROPIC_BASE_URL !== undefined ||
-        plan.env.ANTHROPIC_AUTH_TOKEN !== undefined) {
+        plan.env.ANTHROPIC_AUTH_TOKEN !== undefined ||
+        plan.env.GOOGLE_GEMINI_BASE_URL !== undefined ||
+        plan.env.GEMINI_API_KEY !== undefined) {
         reject("Harness launch mixed provider environment families");
       }
     } else if (protocol === "anthropic-messages") {
@@ -1114,7 +1132,18 @@ function assertAuthorizedLaunchPlan(
         plan.env.ANTHROPIC_AUTH_TOKEN !== binding.route.token) {
         reject("Harness launch omitted the Anthropic invocation Gateway binding");
       }
-      if (plan.env.OPENAI_BASE_URL !== undefined || plan.env.OPENAI_API_KEY !== undefined) {
+      if (plan.env.OPENAI_BASE_URL !== undefined || plan.env.OPENAI_API_KEY !== undefined ||
+        plan.env.GOOGLE_GEMINI_BASE_URL !== undefined || plan.env.GEMINI_API_KEY !== undefined) {
+        reject("Harness launch mixed provider environment families");
+      }
+    } else if (protocol === "gemini") {
+      const expectedGeminiBase = binding.route.baseUrl.replace(/\/v1\/?$/, "");
+      if (plan.env.GOOGLE_GEMINI_BASE_URL?.replace(/\/$/, "") !== expectedGeminiBase.replace(/\/$/, "") ||
+        plan.env.GEMINI_API_KEY !== binding.route.token) {
+        reject("Harness launch omitted the Gemini invocation Gateway binding");
+      }
+      if (plan.env.OPENAI_BASE_URL !== undefined || plan.env.OPENAI_API_KEY !== undefined ||
+        plan.env.ANTHROPIC_BASE_URL !== undefined || plan.env.ANTHROPIC_AUTH_TOKEN !== undefined) {
         reject("Harness launch mixed provider environment families");
       }
     } else if (protocol !== undefined) {
@@ -1224,7 +1253,7 @@ function allowedInvocationSecret(
     return binding.authorityEnvironment?.[key] === value;
   }
   if (key === "SCIENCEEVOLVE_GATEWAY_API_KEY" || key === "OPENAI_API_KEY" ||
-    key === "ANTHROPIC_AUTH_TOKEN") {
+    key === "ANTHROPIC_AUTH_TOKEN" || key === "GEMINI_API_KEY") {
     return Boolean(binding.route && "token" in binding.route && binding.route.token) && Boolean(binding.route && "token" in binding.route && value === binding.route.token &&
       plan.env.SCIENCEEVOLVE_GATEWAY_API_KEY === binding.route.token);
   }
@@ -2093,9 +2122,12 @@ function captureLinuxProcessTreeIdentity(pid: number): LinuxProcessTreeIdentity 
     readFileSync("/proc/self/stat", "utf8").split(" ", 1)[0] ?? "",
     10
   );
-  if (!Number.isSafeInteger(parentProcPid) || parentProcPid <= 1) {
+  // In a container the spawning service can be PID 1. Its PID is only used
+  // to verify parentage; the detached child must still be a valid group leader.
+  if (!Number.isSafeInteger(parentProcPid) || parentProcPid < 1) {
     throw new Error("invalid parent process identity");
   }
+  const parentPidNamespace = readlinkSync("/proc/self/ns/pid");
   for (const entry of readdirSync("/proc")) {
     if (!/^\d+$/.test(entry)) continue;
     const procPid = Number.parseInt(entry, 10);
@@ -2115,7 +2147,9 @@ function captureLinuxProcessTreeIdentity(pid: number): LinuxProcessTreeIdentity 
       if (parentPid !== parentProcPid || processGroupId !== procPid || sessionId !== procPid) {
         continue;
       }
-      return readLinuxProcessTreeIdentity(pid, procPid);
+      const identity = readLinuxProcessTreeIdentity(pid, procPid);
+      assertLinuxProcessTreeIdentity(identity);
+      if (identity.pidNamespace === parentPidNamespace) return identity;
     } catch { /* Candidate exited during capture. */ }
   }
   throw new Error("spawned process identity is unavailable");

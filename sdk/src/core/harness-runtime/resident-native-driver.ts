@@ -2,6 +2,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { redactTrace } from "../utils.js";
+import { MODEL_OUTPUT_LIMIT_CODE, MODEL_OUTPUT_LIMIT_MESSAGE, modelFailurePresentation } from "../internal/shared/project-balance.js";
 import { isCanonicalToolName } from "./official-event-bridge.js";
 import type { AgentRunResult, ControlActionEnvelope, TraceSink } from "../types.js";
 import {
@@ -13,7 +14,7 @@ import {
   type ResidentProtocolObservation,
   type SessionRef
 } from "./contracts.js";
-import { HarnessRuntimeError, ResidentInputPreparationError, ResidentTurnRetryableError, SessionResumeError, transientHarnessFailure } from "./errors.js";
+import { HarnessRuntimeError, ResidentInputPreparationError, ResidentOutputTruncatedError, ResidentTurnRetryableError, SessionResumeError, transientHarnessFailure } from "./errors.js";
 import {
   linuxProcessStopped,
   linuxProcPath,
@@ -29,7 +30,8 @@ export type ResidentRecoveryStrategy = "native-session-resume" | "durable-rehydr
 export type BuiltinResidentProtocol =
   | "codex-app-server"
   | "pi-rpc"
-  | "dsh-sdk-json-rpc";
+  | "dsh-sdk-json-rpc"
+  | "agy-acp-json-rpc";
 /** Additional codecs are supplied by trusted Adapter code, never a workflow string. */
 export type ResidentProtocol = BuiltinResidentProtocol | (string & {});
 
@@ -64,6 +66,8 @@ export interface ResidentLiveInput {
   failed(inputId: string, reason: string): Promise<void>;
 }
 
+export type ResidentTurnOutcome = "completed" | "failed" | "truncated";
+
 export interface ResidentTurnAuthorityLease {
   inputId: string;
   invocationId: string;
@@ -74,7 +78,7 @@ export interface ResidentTurnAuthorityLease {
   /** Read the exact turn's proxy failure before revoking/disposal loses it. */
   classifyFailure?(error: unknown): unknown;
   release(
-    outcome: "completed" | "failed"
+    outcome: ResidentTurnOutcome
   ): Promise<void | readonly ControlActionEnvelope[]> | void | readonly ControlActionEnvelope[];
 }
 
@@ -543,10 +547,12 @@ export class ResidentNativeDriver implements ResidentHarnessDriver {
     }
     let result: AgentRunResult;
     let nativeSubmissionAttempted = false;
+    let nativeTurn = turn;
+    let toolsSettled = false;
     try {
       const supplement = await authority.inputSupplement?.();
       if (supplement !== undefined && typeof supplement !== "string") throw driverError("Resident input supplement is invalid");
-      const nativeTurn = supplement ? { ...turn, prompt: `${supplement}\n\n${turn.prompt}` } : turn;
+      if (supplement) nativeTurn = { ...turn, prompt: `${supplement}\n\n${turn.prompt}` };
       this.#activityClock.begin({
         harnessId: this.session.harnessId,
         invocationId: turn.invocationId
@@ -555,6 +561,7 @@ export class ResidentNativeDriver implements ResidentHarnessDriver {
         nativeSubmissionAttempted = true;
         result = await this.#codec.submit(this.#connection, this.session, nativeTurn, authority.liveInput);
       } finally {
+        toolsSettled = this.#activityClock.snapshot()?.deadlineType === "model-activity-idle";
         this.#activityClock.end();
       }
       await this.#connection.settleCompletionTail(
@@ -583,23 +590,27 @@ export class ResidentNativeDriver implements ResidentHarnessDriver {
       // Retain the process only after its own terminal evidence and idle tail
       // are verified. Unknown protocol frames, exits and missing completion
       // evidence continue through the full physical stop fence below.
+      const truncated = this.protocol === "codex-app-server" && toolsSettled &&
+        error instanceof HarnessRuntimeError && error.code === MODEL_OUTPUT_LIMIT_CODE;
       if (originalError instanceof NativeTurnFailedError && !this.#processSignal?.aborted &&
-        transientHarnessFailure(error)) {
+        (truncated || transientHarnessFailure(error))) {
         let idle = false;
         try {
-          await this.#connection.settleCompletionTail(this.#codec.completionTail, this.session, turn);
+          await this.#connection.settleCompletionTail(this.#codec.completionTail, this.session, nativeTurn);
           this.#assertTurnBoundary("after a failed native turn");
           idle = true;
         } catch (tailError) { error = tailError; }
         if (idle) {
           this.#connection.clearInputEcho();
           this.#submittedInputIds.add(turn.inputId);
-          try { await authority.release("failed"); }
+          let actions: void | readonly ControlActionEnvelope[];
+          try { actions = await authority.release(truncated ? "truncated" : "failed"); }
           catch (releaseError) {
             this.#connection.fail(releaseError instanceof Error ? releaseError : driverError("Failed turn revocation failed"));
             await this.forceClose();
             throw releaseError;
           } finally { this.#active = false; }
+          if (truncated) throw new ResidentOutputTruncatedError(actions ?? []);
           throw new ResidentTurnRetryableError(error as HarnessRuntimeError);
         }
       }
@@ -1557,18 +1568,14 @@ function activityString(value: unknown): string | undefined {
     !value.includes("\0") ? value : undefined;
 }
 
-async function codexThreadMcpConfig<T extends ProtocolTurn>(connection: ResidentProtocolConnection<T>, cwd: string, selected: readonly string[]) {
+async function codexThreadMcpConfig<T extends ProtocolTurn>(connection: ResidentProtocolConnection<T>, cwd: string, selected: Readonly<Record<string, unknown>>) {
   const id = connection.requestId();
   await connection.send({ id, method: "config/read", params: { cwd, includeLayers: false } });
   const response = await jsonRpcResult(connection, id, "Codex effective MCP config");
   const result = recordField(response, "result");
   const servers = recordField(recordField(result, "config"), "mcp_servers");
   const origins = recordField(result, "origins");
-  const disabled: Record<string, { enabled: false }> = Object.create(null);
-  for (const name of Object.keys(servers)) {
-    if (!selected.includes(name)) disabled[name] = { enabled: false };
-  }
-  for (const name of selected) {
+  for (const name of Object.keys(selected)) {
     if (!Object.hasOwn(servers, name)) throw driverError(`Codex effective config omitted selected MCP server ${name}`);
     // Codex merges individual fields, including env and HTTP headers, across layers.
     const prefix = `mcp_servers.${name}.`;
@@ -1577,14 +1584,16 @@ async function codexThreadMcpConfig<T extends ProtocolTurn>(connection: Resident
       throw driverError(`Inherited MCP settings conflict with the invocation configuration for ${name}`);
     }
   }
-  return { mcp_servers: disabled };
+  // thread/start and thread/resume replace the whole CLI table, even with {}.
+  // Reuse only this invocation's trusted flags, never inherited config/read values.
+  return { mcp_servers: selected };
 }
 
 export function codexAppServerCodec<T extends ProtocolTurn = ResidentTurn>(options: {
   cwd: string;
   model: string;
   modelProvider?: string;
-  mcpServerNames?: readonly string[];
+  mcpServers?: Readonly<Record<string, unknown>>;
   sandbox: "read-only" | "workspace-write" | "danger-full-access";
 }): ResidentProtocolCodec<T> {
   let threadId = "";
@@ -1741,7 +1750,7 @@ export function codexAppServerCodec<T extends ProtocolTurn = ResidentTurn>(optio
       });
       await jsonRpcResult(connection, initializeId, "Codex initialize");
       await connection.send({ method: "initialized", params: {} });
-      const config = options.mcpServerNames && await codexThreadMcpConfig(connection, options.cwd, options.mcpServerNames);
+      const config = options.mcpServers && await codexThreadMcpConfig(connection, options.cwd, options.mcpServers);
       const requestId = connection.requestId();
       const resume = session.resumedAt && !session.nativeId.startsWith("pending:");
       await connection.send({
@@ -2218,6 +2227,14 @@ export function piRpcCodec(options: {
       "Pi prompt receipt");
       if (receipt.success !== true) throw driverError("Pi RPC rejected the prompt");
       assertPiSession(receipt, officialSessionId);
+      // Pi 1.x acknowledges the disposition of each prompt. Only an actual
+      // started run owns a subsequent agent_settled event and its result.
+      const disposition = maybeRecord(receipt.data)?.disposition;
+      if (disposition !== undefined && disposition !== "started") {
+        throw driverError("Pi RPC did not start the submitted prompt");
+      }
+      const requiresSettlement = disposition === "started";
+      let settled = false;
       await connection.notify(receipt, turn);
       let completion: Record<string, unknown> | undefined;
       let completionSequence = 0;
@@ -2226,7 +2243,7 @@ export function piRpcCodec(options: {
       let finalRetryError: string | undefined;
       let compacting = false;
       const requestResult = async () => {
-        if (!completion || compacting || pendingResult) return;
+        if (!completion || compacting || pendingResult || (requiresSettlement && !settled)) return;
         pendingResult = { id: `result-${connection.requestId()}`, sequence: completionSequence };
         await connection.send({ id: pendingResult.id, type: "get_last_assistant_text" });
       };
@@ -2261,13 +2278,26 @@ export function piRpcCodec(options: {
           }
           if (retryAttempt) throw driverError("Pi retry completed without auto_retry_end evidence");
           turnComplete = true;
+          if (isOutputLimitStop(assistant?.stopReason)) throw new NativeTurnFailedError(MODEL_OUTPUT_LIMIT_MESSAGE);
           const handoff = typeof data.text === "string" && data.text.trim() ? data.text : extractAssistantText(assistant);
           return { ...(handoff ? { handoff } : {}), threadId: session.nativeId };
         }
         if (typeof frame.type !== "string" || !PI_TURN_FRAME_TYPES.has(frame.type)) {
           throw driverError("Pi emitted an unknown or out-of-turn frame");
         }
-        if (frame.type === "auto_retry_start") {
+        if (settled) throw driverError("Pi emitted late activity after agent_settled");
+        if (frame.type === "agent_settled") {
+          if (!requiresSettlement || !completion || compacting || retryAttempt || typeof frame.aborted !== "boolean") {
+            throw driverError("Pi emitted invalid settlement evidence");
+          }
+          if (frame.aborted) throw new NativeTurnFailedError("Pi turn was aborted");
+          settled = true;
+        } else if (frame.type === "entry_appended") {
+          // Session metadata (including context edits on retry) is not a turn result.
+          if (!requiresSettlement || !activityString(maybeRecord(frame.entry)?.type)) {
+            throw driverError("Pi emitted an invalid session entry");
+          }
+        } else if (frame.type === "auto_retry_start") {
           if (!completion || piLastAssistant(completion)?.stopReason !== "error" ||
             frame.attempt !== retryAttempt + 1 || !positiveSafeInteger(frame.maxAttempts) ||
             (frame.attempt as number) > (frame.maxAttempts as number) ||
@@ -2317,11 +2347,14 @@ export function piRpcCodec(options: {
           if (completion) throw driverError("Pi emitted duplicate agent_end evidence");
           completion = frame;
           completionSequence += 1;
+        } else if (requiresSettlement && frame.type === "agent_start" && completion && !compacting) {
+          // A queued follow-up may start another low-level run before settlement.
+          completion = undefined;
         } else if (completion && !compacting) {
           throw driverError("Pi emitted late activity after agent_end without an automatic retry");
         }
         await connection.notify(frame, turn);
-        // Pi's event handler emits auto_retry_start synchronously after
+        // Pi 1.x waits for agent_settled. Legacy Pi emits auto_retry_start immediately after
         // agent_end, before it can answer this read command. Consume in wire
         // order: the response is a barrier, not proof based on elapsed silence.
         // If a retry/compaction crossed the read, discard that stale text and
@@ -2335,7 +2368,7 @@ export function piRpcCodec(options: {
 }
 
 const PI_TURN_FRAME_TYPES = new Set([
-  "agent_start", "agent_end", "turn_start", "turn_end",
+  "agent_start", "agent_end", "agent_settled", "entry_appended", "turn_start", "turn_end",
   "message_start", "message_update", "message_end",
   "tool_execution_start", "tool_execution_update", "tool_execution_end",
   "queue_update", "auto_retry_start", "auto_retry_end",
@@ -2397,8 +2430,13 @@ function dshCompletionTailFrame(
   return true;
 }
 
+function isOutputLimitStop(reason: unknown): boolean {
+  return reason === "length" || reason === "max_tokens" || reason === "max_output_tokens";
+}
+
 function assertDshTurnCompleted(data: Readonly<Record<string, unknown>>): void {
   const reason = maybeRecord(data.reason);
+  if (isOutputLimitStop(reason?.kind)) throw driverError(MODEL_OUTPUT_LIMIT_MESSAGE);
   if (reason?.kind !== "completed") {
     throw driverError(`DSH native turn ended without success (${activityString(reason?.kind) ?? "missing reason"})`);
   }
@@ -2468,6 +2506,8 @@ export function dshSdkCodec(options: {
           return frame.method === "session.event" && params?.sessionId === session.nativeId &&
             Number.isSafeInteger(event?.seq) && (event!.seq as number) <= (lastSequence as number) &&
             (["permission/preset", "sandbox/mode", "approval/policy"].includes(activityString(event?.type) ?? "") ||
+              (event?.type === "model/selection" && data?.provider === options.provider &&
+                data?.model === options.model && !!options.provider && !!options.model) ||
               (event?.type === "turn/end" && maybeRecord(data?.reason)?.kind === "interrupted"));
         }, "DSH native resume metadata");
       }
@@ -2791,7 +2831,10 @@ function positiveInactivityTimeout(value: number | undefined, fallback: number):
 
 class NativeTurnFailedError extends HarnessRuntimeError {
   constructor(message: string) {
-    super("HARNESS_CONTRACT_VIOLATION", message, {}, { source: "adapter" });
+    const failure = modelFailurePresentation(message);
+    const gatewayFailure = failure && failure.kind !== "model-error" ? failure : undefined;
+    super(gatewayFailure?.code ?? "HARNESS_CONTRACT_VIOLATION", gatewayFailure?.message ?? message, {},
+      { source: gatewayFailure ? "gateway" : "adapter", retryable: gatewayFailure?.kind === "rate-limit" });
   }
 }
 

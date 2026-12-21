@@ -16,6 +16,7 @@ export type { MainSourceWorkspaceOptions } from "./main-source-workspace.js";
 export type { MainProjectInput } from "./main-project-inputs.js";
 export type { MainHarnessGatewayImportOptions } from "./main-harness-gateway.js";
 
+export { SearchTreeRequestError } from "./core/search-tree.js";
 export type { SearchTreeConfig, SearchTreeNode, SearchTreeRequest, SearchTreeSnapshot } from "./core/search-tree.js";
 
 export type { WorkflowGate, GateRun, GateOrigin } from "./core/internal/shared/workflow-gate.js";

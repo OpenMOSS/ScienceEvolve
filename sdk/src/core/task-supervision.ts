@@ -5,6 +5,11 @@ import { redactTrace } from "./utils.js";
 
 export const MAX_TASK_REPAIR_WAKEUPS = 3;
 
+export function residentMainControlPrompt(prompt: string, harness?: string): string {
+  if (!prompt || harness !== "codex") return prompt;
+  return `Use tool_search if needed. For each control call set namespace=mcp__openfars_resident_control and set name to the tool name alone. ${prompt}`;
+}
+
 /** Only the current missing facts belong in a reminder to the original session. */
 export function taskRepairPrompt(missing: readonly string[], instruction?: string): string {
   const receipt = missing.includes("finish_task");
@@ -22,7 +27,7 @@ export async function submitManagementTurn<T>(submission: Promise<T>, reservatio
   try { return await submission; }
   catch (error) {
     const failure = transientHarnessFailure(error);
-    if (reservation?.agentId === "main" && (failure?.code === "MODEL_PROVIDER_FAILED" || failure?.code === "PROTOCOL_ROUTE_FAILED")) {
+    if (reservation?.agentId === "main" && failure && ["MODEL_PROVIDER_FAILED", "MODEL_RATE_LIMITED", "PROTOCOL_ROUTE_FAILED"].includes(failure.code)) {
       const { projectId, nodeRunId, invocationId, coordinatorEpoch, eventId } = reservation;
       await database.appendEvent({ projectId, nodeRunId, invocationId, coordinatorEpoch, agentId: "main",
         type: "main.repair.gateway_failed", requestId: `main-repair-gateway-failed:${eventId}`,
@@ -48,6 +53,8 @@ export interface TaskSupervisionInput<T> {
   reserve(missing: string[]): Promise<number | undefined> | number | undefined;
   invoke(attempt: number, missing: string[], previous: T): Promise<T>;
   accept?(value: T, attempt: number): Promise<void> | void;
+  /** Recheck durable receipts only, without requesting a turn or reapplying effects. */
+  refreshAfterFailedRepair?(missing: string[]): Promise<string[]>;
   record(outcome: TaskSupervisionResult<T>["outcome"] | "inspection_failed" | "reservation_failed",
     remaining: string[], reason?: string): Promise<void> | void;
 }
@@ -111,6 +118,22 @@ export async function nextTaskRepair(input: SupervisionStepInput, lastAttempt = 
 
 async function perform<T>(input: TaskSupervisionInput<T>): Promise<TaskSupervisionResult<T>> {
   let value = input.value, lastAttempt = 0;
+  const failedRepair = async (outcome: "unavailable" | "unconfirmed", remaining: string[], error: unknown) => {
+    let reason = supervisionError(error);
+    if (input.refreshAfterFailedRepair) {
+      try { remaining = await input.refreshAfterFailedRepair(remaining); }
+      catch (refreshError) {
+        remaining = [];
+        reason += ` (receipt check failed: ${supervisionError(refreshError)})`;
+      }
+    }
+    input.signal?.throwIfAborted();
+    // A delivered receipt does not establish that the route or publication
+    // was persisted. Keep the failure even when no task gaps remain.
+    if (outcome === "unconfirmed") await recordSupervision(input, "inspection_failed", remaining, reason);
+    await recordSupervision(input, outcome, remaining, outcome === "unavailable" ? reason : undefined);
+    return { value, remaining, outcome };
+  };
   for (;;) {
     const step = await nextTaskRepair(input, lastAttempt);
     if ("outcome" in step) return { value, ...step };
@@ -120,15 +143,12 @@ async function perform<T>(input: TaskSupervisionInput<T>): Promise<TaskSupervisi
     catch (error) {
       input.signal?.throwIfAborted();
       if (!supervisionSessionUnavailable(error)) throw error;
-      await recordSupervision(input, "unavailable", step.remaining, supervisionError(error));
-      return { value, remaining: step.remaining, outcome: "unavailable" };
+      return failedRepair("unavailable", step.remaining, error);
     }
     try { await input.accept?.(value, step.attempt); }
     catch (error) {
       input.signal?.throwIfAborted();
-      await recordSupervision(input, "inspection_failed", step.remaining, supervisionError(error));
-      await recordSupervision(input, "unconfirmed", step.remaining);
-      return { value, remaining: step.remaining, outcome: "unconfirmed" };
+      return failedRepair("unconfirmed", step.remaining, error);
     }
   }
 }

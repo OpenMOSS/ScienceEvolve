@@ -1,4 +1,5 @@
 import { WorkflowGateSession, gateRunId, projectGateJournal, type GateRun, type GateOrigin } from "../../src/core/workflow-gate.js";
+import { GATE_WAIT_MS, gateReviewId } from "../../src/core/gate-review.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
@@ -8,6 +9,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CollaborationStateDatabase } from "../../src/core/collaboration-state/store.js";
 import { ScopedWorkflowRuntime, type ScopedWorkflowGit } from "../../src/core/scoped-workflow-runtime.js";
+import { HarnessRuntimeError } from "../../src/core/harness-runtime/errors.js";
+import { GitCommandError, GitInputError } from "../../src/core/collaboration-git/errors.js";
 import { ScopedAgentExecutionRunner, ScopedAgentTurnFailure, type ScopedAgentTurnInput } from "../../src/core/scoped-agent-execution.js";
 import type { ScopedCollaboration, ScopedWorkflow } from "../../src/core/scoped-workflow-contract.js";
 import type { GitHubPullRequestFact, GitHubRepositoryFact, RemoteMergeSyncFact } from "../../src/core/collaboration-git/contracts.js";
@@ -42,13 +45,14 @@ afterEach(async () => {
 });
 
 function definitions(options: { fifo?: boolean; nested?: boolean; shared?: boolean; depth3?: boolean; weak?: boolean; childWeak?: boolean;
-  loop?: boolean; loopPaths?: boolean; loopBatch?: boolean; gate?: "code" | "agent" | "decision"; gateLoop?: boolean; gateSources?: boolean }) {
+  loop?: boolean; loopPaths?: boolean; loopBatch?: boolean; gate?: "code" | "agent" | "decision"; gateLoop?: boolean; gateSources?: boolean;
+  rework?: "repeated" | "changing"; now?: () => number }) {
   if (options.gate) return [definition("G", {
     nodes: [...(options.gate === "code" ? [agent("G", "one"), ...(options.gateSources ? [agent("G", "two")] : [])] : []), { kind: "gate", nodeId: "quality", gateId: "quality" }, agent("G", "four"), agent("G", "five")],
     input: entrance(options.gate === "code" ? "G_one" : "quality", ...(options.gateSources ? ["G_two"] : [])),
     routes: { ...(options.gate === "code" ? { G_one: [edge("quality")] } : {}), ...(options.gateSources ? { G_two: [edge("quality")] } : {}),
       quality: options.gateLoop ? [edge("G_four")] : [{ kind: "weak", target: "G_four" }, { kind: "weak", target: "G_five" }],
-      G_four: [edge(options.gateLoop ? "G_one" : "finish")], G_five: [edge("finish")] },
+      G_four: [edge(options.rework ? "quality" : options.gateLoop ? "G_one" : "finish")], G_five: [edge("finish")] },
     ...(options.gateLoop ? { loops: [{ id: "repeat", from: "G_four", to: "G_one", maxIterations: 2, exitTo: "G_five" }] } : {})
   })];
   if (options.loop || options.loopPaths || options.loopBatch) return [definition("G", {
@@ -88,7 +92,7 @@ async function fixture(options: Parameters<typeof definitions>[0] = {}) {
   const root = await mkdtemp(join(tmpdir(), "openfars-scoped-pump-"));
   roots.push(root);
   const database = CollaborationStateDatabase.open({ databasePath: join(root, "collaboration.sqlite"),
-    serviceId: "pump-test", hostId: "test-host", topology: "single-host", instanceId: "instance-a", now: () => 1_000_000 });
+    serviceId: "pump-test", hostId: "test-host", topology: "single-host", instanceId: "instance-a", now: options.now ?? (() => 1_000_000) });
   databases.push(database);
   const groups = definitions(options);
   database.createProject({ projectId: "p", workflowRevision: 1, workerCapacity: 5,
@@ -115,7 +119,8 @@ async function fixture(options: Parameters<typeof definitions>[0] = {}) {
     input.onOpened();
     try {
       let gateResult: { selectedWeakTarget?: string } | undefined;
-      if (options.gate && (input.arrival.targetNodeId === "G_one" || options.gateSources && input.arrival.targetNodeId === "G_two" || input.arrival.targetKind === "gate")) {
+      if (options.gate && (input.arrival.targetNodeId === "G_one" || options.gateSources && input.arrival.targetNodeId === "G_two" ||
+          options.rework && input.arrival.targetNodeId === "G_four" || input.arrival.targetKind === "gate")) {
         const graph = database.workflowSnapshot("p", 1) as import("../../src/core/types.js").AgentOrchestrationTemplate;
         const gate = graph.gates![0];
         const bound = input.arrival.gateRunId ? database.workflowGate("p", input.arrival.gateRunId)! : undefined;
@@ -126,7 +131,9 @@ async function fixture(options: Parameters<typeof definitions>[0] = {}) {
         const gateSession = new WorkflowGateSession(origin, [{ gate, targets: input.workflow.routes.quality.map(edge => edge.target) }],
           projectGateJournal("p", () => database),
           { agentId: input.execution.agentId, invocationId: input.invocationId }, async () => {});
-        if (gate.verifier.kind === "code") {
+        if (options.rework && input.arrival.targetNodeId === "G_four") {
+          await gateSession.request({ operation: "prepare", gateId: gate.id }, "prepare");
+        } else if (gate.verifier.kind === "code") {
           const record = await gateSession.request({ operation: "prepare", gateId: gate.id }, "prepare") as GateRun;
           const event = { schemaVersion: 1 as const, seq: 1, timestamp: NOW, invocationId: input.invocationId, harnessId: "fixture" };
           await gateSession.observe({ ...event, eventId: "started", kind: "tool.started", phase: "started",
@@ -136,9 +143,10 @@ async function fixture(options: Parameters<typeof definitions>[0] = {}) {
             tool: { name: "bash", toolType: "shell", callId: "check", status: "completed", outputPreview: actual.stdout } });
         } else if (input.execution.agentId === "two") {
           await gateSession.bindChecker(gate.id);
-          await gateSession.request({ operation: "report", gateId: gate.id, result: { score: 76, diagnosis: "negative feedback is useful" } }, "actual-report");
+          await gateSession.request({ operation: "report", gateId: gate.id, result: { score: options.rework === "changing" ? input.arrival.sequence : 76, diagnosis: "negative feedback is useful" } }, "actual-report");
         }
         const recorded = database.workflowGate("p", gateRunId(origin, gate.id))!;
+        if (options.rework && database.workflowGates("p").length > 6) throw new Error("Unbounded rework");
         if (recorded.decisionAgentId === input.execution.agentId) {
           await gateSession.request({ operation: "choose", gateId: gate.id, target: "G_four" }, "choice");
           if (input.arrival.targetKind === "gate") gateResult = { selectedWeakTarget: "G_four" };
@@ -169,6 +177,72 @@ async function fixture(options: Parameters<typeof definitions>[0] = {}) {
  * native reports, Finish barriers and parent routes use real SQLite. */
 
 describe("recursive scoped graph runtime composition", () => {
+  it.each(["repeated", "changing"] as const)("holds %s Gate rework for a formal decision and preserves FIFO across replay", async rework => {
+    let now = 1_000_000;
+    const f = await fixture({ gate: rework === "repeated" ? "agent" : "decision", rework, now: () => now });
+    const { database, runtime, input, root } = f;
+    await runtime.activateGroup(f.activation);
+    const count = rework === "repeated" ? 3 : 5;
+    const result = await runtime.advance(input);
+    expect(result.issues).toEqual([expect.objectContaining({ kind: "waiting_for_management", severity: "waiting" })]);
+    const [issue] = database.scopedGroupIssues("p");
+    expect(issue).toMatchObject({ kind: "gate-review" });
+    expect(issue.reason).toContain(`连续 ${count} 次`);
+    expect(database.workflowGates("p")).toHaveLength(count);
+    expect(database.workflowGates("p").every(run => run.status === "delivered" && run.selectedTarget === "G_four")).toBe(true);
+    expect(database.scopedArrivals("run-G").at(-1)).toMatchObject({ requestId: issue.arrivalRequestId, status: "queued" });
+    expect(f.starts.filter(item => item.execution.agentId === "four")).toHaveLength(count - 1);
+    expect(() => database.resolveScopedGroupIssueIfPresent("p", "run-G", "gate-review", "force")).toThrow(/decision/);
+    const replay = new ScopedWorkflowRuntime(database, f.git, f.runner, () => root, f.progress);
+    await replay.advance(input);
+    expect(database.scopedGroupIssues("p")).toEqual([issue]);
+    expect(database.scopedRecoveryOptions("p", "run-G")[0].allowedOperations).toEqual(["retry", "wait", "escalate"]);
+
+    function manager(invocationId: string, globalMain: boolean) {
+      const base = { projectId: "p", groupRunId: "run-G", agentId: "main", invocationId, globalMain };
+      const { coordinatorEpoch } = database.claimScopedLeaderTurn({ ...base, runtimePath: join(root, "runtime", invocationId) })!;
+      const identity = { ...base, coordinatorEpoch };
+      database.markScopedLeaderOpened(identity);
+      const common = { projectId: "p", agent: "main", invocationId, stateVersion: coordinatorEpoch, capabilityHash: "a".repeat(64), receivedAt: NOW };
+      database.recordScopedLeaderTaskCompletion({ ...identity, envelope: { ...common, callId: "finish", action: { tool: "finish_task", summary: "Review completed" } } });
+      return {
+        decide(operation: "retry" | "wait" | "skip" | "escalate") {
+          const envelope = { ...common, callId: "strategy", action: { tool: "coordinate_group_task" as const, groupRunId: "run-G",
+            coordinatorEpoch, arrivalRequestId: issue.arrivalRequestId, operation, rationale: "Check the publisher archive for the missing table" } };
+          database.acceptScopedLeaderAction({ ...identity, residentStopConfirmed: true, envelope });
+          return envelope;
+        },
+        release() { database.releaseScopedLeaderTurn({ ...identity, residentStopConfirmed: true }); }
+      };
+    }
+    let owner = manager("leader", false);
+    if (rework === "changing") {
+      owner.decide("escalate");
+      owner.release();
+      owner = manager("global", true);
+      expect(() => owner.decide("skip")).toThrow(/Gate review/);
+    }
+    const envelope = owner.decide(rework === "changing" ? "wait" : "retry");
+    expect(() => database.applyScopedGroupIssueRetry("p", issue.id, envelope)).toThrow(/released/);
+    owner.release();
+    if (rework === "changing") {
+      now += GATE_WAIT_MS - 1;
+      expect(database.applyScopedGroupIssueRetry("p", issue.id, envelope)).toBe(false);
+      expect(database.scopedGroupIssues("p")[0]).toMatchObject({ retryAt: new Date(now + 1).toISOString(),
+        reason: expect.stringContaining("等待外部资料") });
+      expect(database.scopedManageableRecoveryCandidates("p", "run-G", true)).toEqual([]);
+      await replay.advance(input);
+      expect(f.starts.filter(item => item.execution.agentId === "four")).toHaveLength(count - 1);
+      now++;
+    }
+    expect(database.applyScopedGroupIssueRetry("p", issue.id, envelope)).toBe(true);
+    expect(database.applyScopedGroupIssueRetry("p", issue.id, envelope)).toBe(false);
+    expect(database.eventByRequestId("p", `scoped-issue-resolved:${gateReviewId(issue.arrivalRequestId)}`)?.payload.reason).toBe(envelope.action.rationale);
+    await replay.advance(input);
+    expect(f.starts.filter(item => item.execution.agentId === "four")).toHaveLength(count);
+    expect(database.scopedGroupIssues("p")[0].arrivalRequestId).not.toBe(issue.arrivalRequestId);
+  });
+
   it.each(["loop", "sources"] as const)("isolates Gate results across %s entries and replays no checks", async scenario => {
     const f = await fixture({ gate: "code", gateLoop: scenario === "loop", gateSources: scenario === "sources" });
     await f.runtime.activateGroup(f.activation);
@@ -332,6 +406,74 @@ describe("recursive scoped graph runtime composition", () => {
     await runtime.activateGroup(activation);
     expect(await runtime.advance(input)).toMatchObject({ status: "completed", issues: [] });
     expect(starts.map((turn) => turn.execution.agentId).sort()).toEqual(["five", "four", "one"]);
+  });
+
+  it("preserves a permanent Harness failure from a scoped Leader before dispatch", async () => {
+    const f = await fixture();
+    const cause = new HarnessRuntimeError("HARNESS_CONTRACT_VIOLATION", "Resident control authority changed its stable tool scope",
+      {}, { retryable: false, cause: new HarnessRuntimeError("MODEL_PROVIDER_FAILED", "earlier transport failure") });
+    const runtime = new ScopedWorkflowRuntime(f.database, f.git, f.runner, () => f.root, f.progress, {
+      planGroup: async () => { throw cause; }, resolveChildRoute: async () => {}
+    });
+    await runtime.activateGroup(f.activation);
+    await expect(runtime.advance(f.input)).rejects.toBe(cause);
+    expect(f.starts).toHaveLength(0);
+  });
+
+  it("propagates wrapped insufficient balance after in-flight scoped siblings settle", async () => {
+    const f = await fixture();
+    const cause = new HarnessRuntimeError("MODEL_INSUFFICIENT_BALANCE", "Insufficient balance", {}, { retryable: false });
+    const siblingStarted = deferred(), release = deferred();
+    let siblingFinished = false;
+    f.setHandler(async turn => {
+      if (turn.execution.agentId === "four") {
+        siblingStarted.resolve();
+        await release.promise;
+        siblingFinished = true;
+      }
+      if (turn.execution.agentId === "one") {
+        await siblingStarted.promise;
+        throw new ScopedAgentTurnFailure("Native turn failed", true, { cause });
+      }
+    });
+    await f.runtime.activateGroup(f.activation);
+    const result = f.runtime.advance(f.input).then(() => undefined, error => ({ error, siblingFinished }));
+    try {
+      await vi.waitFor(() => expect(f.database.scopedArrivals("run-G")
+        .some(item => item.agentId === "one" && item.status === "failed")).toBe(true));
+    } finally { release.resolve(); }
+    expect(await result).toEqual({ error: cause, siblingFinished: true });
+    expect(f.starts.some(turn => turn.execution.agentId === "two")).toBe(false);
+  });
+
+  it.each([new GitInputError("Invalid branch"), new GitCommandError(1, "Git failed")])(
+    "preserves a wrapped Git failure %s while independent branches settle", async gitError => {
+      const f = await fixture();
+      f.setHandler(async turn => {
+        if (turn.execution.agentId === "one") throw new ScopedAgentTurnFailure("Native turn failed", true, { cause: gitError });
+      });
+      await f.runtime.activateGroup(f.activation);
+      const result = await f.runtime.advance(f.input);
+      expect(result.issues).toEqual([expect.objectContaining({
+        phase: "worker", kind: "failure", message: gitError.message,
+        gitFailure: { code: gitError.code, retryable: gitError.retryable }
+      })]);
+      expect(f.starts.some(turn => turn.execution.agentId === "five")).toBe(true);
+      const poll = await f.runtime.advance(f.input);
+      expect(poll.issues).toEqual([expect.objectContaining({ kind: "failure", observed: true })]);
+    });
+
+  it("leaves retryable scoped provider failures on their existing transport recovery path", async () => {
+    const f = await fixture();
+    const transient = new HarnessRuntimeError("MODEL_PROVIDER_FAILED", "Service overloaded", { httpStatus: 503 },
+      { retryable: true, cause: new HarnessRuntimeError("HARNESS_CONTRACT_VIOLATION", "earlier failure") });
+    f.setHandler(async turn => {
+      if (turn.execution.agentId === "one") throw new ScopedAgentTurnFailure("Native turn failed", true, { cause: transient });
+    });
+    await f.runtime.activateGroup(f.activation);
+    const result = await f.runtime.advance(f.input);
+    expect(result.status).toBe("waiting");
+    expect(result.issues.find(issue => issue.transientFailure)?.transientFailure).toBe(transient);
   });
 
   it("keeps independent branches moving after failure, then retries only failed work at a fresh epoch", async () => {

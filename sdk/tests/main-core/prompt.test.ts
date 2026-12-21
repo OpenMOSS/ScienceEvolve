@@ -88,6 +88,12 @@ describe("Agent prompt contracts", () => {
     expect(MAIN_SYSTEM_PROMPT).toContain("public main agent");
     expect(MAIN_SYSTEM_PROMPT).toContain("Use message as the only natural-language");
     expect(MAIN_SYSTEM_PROMPT.split(MAIN_ORCHESTRATION_POLICY)).toHaveLength(2);
+    expect(MAIN_SYSTEM_PROMPT).toContain("Prioritize delegation");
+    expect(MAIN_SYSTEM_PROMPT).toContain("brief checks, small recalculations");
+    expect(MAIN_SYSTEM_PROMPT).toContain("when no suitable executor is available");
+    expect(MAIN_SYSTEM_PROMPT).toContain("hand off findings, remaining work and acceptance criteria");
+    expect(MAIN_SYSTEM_PROMPT).toContain("whether to adjust is Main's decision");
+    expect(MAIN_SYSTEM_PROMPT).toContain("Verify the effective revision and actual connections");
     expect(MAIN_SYSTEM_PROMPT).toContain("Never invent a route target or bypass product state");
     expect(MAIN_SYSTEM_PROMPT).toContain("When the current authorized tools expose apply_workflow");
     expect(MAIN_SYSTEM_PROMPT).toContain("handoff as an index to evidence, not proof");

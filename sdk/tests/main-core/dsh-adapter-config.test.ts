@@ -5,8 +5,10 @@ import { pathToFileURL } from "node:url";
 import {
   dshMcpPatch,
   dshMcpServerName,
+  dshSelectedSkillsPatch,
   dshSessionArtifactPath
 } from "../../src/core/harness-runtime/adapters/dsh-adapter.js";
+import { dshSdkCodec } from "../../src/core/harness-runtime/resident-native-driver.js";
 import { gatewayModelContextWindow } from "../../src/core/harness-runtime/adapters/adapter-utils.js";
 
 const rows = [{
@@ -17,6 +19,39 @@ const rows = [{
 }];
 
 describe("DSH Adapter configuration", () => {
+  it("isolates selected Skills from SDK 0.3's separate Office and recommendation providers", () => {
+    const patch = dshSelectedSkillsPatch([path.join("selected", "sample", "SKILL.md")]);
+    expect(patch).toContain('customSkillDirs: ["selected"]');
+    expect(patch).toContain("includeDefaultRoots: false");
+    expect(patch).toContain("- id: skill-office\n  disabled: true");
+    expect(patch).toContain("- id: action-cards\n  config:\n    enabled: false");
+  });
+
+  it("accepts resume model selection only for the retained session, sequence and selected route", async () => {
+    const route = { provider: "openfars", model: "fixture" };
+    const codec = dshSdkCodec({ nativeSessionResume: true, ...route });
+    const session = { schemaVersion: 1 as const, harnessId: "dsh", adapterVersion: "fixture", generation: 0,
+      nativeId: "original", durable: true, createdAt: "2026-12-01T00:00:00Z", resumedAt: "2026-12-02T00:00:00Z" };
+    let id = 0;
+    let consumed = false;
+    await codec.initialize({
+      requestId: () => ++id, send: async () => {}, notify: () => {}, drainBufferedNotifications: async () => {},
+      next: async () => ({ id, result: id === 1 ? { serverInfo: { name: "deepseek-harness-sdk-runtime" } }
+        : { sessionId: session.nativeId, lastSequence: 42 } }),
+      consumeInitializationNotifications: async accept => {
+        consumed = true;
+        const event = { type: "model/selection", seq: 42, data: route };
+        const frame = (entry = event, sessionId = session.nativeId) =>
+          ({ method: "session.event", params: { sessionId, event: entry } });
+        expect(accept(frame())).toBe(true);
+        expect(accept(frame(event, "unrelated"))).toBe(false);
+        expect(accept(frame({ ...event, seq: 43 }))).toBe(false);
+        expect(accept(frame({ ...event, data: { ...route, model: "other" } }))).toBe(false);
+      }
+    }, session);
+    expect(consumed).toBe(true);
+  });
+
   it("preserves valid MCP namespaces and bounds long or Unicode names without normalization collisions", () => {
     expect(dshMcpServerName("fixture")).toBe("fixture");
     const names = ["scienceevolve-orchestration-control", "分析工具", "a.b", "a?b", "a_b"].map(dshMcpServerName);

@@ -11,6 +11,7 @@ const TOKEN = "selected_account_opaque_test_secret";
 const BASIC = Buffer.from(`x-access-token:${TOKEN}`).toString("base64");
 const PUSH = ["push", "--porcelain", "origin", "refs/heads/main:refs/heads/main"];
 const FETCH = ["fetch", "--no-tags", "--no-write-fetch-head", "origin", "refs/heads/main:refs/openfars/sync/qa"];
+const GROUP_OBJECTS = ["fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", "refs/heads/groups/group-1"];
 const cwd = path.resolve("runner-qa", "repository");
 const commandPrefix = ["-c", "core.hooksPath=/dev/null",
   ...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : [])];
@@ -45,7 +46,7 @@ describe("project-bound Git transport", () => {
     await expect(runner.run({ cwd, args: PUSH, completeOutput: true })).rejects.toThrow("restricted to fixed read");
     expect(execFile).toHaveBeenCalledTimes(2);
   });
-  it.each([PUSH, FETCH])("authenticates the fixed %s operation without argv or persistent credentials", async (...args) => {
+  it.each([PUSH, FETCH, GROUP_OBJECTS])("authenticates the fixed %s operation without argv or persistent credentials", async (...args) => {
     reply(`${URL}\n`);
     reply("ok\n");
     const runner = new ExecFileGitCommandRunner({ credentialResolver: resolver });
@@ -166,6 +167,8 @@ describe("project-bound Git transport", () => {
   it("rejects alternate remotes and argument layouts before invoking Git", async () => {
     const runner = new ExecFileGitCommandRunner({ credentialResolver: resolver });
     await expect(runner.run({ cwd, args: ["push", "--porcelain", "other", "main"] }))
+      .rejects.toThrow("fixed origin operation");
+    await expect(runner.run({ cwd, args: [...GROUP_OBJECTS.slice(0, -1), "refs/heads/groups/g:refs/heads/main"] }))
       .rejects.toThrow("fixed origin operation");
     expect(execFile).not.toHaveBeenCalled();
     expect(resolver).not.toHaveBeenCalled();

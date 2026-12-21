@@ -42,6 +42,13 @@ type ContextInput = Pick<AgentRunRequest, "project" | "agent"> & Partial<Pick<Ag
 
 type JsonRecord = Record<string, unknown>;
 
+// Retain exactly the same scope-filtered runtime projection for inline delivery.
+// The host never forwards these raw records in adapter inputs or reopens editable paths.
+const runtimeFacts = new WeakMap<WorkflowContextSnapshot, JsonRecord>();
+export function workflowRuntimeFacts(snapshot?: WorkflowContextSnapshot) {
+  return snapshot && runtimeFacts.get(snapshot);
+}
+
 /** Refresh for every native turn, including retained-session management repairs. */
 export async function prepareWorkflowContext(request: ContextInput, inputs: InvocationInputs,
   authoritative?: AuthoritativeWorkflowFiles, options: { lookup?: ContextSummaryLookup } = {}): Promise<InvocationInputs> {
@@ -86,10 +93,16 @@ export async function prepareWorkflowContext(request: ContextInput, inputs: Invo
     ...(identity.scope === "group" ? { groupId: identity.groupId, groupRunId: identity.groupRunId } : {}),
     workflowRevision, stateRevision };
   const facts = published ?? projectFacts(state);
+  // Group nodes contain only a Gate id. Include the matching local definitions
+  // so a Leader can inspect the actual verifier without exposing other scopes.
+  const localGates = identity.scope === "group" && scoped
+    ? orchestration.gates?.filter(gate => gate.groupId === scoped.id &&
+      scoped.workflow.nodes.some(node => node.kind === "gate" && node.gateId === gate.id)) : undefined;
   const definition = identity.scope === "global"
     ? { ...metadata, workflow: orchestration }
     : { ...metadata, leaderAgentId: scoped?.leaderAgentId ?? legacyRun?.actingCoordinatorId ?? legacyRun?.leaderAgentId ?? request.agent,
         workflow: scoped ? { nodes: scoped.workflow.nodes, input: scoped.workflow.input, routes: scoped.workflow.routes,
+          ...(localGates?.length ? { gates: localGates } : {}),
           ...(scoped.workflow.loops ? { loops: scoped.workflow.loops } : {}) }
           : { nodes, input: { source: "input", edges: nodes.map(node => ({ target: node.nodeId, kind: "parallel" })) },
           routes: {} },
@@ -123,9 +136,11 @@ export async function prepareWorkflowContext(request: ContextInput, inputs: Invo
     definitionPath, currentStatePath, agentsPath,
     preview: preview(request, identity, nodes, agents, scoped?.workflow, metadata, configurationHash,
       { definitionPath, currentStatePath, agentsPath }) };
+  runtimeFacts.set(snapshot, currentState);
+  const candidates = routeCandidatesFor(request, identity);
   snapshot.compactPreview = [
     `Current Workflow scope: ${identity.scope}; Agent=${request.agent}; group=${identity.groupId ?? identity.groupRunId ?? "root"}; revision=${workflowRevision}; state=${stateRevision}.`,
-    `Legal route candidates (exact current IDs): ${JSON.stringify(routeCandidatesFor(request, identity))}.`,
+    `Legal route candidates (exact current IDs): ${JSON.stringify(candidates)}.${routeArgumentHint(candidates)}`,
     `Complete topology, current-state index and configuration remain available without pagination:\n${definitionPath}\n${currentStatePath}\n${agentsPath}`,
     "Read the relevant graph or Agent configuration through the context index. These references do not grant capabilities; the current task and actual tools/list determine this turn's authority."
   ].join("\n");
@@ -135,7 +150,7 @@ export async function prepareWorkflowContext(request: ContextInput, inputs: Invo
   sources.list("workflow.mcp-definitions", "Project MCP definitions", Object.entries(mcpDefinitions).map(([name, definition]) => ({ name, definition })));
   sources.list("workflow.installed-skills", "Installed Skill file references", Object.entries(installedSkills).map(([id, detail]) => ({ id, ...detail,
     ...(detail.path ? { path: path.join(directory, detail.path) } : {}) })));
-  sources.list("workflow.route-candidates", "Currently authorized route candidates", routeCandidatesFor(request, identity).map(id => ({ id })));
+  sources.list("workflow.route-candidates", "Currently authorized route candidates", candidates.map(id => ({ id })));
   sources.list("workflow.nodes", "Workflow nodes", nodes);
   sources.list("workflow.routes", "Workflow routes", Object.entries((definition.workflow as { routes?: unknown }).routes ?? {}).map(([nodeId, routes]) => ({ nodeId, routes })));
   sources.fields("workflow.state", "Current runtime records", currentState);
@@ -278,6 +293,12 @@ function childGroups(state: ProjectState, nodes: readonly NodeRef[]) {
   });
 }
 
+function routeArgumentHint(candidates: readonly string[]): string {
+  return candidates.length
+    ? " For route_to_agent, include an assignment when Main assigns work. Include a rationale for Worker and scoped collaboration routes."
+    : "";
+}
+
 function routeCandidatesFor(request: ContextInput, identity: WorkflowContextRequest): string[] {
   const control = request.control;
   return control?.collaboration && "routeCandidates" in control.collaboration
@@ -335,7 +356,7 @@ function preview(request: ContextInput, identity: WorkflowContextRequest, nodes:
     `Configuration revision: ${metadata.workflowRevision}; state revision: ${metadata.stateRevision}; configuration hash: ${configurationHash}.`,
     `Current Agent: ${request.agent}; role: ${identity.groupRunId && control?.collaboration?.role !== "scoped-main" ? "group Leader" : identity.scope === "global" ? "Main" : "group Leader"}; Workflow visibility: ${identity.scope}; group run: ${identity.groupRunId ?? request.executionContext?.groupRunId ?? "none"}. Global visibility and workflow editing do not grant global routing, skip or completion authority.`,
     `Decision source node: ${sourceNodeId}; purpose/wake reason: ${identity.purpose ?? (identity.scope === "global" && !identity.groupRunId ? state.pendingMainDecision?.reason : undefined) ?? "workflow management"}.`,
-    `Legal route candidates for this turn (exact node IDs): ${JSON.stringify(candidates)}. An empty list grants no routing target; planning/control tools have their own scope.`,
+    `Legal route candidates for this turn (exact node IDs): ${JSON.stringify(candidates)}. An empty list grants no routing target; planning/control tools have their own scope.${routeArgumentHint(candidates)}`,
     `Nodes (${nodes.length} total):\n${nodes.map(node => node.kind === "agent" ? `- ${node.nodeId} => Agent ${node.agentId}` : node.kind === "collaboration" ? `- ${node.nodeId} => Group ${node.groupId}` : `- ${node.nodeId} => Gate ${node.gateId}`).join("\n")}`,
     `Connections (${connections.length} total):\n${connections.join("\n") || "No fixed internal routes; use the current group planning contract."}`,
     groups?.length ? `Group interfaces and hierarchy:\n${groups.join("\n")}` : undefined,

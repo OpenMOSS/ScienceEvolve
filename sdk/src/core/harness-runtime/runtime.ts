@@ -11,6 +11,7 @@ import { isDeepStrictEqual } from "node:util";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DecisionContext, needsDecisionContext } from "../decision-context.js";
 import { prepareWorkflowContext } from "../workflow-context.js";
 import { publishAgentContextIndex } from "../agent-context-index.js";
 import type { AgentContextSource, AgentContextIndex } from "../agent-context-index.js";
@@ -121,6 +122,7 @@ import { stageInvocationSkills } from "./skill-staging.js";
 import { CodexAdapter } from "./adapters/codex-adapter.js";
 import { PiAdapter } from "./adapters/pi-adapter.js";
 import { DshAdapter } from "./adapters/dsh-adapter.js";
+import { AgyAdapter } from "./adapters/agy-adapter.js";
 import {
   agentEnvironment,
   natureFigureWorkspaceConfigPath,
@@ -317,6 +319,7 @@ function adapterVisibleRequest(
   delete adapterSafeRequest.onPendingMainAssistance;
   delete adapterSafeRequest.onMainAssistanceDeliveryFailed;
   delete adapterSafeRequest.onProjectStateRequest;
+  delete adapterSafeRequest.searchClaimStopped;
   delete adapterSafeRequest.onPendingControlResults;
   delete adapterSafeRequest.onPendingWorkflowAdjustments;
   delete adapterSafeRequest.onPrepareWorkflowAdjustmentInput;
@@ -416,7 +419,7 @@ function invocationAuthorityEnvironment(
   const sourceProtocol = "baseUrl" in route ? route.sourceProtocol : descriptor.nativeProtocol;
   const routedGateway = sourceGateway && "baseUrl" in route ? {
     ...sourceGateway,
-    url: sourceProtocol === "anthropic-messages"
+    url: sourceProtocol === "anthropic-messages" || sourceProtocol === "gemini"
       ? route.baseUrl.replace(/\/v1\/?$/, "")
       : route.baseUrl,
     apiKey: route.token,
@@ -450,6 +453,7 @@ function invocationAuthorityEnvironment(
   );
   const environment = buildInvocationEnvironment({ common, hostEnvironment });
   delete environment.HOME;
+  delete environment.USERPROFILE;
   delete environment.CODEX_HOME;
   delete environment.NATURE_FIGURE_CONFIG;
   delete environment.MPLBACKEND;
@@ -1164,7 +1168,7 @@ function validControlAction(action: Record<string, unknown>, tool: string): bool
   }
   if (tool === "coordinate_group_task") return boundedControlString(action.groupRunId, true) &&
     Number.isSafeInteger(action.coordinatorEpoch) && (action.coordinatorEpoch as number) >= 1 &&
-    boundedControlString(action.arrivalRequestId, true) && ["retry", "escalate", "skip", "close_worktree"].includes(String(action.operation)) &&
+    boundedControlString(action.arrivalRequestId, true) && ["retry", "wait", "escalate", "skip", "close_worktree"].includes(String(action.operation)) &&
     boundedControlString(action.rationale, true) &&
     (action.operation === "close_worktree"
       ? isPlainRecord(action.closing) && hasOnlyStringKeys(action.closing, new Set(["executionId", "ownershipEpoch", "paths"])) &&
@@ -1293,7 +1297,9 @@ function validControlCollaborationScope(
       (action.tasks as Array<{ taskId: string; assigneeAgentId?: string; dependencyTaskIds?: string[] }>).every((task) =>
         scope.memberNodeIds.includes(task.taskId) && !task.assigneeAgentId && !task.dependencyTaskIds?.length);
     if (tool === "coordinate_group_task") return action.groupRunId === scope.groupRunId && action.coordinatorEpoch === scope.coordinatorEpoch &&
-      scope.failedArrivalRequestIds.includes(String(action.arrivalRequestId)) && (scope.role === "scoped-main" ? ["retry", "skip"] : ["retry", "escalate", ...(scope.closingArrivalRequestIds?.includes(String(action.arrivalRequestId)) ? ["close_worktree"] : [])]).includes(String(action.operation)) &&
+      scope.failedArrivalRequestIds.includes(String(action.arrivalRequestId)) && (action.operation === "wait"
+        ? !!scope.recoveryOptions?.some(item => item.arrivalRequestId === action.arrivalRequestId && item.allowedOperations.includes("wait")) && !action.repairNodeId
+        : (scope.role === "scoped-main" ? ["retry", "skip"] : ["retry", "escalate", ...(scope.closingArrivalRequestIds?.includes(String(action.arrivalRequestId)) ? ["close_worktree"] : [])]).includes(String(action.operation))) &&
       (action.operation === "close_worktree" ? Boolean(action.closing && !action.repairNodeId) : action.closing === undefined);
     if (tool === "request_group_integration") return scope.role === "scoped-leader" && action.groupRunId === scope.groupRunId &&
       action.coordinatorEpoch === scope.coordinatorEpoch && typeof action.integrationOwnerAgentId === "string" && Boolean(action.integrationOwnerAgentId.trim());
@@ -1451,7 +1457,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
       key: "search-tree", label: "Project search tree", records: [{
         kind: "search-tree", name: request.project.searchTree.root.name,
         tool: "search_tree", query: { operation: "overview" },
-        instructions: "Read the current direction index, then only relevant nodes/subtrees/history. Candidate records are attributed claims; registration does not affect Workflow routing or completion."
+        instructions: "Look up additional evidence, omitted nodes and historical revisions. Use the live revision for mutations."
       }]
     }] } : request;
     return prepareWorkflowContext(contextRequest, { ...inputs, ...(request.contextBackgrounds ? { contextBackgrounds: request.contextBackgrounds } : {}),
@@ -1488,6 +1494,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
       new DshAdapter(adapterOptions),
       new PiAdapter(adapterOptions),
       new CodexAdapter(adapterOptions),
+      new AgyAdapter(adapterOptions),
       ...(options.additionalAdapters ?? [])
     ];
     this.registry = new HarnessRegistry(
@@ -1577,7 +1584,8 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
   createResidentTurnFrameSink(
     request: AgentRunRequest,
     eventScope?: string,
-    sourceProtocol?: AgentProtocol
+    sourceProtocol?: AgentProtocol,
+    observe?: (event: HarnessEvent) => void
   ): ResidentTurnFrameSink {
     const harnessId = request.project.agents[request.agent]?.harness;
     if (!harnessId) {
@@ -1609,6 +1617,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
       onActivity: request.onModelActivity,
       observeNativeUserInput: event => request.onNativeUserInput?.(event as unknown as Record<string, unknown>),
       publish: async (event) => {
+        observe?.(event);
         await request.onOfficialHarnessEvent?.(
           event as unknown as Record<string, unknown>
         );
@@ -2362,29 +2371,27 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
     if (request.handoffRewrite && (!preparedSession.resumed || !preparedSession.session.durable)) {
       throw new HarnessRuntimeError("SESSION_RESUME_FAILED", "交接简写需要原作者已确认的任务会话。", {}, { retryable: false });
     }
-    const compileInbox = (content: string) => compileWorkflowPrompt(promptRequest, inputs, policy, {
-      inlineInbox: content,
-      ...(preparedSession.replaced
-        ? {
-            recoveryNote: sessionRecoveryNote(
-              preparedSession.resumeFailure?.reason ??
-                "The previous native Session could not be resumed."
-            )
-          }
-        : {})
-    });
+    let delivery = needsDecisionContext(promptRequest)
+      ? await DecisionContext.prepare(promptRequest, inputs, policy, preparedSession.session, preparedSession.replaced)
+      : undefined;
+    let recoveryNote = preparedSession.replaced ? sessionRecoveryNote(
+      preparedSession.resumeFailure?.reason ?? "The previous native Session could not be resumed.") : undefined;
+    const compileInbox = (content: string, reserve = "") =>
+      delivery?.render({ inbox: content, recoveryNote, reserve }) ??
+        compileWorkflowPrompt(promptRequest, inputs, policy, { inlineInbox: content, recoveryNote });
     const contextWindow = agentContextWindow(config);
     let compiled = compileInbox(inlineInbox);
     const admitHandoff = async (prefix = "") => {
+      if (prefix && delivery) compiled = compileInbox(inlineInbox, prefix);
       if (!request.onOversizedHandoff || shortMainCorrection) return;
       const remaining = (prompt: string) => injectionTarget(contextWindow) -
         injectionBudget(prefix + prompt, contextWindow, policy.constraintPrompt).estimatedTokens;
       if (remaining(compiled) >= 0) return;
-      await request.onOversizedHandoff(content => remaining(compileInbox(content)));
+      await request.onOversizedHandoff(content => remaining(compileInbox(content, prefix)));
       const restaged = await prepareInvocationInputs(request, this.options.resolveProjectWorkspace);
       inputs = { ...inputs, inboxPath: restaged.inboxPath, inboxSha256: restaged.inboxSha256 };
       inlineInbox = await fs.readFile(inputs.inboxPath, "utf8");
-      compiled = compileInbox(inlineInbox);
+      compiled = compileInbox(inlineInbox, prefix);
       if (remaining(compiled) < 0) throw new HarnessRuntimeError("CONTEXT_INJECTION_LIMIT_EXCEEDED",
         "简写后的交接仍超出接收方输入预算，已停止交付。", {}, { source: "inputs", retryable: false });
     };
@@ -2606,6 +2613,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
       eventScope,
       onActivity: request.onModelActivity,
       publish: async (canonicalEvent) => {
+        delivery?.observe(canonicalEvent);
         await request.onOfficialHarnessEvent?.(
           canonicalEvent as unknown as Record<string, unknown>
         );
@@ -2648,7 +2656,8 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
             if (observedWorkflowSession) await request.onWorkflowAdjustmentInputReceived(event as unknown as Record<string, unknown>, structuredClone(observedWorkflowSession), workflowInputId);
             else pendingWorkflowInput = { event, inputId: workflowInputId };
           },
-          handoffRepairAttempted || shortMainCorrection ? undefined : prepareNativeInput
+          handoffRepairAttempted || shortMainCorrection ? undefined : prepareNativeInput,
+          () => delivery ? delivery.invalidate() : DecisionContext.invalidateSession(request, spec.session)
         );
         const failure = route.getFailure();
         if (failure) throw proxyFailureError(failure, harnessId);
@@ -2767,7 +2776,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
               : turnInactivityFailure
                 ? "the previous durable DSH turn exceeded its inactivity deadline. Continue the same task in the original Session."
                 : error instanceof Error ? error.message : "the previous native turn failed.";
-          const recoveryNote = [
+          recoveryNote = [
             retainSession ? "Continue the SAME task in the SAME native Session. Retain its conversation history and completed work." : undefined,
             sessionRecoveryNote(recoveryReason),
             contextFailure
@@ -2777,6 +2786,14 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
               ? `Already staged control actions are recorded at ${request.control.stagingPath}; inspect that record and do not repeat them.`
               : undefined
           ].filter((item): item is string => Boolean(item)).join("\n");
+          if (!repairHandoff) {
+            const retryRequest = retainSession ? request : { ...request, resumeThreadId: undefined };
+            delivery = needsDecisionContext(retryRequest)
+              ? await DecisionContext.prepare(retryRequest, inputs, policy, recovered.session, contextFailure || !retainSession)
+              : undefined;
+            compiled = delivery?.render({ inbox: inlineInbox, recoveryNote }) ??
+              compileWorkflowPrompt(retryRequest, inputs, policy, { inlineInbox, recoveryNote });
+          }
           spec = {
             ...spec,
             inputs,
@@ -2784,7 +2801,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
             durableSession: recovered.session.durable,
             prompt: oversized ? error.rewritePrompt : emptyHandoff
               ? "上一轮没有交回结果说明。请根据刚才的工具结果，简短说明已完成什么、还有什么待做。"
-              : compileWorkflowPrompt(request, inputs, policy, { inlineInbox, recoveryNote })
+              : compiled
           };
           observedWorkflowSession = retainSession ? recovered.session : undefined;
           pendingWorkflowInput = undefined;
@@ -2848,6 +2865,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
         await emitCanonicalTrace(canonicalEvent, onTrace);
       }
       pendingCanonicalTraces = [];
+      await delivery?.acknowledge(finalSession, [workflowSupplement, compiled].filter(Boolean).join("\n\n"), onTrace).catch(() => undefined);
       await this.contextIndexes.acknowledge(inputs.contextIndex, inputs.projectPath, request.agent, finalSession).catch(() => undefined);
       for (const index of inputs.additionalContextIndexes ?? []) await this.contextIndexes.acknowledge(index, inputs.projectPath, request.agent, finalSession).catch(() => undefined);
       for (const index of supplementaryIndexes) await this.contextIndexes.acknowledge(index, inputs.projectPath, request.agent, finalSession).catch(() => undefined);
@@ -2872,7 +2890,8 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
     onEvent: (event: HarnessEvent) => Promise<void>,
     onSessionStarted?: (session: SessionRef) => Promise<void>,
     onNativeUserInput?: (event: HarnessEvent) => Promise<void> | void,
-    prepareNativeInput?: (prompt: string) => Promise<string>
+    prepareNativeInput?: (prompt: string) => Promise<string>,
+    onContextCompacted?: () => void | Promise<void>
   ): Promise<AgentRunResult> {
     let adapterFailed = false;
     try {
@@ -2896,6 +2915,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
         ...(onSessionStarted ? { onSessionStarted } : {}),
         ...(onNativeUserInput ? { onNativeUserInput } : {}),
         prepareNativeInput: prepareBudgetedInput,
+        ...(onContextCompacted ? { onContextCompacted } : {}),
         signal,
         processHost,
         recoveryBudget: recoveryView,
@@ -3092,8 +3112,11 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
         if (message === "Protocol proxy forwarded request" && forwardedTools.length < 12) {
           forwardedTools.push({
             count: typeof data?.toolCount === "number" ? data.toolCount : -1,
-            forcedSentinel: typeof data?.requiredToolName === "string" &&
-              (data.requiredToolName === "scienceevolve_read_smoke_sentinel" || data.requiredToolName.endsWith("__scienceevolve_read_smoke_sentinel"))
+            forcedSentinel: typeof data?.requiredToolName === "string" && (
+              data.requiredToolName === "scienceevolve_read_smoke_sentinel" ||
+              data.requiredToolName.endsWith("__scienceevolve_read_smoke_sentinel") ||
+              data.requiredToolName.endsWith("_scienceevolve_read_smoke_sentinel")
+            )
           });
         }
       }, signal);

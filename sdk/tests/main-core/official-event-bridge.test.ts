@@ -29,9 +29,9 @@ const fixtureMappers = {
 } as const;
 
 const actualAdapters: HarnessAdapter[] = [
-  new CodexAdapter({ harnessExecutables: { codex: (process.platform === "win32" ? process.execPath : "/bin/true") } }),
-  new PiAdapter({ harnessExecutables: { pi: (process.platform === "win32" ? process.execPath : "/bin/true") } }),
-  new DshAdapter({ harnessExecutables: { dsh: (process.platform === "win32" ? process.execPath : "/bin/true") } })
+  new CodexAdapter({ harnessExecutables: { codex: process.execPath } }),
+  new PiAdapter({ harnessExecutables: { pi: process.execPath } }),
+  new DshAdapter({ harnessExecutables: { dsh: process.execPath } })
 ];
 
 const sessionInputs: InvocationInputs = {
@@ -102,6 +102,19 @@ async function officialFixtureEvents(harnessId: keyof typeof fixtureMappers): Pr
 }
 
 describe("OfficialEventBridge", () => {
+  it("reports native history compaction before filtering unmapped frames, never from tool text", async () => {
+    const onContextCompacted = vi.fn(), onEvent = vi.fn();
+    const bridge = new OfficialEventBridge({ descriptor: canonicalDescriptor, invocationId: "compaction",
+      mapEvent: () => [], onContextCompacted, onEvent });
+    await bridge.accept({ type: "tool_result", text: "thread/compacted", data: { type: "contextCompaction" } });
+    expect(onContextCompacted).not.toHaveBeenCalled();
+    for (const frame of [{ method: "thread/compacted" }, { type: "auto_compaction_end" },
+      { method: "item/completed", params: { item: { type: "contextCompaction" } } },
+      { method: "session.event", params: { event: { type: "context/compacted" } } }]) await bridge.accept(frame);
+    expect(onContextCompacted).toHaveBeenCalledTimes(4);
+    expect(onEvent).not.toHaveBeenCalled();
+  });
+
   it("persists only provided visible summaries and body-free activity through the trace sink", async () => {
     const onTrace = vi.fn();
     const summary = validateCanonicalHarnessEvent(canonicalEvent({ kind: "reasoning.summary", phase: "completed", message: "Check the evidence." }), canonicalDescriptor);
@@ -288,7 +301,7 @@ describe("OfficialEventBridge", () => {
     const handoffs: string[] = [];
     const bridge = new OfficialEventBridge({
       descriptor: canonicalDescriptor, invocationId: "inv_codex_resident",
-      mapEvent: new CodexAdapter({ harnessExecutables: { codex: (process.platform === "win32" ? process.execPath : "/bin/true") } }).resident.createOfficialEventMapper(),
+      mapEvent: new CodexAdapter({ harnessExecutables: { codex: process.execPath } }).resident.createOfficialEventMapper(),
       onEvent: event => { events.push(event); },
       onFullAssistantMessage: message => { handoffs.push(message); }
     });
@@ -323,6 +336,7 @@ describe("OfficialEventBridge", () => {
       onNativeUserInput: event => { privateInputs.push(event); } });
     await bridge.accept(frame);
     expect(events).toMatchObject([{ kind: "tool.completed", tool: { truncated: true } }]);
+    expect(events[0].tool?.outputEstimate).toBeGreaterThan(Buffer.byteLength(content[0].text));
     expect(JSON.stringify(events)).not.toContain("完整问题");
     expect(privateInputs).toMatchObject([{ eventId: events[0].eventId, kind: "tool.completed", tool: { truncated: false, outputPreview: notice } }]);
   });
@@ -366,7 +380,7 @@ describe("OfficialEventBridge", () => {
     const events: HarnessEvent[] = [];
     const bridge = new OfficialEventBridge({
       descriptor: canonicalDescriptor, invocationId: "inv_codex_resident_mcp",
-      mapEvent: new CodexAdapter({ harnessExecutables: { codex: (process.platform === "win32" ? process.execPath : "/bin/true") } }).resident.createOfficialEventMapper(),
+      mapEvent: new CodexAdapter({ harnessExecutables: { codex: process.execPath } }).resident.createOfficialEventMapper(),
       onEvent: event => { events.push(event); }
     });
     await bridge.accept({ method: "item/completed", params: { threadId: "thread", turnId: "turn",

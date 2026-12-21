@@ -430,7 +430,7 @@ export interface ScopedRecoveryCandidate {
     managerGroupRunId: string; managerInvocationId: string; callId: string; globalMain: boolean }>;
   ownershipEpoch: number;
   originGroupRunId: string;
-  pendingOperation?: "retry" | "skip" | "close_worktree";
+  pendingOperation?: "retry" | "wait" | "skip" | "close_worktree";
   /** Latest actual closing return or recovery application failure, for
    * scheduling only. It neither grants authority nor resets any budgets. */
   coordinationRevision?: number;
@@ -644,8 +644,8 @@ export interface ScopedManagementFailureRecord {
 }
 
 export interface ScopedGroupIssue {
-  id: string; groupRunId: string; kind: "plan" | "route" | "final" | "initialization" | "mechanism" | "terminal-push" | "worktree-closing"; sequence: number;
-  arrivalRequestId: string; reason: string; operationId?: string; finalOwnershipEpoch?: number;
+  id: string; groupRunId: string; kind: "plan" | "route" | "final" | "initialization" | "mechanism" | "terminal-push" | "worktree-closing" | "gate-review"; sequence: number;
+  arrivalRequestId: string; reason: string; operationId?: string; finalOwnershipEpoch?: number; retryAt?: string;
   executionId?: string; ownershipEpoch?: number;
   /** Exact unfinished operations retained by a stopped, unreported owner. */
   interruptedOperationIds?: string[];

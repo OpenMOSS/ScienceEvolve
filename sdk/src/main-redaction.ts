@@ -1,4 +1,5 @@
 import { isSensitiveCredentialKey, redactTrace } from "./core/utils.js";
+import { SearchTreeRequestError } from "./core/search-tree.js";
 
 /** Host-owned secrets supplement main's format-based redaction, including opaque test/provider keys. */
 export function mainRedactor() {
@@ -25,6 +26,8 @@ export function mainRedactor() {
     return visit(value) as T;
   }
   function error(value: unknown) {
+    // Preserve the distinction between an authorization failure and an optimistic write conflict.
+    if (value instanceof SearchTreeRequestError) return new SearchTreeRequestError(value.status, clean(value.message));
     const safe = new Error(clean(value instanceof Error ? value.message : String(value)));
     safe.name = value instanceof Error ? value.name : "Error";
     return safe;

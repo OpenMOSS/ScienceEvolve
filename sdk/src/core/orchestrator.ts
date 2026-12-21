@@ -1,6 +1,6 @@
 import { usesCollaborationScheduler } from "./types.js";
-import { projectListSummary, type ProjectListItem } from "./project-list-summary.js";
-import { SearchTreeStore, searchTreeRequestSchema } from "./search-tree.js";
+import { projectListSummary, publicProjectInterruption, type ProjectListItem } from "./project-list-summary.js";
+import { SearchTreeRequestError, SearchTreeStore, searchTreeRequestSchema } from "./search-tree.js";
 import { summarizeFailureAttempts } from "./internal/shared/failure-attempt-history.js";
 import type { ProjectAgentQueueSource } from "./agent-queue-view.js";
 import { checkpointWorkflowRecovery, finishWorkflowRecovery, hasUserWorkflowPause } from "./workflow-recovery.js";
@@ -437,7 +437,7 @@ export class Orchestrator {
       if (liveState.orchestration.gates?.length) project.workflowGates = await this.collaborationRuntime?.workflowGateRuns?.(state.id);
     }
     project.agents = publicAgentConfigs(project.agents);
-    return Object.assign(project, this.projectProgress(liveState));
+    return publicProjectInterruption(Object.assign(project, this.projectProgress(liveState)));
   }
 
   private async projectSummary(state: ProjectState, includeArchived: boolean, signal?: AbortSignal): Promise<ProjectListItem | undefined> {
@@ -675,11 +675,14 @@ export class Orchestrator {
 
   async searchTree(projectId: string, value: unknown): Promise<unknown> {
     const runtime = await this.requireRuntime(projectId);
-    if (!runtime.state.searchTree) throw new Error("Search tree is not enabled for this project");
+    if (!runtime.state.searchTree) throw new SearchTreeRequestError(409, "Search tree is not enabled for this project");
     const request = searchTreeRequestSchema.parse(value);
     const result = await new SearchTreeStore(projectId, this.storage.projectDir(projectId), runtime.state.git?.enabled === true)
-      .request({ kind: "user" }, request);
-    if (request.operation === "put" || request.operation === "delete") await this.emit(runtime, {
+      .request({ kind: "user" }, request, {
+        agents: Object.keys(runtime.state.agents),
+        stopped: async claim => await this.collaborationRuntime?.searchClaimStopped?.(projectId, claim) ?? false
+      });
+    if ("requestId" in request) await this.emit(runtime, {
       type: "search_tree.updated", message: "User explicitly updated search tree metadata", data: { requestId: request.requestId }
     });
     return result;
@@ -1204,7 +1207,8 @@ export class Orchestrator {
 
   async respondToUserIntervention(
     projectId: string,
-    message: string
+    message: string,
+    expectedInterventionId?: string
   ): Promise<ProjectView> {
     const runtime = await this.requireRuntime(projectId);
     const response = message.trim();
@@ -1216,7 +1220,8 @@ export class Orchestrator {
       );
     }
     await respond.call(this.collaborationRuntime, runtime.state, {
-      message: response
+      message: response,
+      ...(expectedInterventionId ? { expectedInterventionId } : {})
     });
     return await this.projectView(runtime.state);
   }

@@ -17,7 +17,7 @@ import { AUTHORITATIVE_WORKFLOW_REFERENCES, CONTROL_BRIDGE_PROGRESS_PROTOCOL, ty
 import type { RuntimeMcpToolDefinition } from "./harness-runtime/contracts.js";
 import { containsCredentialMaterial, redactTrace, safeGitArtifactRelativePath, safeProjectRelativePath } from "./utils.js";
 import { sameControlActionRequest } from "./control-action-identity.js";
-import { controlResultDisplayText } from "./control-result-receipts.js";
+import { controlResultDisplayText, controlResultMarker } from "./control-result-receipts.js";
 import { agentGitResultSummary } from "./agent-git-result.js";
 import { PROJECT_STATE_TOOL_NAMES, projectStateTools, projectStateToolRequest } from "./project-state-mcp.js";
 import { parseGitInspectionRequest } from "./collaboration-git/inspection.js";
@@ -51,6 +51,7 @@ export type CapabilityContext = {
   allowAgentOrchestrationReconfiguration?: boolean;
   allowWorkflowReconfiguration?: boolean;
   allowAgentGitActions?: boolean;
+  allowArtifactPublication?: boolean;
   terminalPushObservation?: TerminalPushObservationScope;
   terminalPushCoordination?: TerminalPushCoordinationScope;
   worktreeClosing?: import("./types.js").WorktreeClosingScope;
@@ -224,7 +225,7 @@ function assertCollaborationScope(value: unknown): asserts value is Collaboratio
       for (const option of scope.recoveryOptions) {
         if (!option || !(scope.failedArrivalRequestIds as string[]).includes(option.arrivalRequestId) ||
           !Array.isArray(option.allowedOperations) || new Set(option.allowedOperations).size !== option.allowedOperations.length ||
-          option.allowedOperations.some((operation: unknown) => typeof operation !== "string" || !(scope.role === "scoped-main" ? ["retry", "skip"] : ["retry", "escalate", "close_worktree"]).includes(operation) ||
+          option.allowedOperations.some((operation: unknown) => typeof operation !== "string" || !(scope.role === "scoped-main" ? ["retry", "wait", "skip"] : ["retry", "wait", "escalate", "close_worktree"]).includes(operation) ||
             operation === "close_worktree" && !(scope.closingArrivalRequestIds as string[] | undefined)?.includes(option.arrivalRequestId)) ||
           !Array.isArray(option.repairNodeIds) || option.repairNodeIds.some((id: unknown) => typeof id !== "string" || !id || id.length > 256) ||
           !option.blockedOperations || typeof option.blockedOperations !== "object" || Array.isArray(option.blockedOperations) ||
@@ -266,13 +267,27 @@ function pathIsWithin(candidate: string, root: string): boolean {
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
 }
 
+function artifactRelativePath(context: CapabilityContext, value: unknown, root: string): string {
+  let supplied = text(value, "path", MAX_PATH);
+  // A shell may print the configured workspace or its canonical path. Persist
+  // only the relative file name, under the same policy as a relative request.
+  if (path.isAbsolute(supplied)) {
+    const base = [path.resolve(context.workspacePath), root].find(dir => pathIsWithin(supplied, dir));
+    if (!base || supplied.replaceAll("\\", "/").split("/").includes("..") || (path.sep === "/" && supplied.includes("\\")))
+      throw new Error("Use a file inside your current workspace, for example results/report.md");
+    supplied = path.relative(base, supplied);
+  }
+  return relativeWorkspacePath(supplied);
+}
+
 async function verifyArtifact(context: CapabilityContext, value: unknown): Promise<string> {
-  const relative = relativeWorkspacePath(value);
   const root = await fs.realpath(context.workspacePath);
+  const relative = artifactRelativePath(context, value, root);
   const candidate = path.resolve(root, relative);
   if (!pathIsWithin(candidate, root)) throw new Error("artifact path escapes the project workspace");
   const real = await fs.realpath(candidate);
   if (!pathIsWithin(real, root)) throw new Error("artifact path resolves outside the project workspace");
+  safeGitArtifactRelativePath(path.relative(root, real));
   const stat = await fs.stat(real);
   if (!stat.isFile()) throw new Error("artifact must be a regular file");
   if (stat.size > 50 * 1024 * 1024) throw new Error("artifact exceeds the 50 MiB limit");
@@ -317,6 +332,7 @@ function capabilityFromEnvironment(): CapabilityContext {
       typeof context.allowWorkflowReconfiguration !== "boolean") ||
     (context.allowAgentGitActions !== undefined &&
       typeof context.allowAgentGitActions !== "boolean") ||
+    (context.allowArtifactPublication !== undefined && typeof context.allowArtifactPublication !== "boolean") ||
     (context.canonicalFinalIntegration !== undefined &&
       typeof context.canonicalFinalIntegration !== "boolean") ||
     (context.allowAgentOrchestrationReconfiguration === true &&
@@ -357,11 +373,15 @@ function capabilityFromEnvironment(): CapabilityContext {
 
 export function toolsFor(context: CapabilityContext): RuntimeMcpToolDefinition[] {
   const currentMain = context.agent === "main" && context.kind === "main";
+  // Main can also hold a group Leader lease. Mirror the scope resolved by
+  // projectStateAuthority here, and re-check it on the server for every write.
+  const globalMain = currentMain && (!context.collaboration || context.collaboration.role === "scoped-main");
+  const treeTools = context.searchTree ? searchTreeTools(globalMain) : [];
   const userTools = context.mainConversation ? [replyToUserTool()] : [];
-  if (context.mainConversation === "turn") return [...userTools, ...(mainCanReconfigure(context) ? [applyWorkflowTool(true)] : []), ...(context.searchTree ? searchTreeTools() : []),
+  if (context.mainConversation === "turn") return [...userTools, ...(mainCanReconfigure(context) ? [applyWorkflowTool(true)] : []), ...treeTools,
     ...(context.projectState ? projectStateTools(currentMain && context.projectStateReconciliation !== false, false, currentMain) : [])];
   if (context.mainAssistance === "reply") return [...mainAssistanceTools(), ...userTools];
-  return [...userTools, ...(context.mainAssistance ? mainAssistanceTools() : []), ...(context.workflowGate ? workflowGateTools() : []), ...(context.searchTree ? searchTreeTools() : []), ...(context.nativeBackgroundJobs && context.projectState ? [nativeBackgroundJobTool()] : []), ...controlToolsFor(context), ...(context.projectState ? projectStateTools(currentMain && context.projectStateReconciliation !== false,
+  return [...userTools, ...(context.mainAssistance ? mainAssistanceTools() : []), ...(context.workflowGate ? workflowGateTools() : []), ...treeTools, ...(context.nativeBackgroundJobs && context.projectState ? [nativeBackgroundJobTool()] : []), ...controlToolsFor(context), ...(context.projectState ? projectStateTools(currentMain && context.projectStateReconciliation !== false,
     context.collaboration?.role === "scoped-leader", currentMain) : [])];
 }
 
@@ -370,12 +390,14 @@ function mainCanReconfigure(context: CapabilityContext): boolean {
     (context.allowAgentOrchestrationReconfiguration === true || context.allowWorkflowReconfiguration === true));
 }
 
+const workflowRouteCheck = " Before submitting a route change, re-read the saved orchestration.routes and trace every intended edge, including the outgoing edge of each moved node. Decision plans do not change routing. Report the actual applied graph after checking its revision.";
+
 function applyWorkflowTool(conversation: boolean): RuntimeMcpToolDefinition {
   return {
     name: "apply_workflow",
-    description: conversation
+    description: (conversation
       ? "Submit this conversation's edited workflow proposal using the logical path workflow.json. Preserve its base version. Check the returned status before telling the user whether it was applied or is waiting for an active task."
-      : "Commit the edited workflow.json snapshot as this Main invocation's sole terminal action. Preserve the original draft and its baseHash/baseVersion; read .scienceevolve/workflow-current.json and explicitly reconcile a stale or unversioned draft before resubmitting. The current reference is read-only and is not the submission path. The server validates the orchestration and explicitly editable Agent fields; locked runtime values remain server-owned. A fresh Main turn then starts under the committed configuration.",
+      : "Commit the edited workflow.json snapshot as this Main invocation's sole terminal action. Preserve the original draft and its baseHash/baseVersion; read .scienceevolve/workflow-current.json and explicitly reconcile a stale or unversioned draft before resubmitting. The current reference is read-only and is not the submission path. The server validates the orchestration and explicitly editable Agent fields; locked runtime values remain server-owned. A fresh Main turn then starts under the committed configuration.") + workflowRouteCheck,
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -399,6 +421,32 @@ function nativeBackgroundJobTool(): RuntimeMcpToolDefinition {
       operation: { enum: ["register", "status", "pause", "resume", "stop"] }, jobId: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$" },
       pid: { type: "integer", minimum: 2 }, reason: { type: "string", maxLength: 2000 }
     } } };
+}
+
+// Codex retains discovered tool definitions in the conversation across workflow nodes.
+// Per-turn targets and required routing details are checked by tools/call.
+function routeToAgentTool(): RuntimeMcpToolDefinition {
+  return {
+    name: "route_to_agent",
+    description: "Choose the next configured route. A later explicit route updates a pending choice; already started work remains recorded and must be stopped explicitly if necessary.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["callId", "target"],
+      properties: {
+        callId: CALL_ID_SCHEMA,
+        target: { type: "string" },
+        assignment: {
+          type: "string",
+          maxLength: MAX_TEXT,
+          description: "Bounded role-specific scope only. Reference the canonical User requirement for datasets, dependencies, numeric facts, filenames, sizes, and output constraints; never restate or alter them here."
+        },
+        rationale: { type: "string" },
+        context: { type: "string" },
+        successCriteria: { type: "array", items: { type: "string" } }
+      }
+    }
+  };
 }
 
 function controlToolsFor(context: CapabilityContext): RuntimeMcpToolDefinition[] {
@@ -432,14 +480,10 @@ function controlToolsFor(context: CapabilityContext): RuntimeMcpToolDefinition[]
   if (context.allowAgentGitActions === true) {
     tools.push(...agentGitTools());
   }
-  if (canRoute) tools.push({
-    name: "route_to_agent",
-    description: "Choose the next configured route. A later explicit route updates a pending choice; already started work remains recorded and must be stopped explicitly if necessary.",
-    inputSchema: { type: "object", additionalProperties: false, required: ["callId", "target", ...(context.kind === "main" && !(context.tasklessRouteTargets?.length) ? ["assignment"] : context.kind === "worker" ? ["rationale"] : [])], properties: { callId: CALL_ID_SCHEMA, target: { type: "string", enum: routeCandidates }, assignment: { type: "string", maxLength: 20_000, description: "Bounded role-specific scope only. Reference the canonical User requirement for datasets, dependencies, numeric facts, filenames, sizes, and output constraints; never restate or alter them here." }, rationale: { type: "string" }, context: { type: "string" }, successCriteria: { type: "array", items: { type: "string" } } } }
-  });
-  tools.push({
+  if (canRoute) tools.push(routeToAgentTool());
+  if (context.allowArtifactPublication !== false) tools.push({
     name: "publish_artifact",
-    description: "Register a formal deliverable file, never internal Agent memory. Git artifacts must exist in the accepted PR commit. When correcting your own pending standalone Git publication, use replacesPath to explicitly replace that old path; the system does not choose a replacement for you.",
+    description: "Register a formal deliverable file using a path relative to your current workspace, such as results/report.md. Confirm the file exists there first. A copy in /outputs alone cannot be registered here. Do not use absolute paths, ../ or workspace prefixes. Never publish internal Agent memory. Git artifacts must exist in the accepted PR commit. When correcting your own pending standalone Git publication, use replacesPath to explicitly replace that old path; the system does not choose a replacement for you.",
     inputSchema: { type: "object", additionalProperties: false, required: ["callId", "path", "title", "kind", "description"], properties: { callId: CALL_ID_SCHEMA, path: { type: "string" }, title: { type: "string" }, kind: { type: "string" }, description: { type: "string" },
       ...(context.kind === "worker" && context.allowAgentGitActions && !context.collaboration && !context.scopedAgentRouting
         ? { replacesPath: { type: "string", description: "Exact pending path from this execution to replace. Does not remove a published artifact or another Agent's intent." } } : {}) } }
@@ -447,7 +491,7 @@ function controlToolsFor(context: CapabilityContext): RuntimeMcpToolDefinition[]
   if (context.kind === "main" || canComplete) tools.push({
     name: "select_display",
     description: context.kind === "main"
-      ? "Select one or more already readable project artifacts for display before the terminal action."
+      ? "Select one or more already readable project artifacts for display before the terminal action. Use the exact published artifact identity for every item. A file in /outputs alone is insufficient."
       : "Select published project artifacts for the automatic termination result before completing the project.",
     inputSchema: { type: "object", additionalProperties: false, required: ["callId", "primary"], properties: { callId: CALL_ID_SCHEMA, primary: DISPLAY_ITEM_SCHEMA, items: { type: "array", items: DISPLAY_ITEM_SCHEMA } } }
   });
@@ -601,7 +645,8 @@ export function visibleToolNamesForPrompt(
 }
 
 function recoveryOperations(scope: Extract<CollaborationControlScope, { role: "scoped-leader" | "scoped-main" }>, arrivalRequestId: string, useHints = true): string[] {
-  if (useHints && scope.recoveryOptions) return scope.recoveryOptions.find(option => option.arrivalRequestId === arrivalRequestId)?.allowedOperations ?? [];
+  const option = scope.recoveryOptions?.find(option => option.arrivalRequestId === arrivalRequestId);
+  if ((useHints && scope.recoveryOptions) || option?.allowedOperations.includes("wait")) return option?.allowedOperations ?? [];
   return scope.role === "scoped-main" ? ["retry", "skip"] : ["retry", "escalate",
     ...(scope.closingArrivalRequestIds?.includes(arrivalRequestId) ? ["close_worktree"] : [])];
 }
@@ -618,17 +663,15 @@ function collaborationToolsFor(scope: CollaborationControlScope, allowUserInterv
         properties: { callId: CALL_ID_SCHEMA, ...identity, tasks: { type: "array", minItems: 1,
           items: { type: "object", additionalProperties: false, required: ["taskId", "assignment"],
             properties: { taskId: { type: "string", enum: scope.memberNodeIds }, assignment: { type: "string", minLength: 1, maxLength: MAX_TEXT } } } } } } }];
-    if (scope.routeCandidates.length) tools.push({ name: "route_to_agent", description: "Select only the current arrival's local weak successor, including this group's Finish. This does not complete the project.",
-      inputSchema: { type: "object", additionalProperties: false, required: ["callId", "target", "rationale"],
-        properties: { callId: CALL_ID_SCHEMA, target: { type: "string", enum: scope.routeCandidates }, rationale: { type: "string", maxLength: MAX_TEXT },
-          assignment: { type: "string", maxLength: MAX_TEXT } } } });
-    if (isMain && scope.allowReconfiguration) tools.push({ name: "apply_workflow", description: "Apply Main's formal global workflow.json proposal, including during group management. Whether to adjust is Main's decision. Runtime and active execution fields remain locked. Preserve the original draft and baseHash/baseVersion; read the read-only .scienceevolve/workflow-current.json reference and explicitly reconcile a stale or unversioned draft before resubmitting. Submit only the bound workflow.json proposal.",
+    if (scope.routeCandidates.length) tools.push(routeToAgentTool());
+    if (isMain && scope.allowReconfiguration) tools.push({ name: "apply_workflow", description: "Apply Main's formal global workflow.json proposal, including during group management. Whether to adjust is Main's decision. Runtime and active execution fields remain locked. Preserve the original draft and baseHash/baseVersion; read the read-only .scienceevolve/workflow-current.json reference and explicitly reconcile a stale or unversioned draft before resubmitting. Submit only the bound workflow.json proposal." + workflowRouteCheck,
       inputSchema: { type: "object", additionalProperties: false, required: ["callId", "path", "rationale"],
         properties: { callId: CALL_ID_SCHEMA, path: { type: "string", const: "workflow.json" }, rationale: { type: "string", maxLength: MAX_TEXT } } } });
     if (actionableIds.length) tools.push({ name: "coordinate_group_task", description: (scope.role === "scoped-main"
       ? "Resolve an exact retained failure assigned to Main through scoped escalation or the formal direct key-state entry: retry its retained branch/session or approve skipping a failed Worker, including its mechanism issue, after native Stop and settlement of its original Git operations. Skip excludes its report from successful evidence; it preserves PR/Git history and requires an explicit local continuation. It cannot skip a group/final-integration incident or discard unknown Git outcomes. This global Main authority is distinct from a local Leader role."
       : "Retry a stopped failed direct-group task using its retained branch/session, or escalate to the parent manager. Leaders cannot skip tasks." +
         (scope.closingArrivalRequestIds?.length ? " For an explicitly identified closing arrival, close_worktree separately authorizes only its original owner/epoch and selected identified files; ordinary retry grants no closing writes." : "")) +
+        (operations.includes("wait") ? " For Gate reviews only, retry sends your revised strategy to the selected node once. Choose wait for an external dependency to defer that single attempt for 15 minutes. State what must change in rationale. Neither action changes the Gate verdict." : "") +
         (scope.recoveryOptions ? ` Current per-arrival choices: ${JSON.stringify(scope.recoveryOptions)}. Choose only that arrival's allowedOperations. Resolve blockedOperations prerequisites through the responsible original Agent. After recording decisions, finish_task and end this management turn so they can take effect.` : ""),
       inputSchema: { type: "object", additionalProperties: false,
         required: ["callId", "groupRunId", "coordinatorEpoch", "arrivalRequestId", "operation", "rationale"],
@@ -856,6 +899,8 @@ function collaborationAction(
   if (!scope) throw new Error("collaboration control scope is missing");
   if (scope.role === "scoped-leader" || scope.role === "scoped-main") {
     if (name === "route_to_agent") {
+      const unsupported = ["context", "successCriteria"].find(field => Object.hasOwn(args, field));
+      if (unsupported) throw new Error(`route_to_agent has an unexpected argument: ${unsupported}`);
       const target = text(args.target, "target", 256);
       if ((!scope.sourceArrivalRequestId && !scope.sourceOuterNodeRunId) || !scope.routeCandidates.includes(target)) throw new Error("route is outside the current scoped graph node");
       return { tool: name, target, rationale: text(args.rationale, "rationale"),
@@ -896,7 +941,7 @@ function collaborationAction(
           new Set(value.paths).size !== value.paths.length) throw new Error("Explicit closing requires an exact nonempty file manifest");
         closing = { executionId: text(value.executionId, "closing.executionId", 256), ownershipEpoch: positiveInteger(value.ownershipEpoch, "closing.ownershipEpoch"), paths: value.paths as string[] };
       } else if (args.closing !== undefined) throw new Error("Ordinary coordination cannot carry closing permissions");
-      return { tool: name, ...identity, arrivalRequestId, operation: args.operation as "retry" | "escalate" | "skip" | "close_worktree", rationale: text(args.rationale, "rationale"),
+      return { tool: name, ...identity, arrivalRequestId, operation: args.operation as "retry" | "wait" | "escalate" | "skip" | "close_worktree", rationale: text(args.rationale, "rationale"),
         ...(closing ? { closing } : {}),
         ...(args.repairNodeId === undefined ? {} : { repairNodeId: text(args.repairNodeId, "repairNodeId", 256) }) };
     }
@@ -1145,6 +1190,56 @@ function rpcToolError(
   });
 }
 
+function allowToolSummaryInUnionBranches(
+  schema: Record<string, unknown>,
+  insideUnion = false
+): Record<string, unknown> {
+  let changed = false;
+  let next: Record<string, unknown> = schema;
+  for (const key of ["anyOf", "oneOf"] as const) {
+    const branches = schema[key];
+    if (!Array.isArray(branches)) continue;
+    let branchChanged = false;
+    const mapped = branches.map((branch) => {
+      if (!branch || typeof branch !== "object" || Array.isArray(branch)) return branch;
+      const updated = allowToolSummaryInUnionBranches(branch as Record<string, unknown>, true);
+      if (updated !== branch) branchChanged = true;
+      return updated;
+    });
+    if (branchChanged) {
+      if (!changed) { next = { ...schema }; changed = true; }
+      next[key] = mapped;
+    }
+  }
+  if (
+    insideUnion &&
+    next.additionalProperties === false &&
+    next.properties &&
+    typeof next.properties === "object" &&
+    !Array.isArray(next.properties) &&
+    !("toolSummary" in next.properties)
+  ) {
+    if (!changed) { next = { ...next }; changed = true; }
+    next.properties = {
+      ...(next.properties as Record<string, unknown>),
+      toolSummary: { type: "string" }
+    };
+  }
+  return next;
+}
+
+export function adaptControlToolsForHost(
+  tools: readonly RuntimeMcpToolDefinition[],
+  env: NodeJS.ProcessEnv = process.env
+): RuntimeMcpToolDefinition[] {
+  if (env.SCIENCEEVOLVE_MCP_ALLOW_TOOL_SUMMARY !== "1") return [...tools];
+  return tools.map((tool) => {
+    if (!tool.inputSchema || typeof tool.inputSchema !== "object") return tool;
+    const adapted = allowToolSummaryInUnionBranches(tool.inputSchema);
+    return adapted === tool.inputSchema ? tool : { ...tool, inputSchema: adapted };
+  });
+}
+
 async function handle(request: JsonRpcRequest, context: CapabilityContext): Promise<void> {
   if (request.id === undefined || !request.method) return;
   if (request.method === "initialize") {
@@ -1152,7 +1247,7 @@ async function handle(request: JsonRpcRequest, context: CapabilityContext): Prom
     return;
   }
   if (request.method === "tools/list") {
-    rpcResult(request.id, { tools: toolsFor(context) });
+    rpcResult(request.id, { tools: adaptControlToolsForHost(toolsFor(context)) });
     return;
   }
   if (request.method !== "tools/call") {
@@ -1307,6 +1402,9 @@ async function handle(request: JsonRpcRequest, context: CapabilityContext): Prom
       if (context.kind === "worker" && !rationale) throw new Error("Worker route_to_agent requires a non-empty rationale");
       action = { tool: "route_to_agent", target, ...(assignment === undefined ? {} : { assignment }), ...(rationale === undefined ? {} : { rationale }), ...(args.context === undefined ? {} : { context: text(args.context, "context") }), ...(Array.isArray(args.successCriteria) ? { successCriteria: args.successCriteria.map((value) => text(value, "successCriteria")) } : {}) };
     } else if (name === "publish_artifact") {
+      if (context.allowArtifactPublication === false) {
+        throw new Error("Artifact publication requires a member execution with a merged-file source. Main may select an already published artifact for display.");
+      }
       if (args.replacesPath !== undefined && (context.kind !== "worker" || !context.allowAgentGitActions || context.collaboration || context.scopedAgentRouting)) {
         throw new Error("replacesPath is only available for your pending standalone Git publications");
       }
@@ -1314,10 +1412,11 @@ async function handle(request: JsonRpcRequest, context: CapabilityContext): Prom
         ...(args.replacesPath === undefined ? {} : { replacesPath: safeProjectRelativePath(text(args.replacesPath, "replacesPath", MAX_PATH)) }) };
     } else if (name === "select_display") {
       if (context.kind !== "main" && !canComplete) throw new Error("select_display is not allowed in this context");
+      const root = await fs.realpath(context.workspacePath);
       const parseItem = (value: unknown): DisplayItem => {
         if (!value || typeof value !== "object") throw new Error("display item is invalid");
         const item = value as Record<string, unknown>;
-        return { agent: text(item.agent, "display.agent", 128), path: relativeWorkspacePath(item.path), title: text(item.title, "display.title", 200) };
+        return { agent: text(item.agent, "display.agent", 128), path: artifactRelativePath(context, item.path, root), title: text(item.title, "display.title", 200) };
       };
       const items = Array.isArray(args.items) ? args.items.map(parseItem) : [];
       action = { tool: "select_display", primary: parseItem(args.primary), items };
@@ -1363,18 +1462,30 @@ async function handle(request: JsonRpcRequest, context: CapabilityContext): Prom
     if (context.terminalPushCoordination) staged.reminders = [...(staged.reminders ?? []),
       "The original receipt incident remains recorded. Decide whether your next action addresses it, requests assistance or continues other authorized work."];
     const gitResult = agentGitResultSummary(action.tool, staged.result);
+    // Some native clients forward only structuredContent to the model. Keep
+    // handoff timing and receipt identity visible there as well as in text.
+    const marker = staged.receiptId ? { receipt: controlResultMarker(staged.receiptId) } : {};
+    const routeReceipt = action.tool === "route_to_agent" ? {
+      ...STAGED_ACTION_RECEIPT, ...marker, target: action.target,
+      nextAction: "Route accepted. Commit happens after you return this turn. Call finish_task only if required and still missing. Return your final handoff after any remaining work. Do not wait for downstream execution or repeat this choice."
+    } : undefined;
+    const finishHint = action.tool === "finish_task" ? (staged.result === undefined
+      ? "Completion staged. Persistence is unconfirmed. Return your final handoff after any remaining required actions so this turn can commit."
+      : "Completion receipt saved. Do not repeat finish_task. Return your final handoff after any remaining required actions. There is no need to resubmit an accepted route or wait for it to start.") : undefined;
     await reply({ content: [
-      ...(action.tool === "route_to_agent" ? [{ type: "text", text: JSON.stringify(STAGED_ACTION_RECEIPT) }] : []),
+      ...(routeReceipt ? [{ type: "text", text: JSON.stringify(routeReceipt) }] : []),
       {
         type: "text",
         text: [controlResultDisplayText(staged.envelope, staged.result, staged.receiptId),
+          ...(finishHint ? [finishHint] : []),
           ...(staged.reminders ?? []).map(reminder => `Reminder: ${reminder}`)].join("\n\n")
       }
     ], ...(gitResult ? { structuredContent: { actionAccepted: true, git: gitResult, result: staged.result ?? null } }
       : action.tool === "apply_workflow" && context.mainConversation === "turn" ? { structuredContent: staged.result }
       : action.tool === "finish_task" ? { structuredContent: { actionAccepted: true, status: staged.result === undefined ? "staged" : "recorded",
-          result: staged.result ?? null } }
-      : ["route_to_agent", "publish_artifact", "select_display"].includes(action.tool) ? { structuredContent: STAGED_ACTION_RECEIPT } : {}) });
+          ...marker, nextAction: finishHint, ...(staged.reminders?.length && { reminders: staged.reminders }), result: staged.result ?? null } }
+      : routeReceipt ? { structuredContent: routeReceipt }
+      : ["publish_artifact", "select_display"].includes(action.tool) ? { structuredContent: { ...STAGED_ACTION_RECEIPT, ...(staged.reminders?.length && { reminders: staged.reminders }) } } : {}) });
   } catch (error) {
     const rejection = rejectionForError(error, context.stateVersion);
     rpcToolError(request.id, rejection);

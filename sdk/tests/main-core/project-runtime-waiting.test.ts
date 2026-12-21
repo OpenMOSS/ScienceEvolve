@@ -18,10 +18,71 @@ function fixture(): ProjectSchedulingProjection & Partial<Pick<ProjectState, "fa
 }
 const waiting = { status: "queued", phase: "collaboration:scoped-waiting" } as const;
 
+describe("execution stop during recovery", () => {
+  function stopping(failureReason?: string): ProjectSchedulingProjection {
+    return {
+      id: "project", stateRevision: 7, frozen: false, git: { enabled: false, status: "disabled" },
+      workflowSnapshot: {}, activeNodeRunId: "node", tasks: [], groupRuns: [], runtimeActivities: [],
+      nodeRuns: [{ id: "node", status: "running", node: { kind: "agent", agentId: "idea" } }],
+      executions: [{ id: "execution", taskId: "task", nodeRunId: "node", agentId: "idea", invocationId: "old",
+        ownershipEpoch: 2, status: "stop_requested", failureReason }]
+    } as unknown as ProjectSchedulingProjection;
+  }
+
+  const repair = { status: "interrupted", phase: "collaboration:repair-required", lastError: "Old owner could not be stopped" } as const;
+
+  it.each(["service_restart_reconcile", "native_turn_recovery"])(
+    "keeps the interrupted checkpoint and exact owner when %s exhausts its retries", reason => {
+      const projection = stopping(reason);
+      const before = structuredClone(projection);
+      const state = { ...repair, failureAttempts: [
+        { status: "failed", errorCode: "WORKFLOW_RETRY_LIMIT", redactedMessage: repair.lastError } as FailureAttempt
+      ] };
+      expect(deriveProjectRuntimeProjection(projection, state)).toMatchObject({
+        status: "interrupted", phase: repair.phase, executionId: "execution", ownershipEpoch: 2,
+        waiting: { kind: "recovery", errorCode: "WORKFLOW_RETRY_LIMIT", reason: repair.lastError }
+      });
+      expect(projection).toEqual(before);
+    });
+
+  it("shows the stop fence as recovery while waiting for proof, including before a checkpoint", () => {
+    const projection = stopping("service_restart_reconcile");
+    expect(deriveProjectRuntimeProjection(projection)).toMatchObject({ status: "retrying", phase: "collaboration:recovering" });
+    const backoff = { status: "retrying", phase: "collaboration:resident-stopped" } as const;
+    expect(deriveProjectRuntimeProjection(projection, backoff)).toMatchObject(backoff);
+    expect(deriveProjectRuntimeProjection(stopping(), backoff)).toMatchObject(backoff);
+    expect(deriveProjectRuntimeProjection(stopping(), repair).status).toBe("interrupted");
+  });
+
+  it("retains a real project Stop while the old execution still names restart reconciliation", () => {
+    const projection = stopping("service_restart_reconcile");
+    projection.resumableCancellation = { requestedEventSeq: 5 };
+    expect(deriveProjectRuntimeProjection(projection, repair)).toMatchObject({ status: "cancelling", phase: "collaboration:cancelling" });
+    projection.resumableCancellation.stoppedAt = "2026-12-15T00:00:00Z";
+    expect(deriveProjectRuntimeProjection(projection, repair)).toMatchObject({ status: "paused", phase: "collaboration:user-cancelled" });
+  });
+
+  it("keeps explicit group and execution cancellation ahead of the repair checkpoint", () => {
+    const projection = stopping("service_restart_reconcile");
+    projection.groupRuns = [{ id: "team", nodeRunId: "node", status: "running",
+      cancellationRequested: true }] as ProjectSchedulingProjection["groupRuns"];
+    expect(deriveProjectRuntimeProjection(projection, repair).status).toBe("cancelling");
+    expect(deriveProjectRuntimeProjection(stopping("user_cancelled"), repair).status).toBe("cancelling");
+  });
+});
+
 describe("project waiting reasons", () => {
+  it("shows a held Gate successor as management work without reporting a worker failure", () => {
+    const projection = fixture();
+    const reason = "Gate 复核后正在等待外部资料";
+    projection.scopedGroupIssues = [{ id: "review", groupRunId: "run-G", kind: "gate-review", arrivalRequestId: "repair", sequence: 8, reason }];
+    expect(deriveProjectRuntimeProjection(projection, waiting).waiting).toMatchObject({ kind: "management", reason, agentId: "main" });
+  });
   it.each([
     ["EACCES", "recovery"],
     ["HARNESS_CONTRACT_VIOLATION", "recovery"],
+    ["SCOPED_CONTINUATION_EXHAUSTED", "recovery"],
+    ["WORKFLOW_RETRY_LIMIT", "recovery"],
     ["HARNESS_PROCESS_EXITED", "recovery"],
     ["SESSION_RESUME_FAILED", "recovery"],
     ["RESIDENT_STOP_NOT_CONFIRMED", "recovery"],
@@ -35,8 +96,20 @@ describe("project waiting reasons", () => {
     projection.failureAttempts = [{ status: "failed", errorCode, redactedMessage: reason } as FailureAttempt];
     const before = structuredClone(projection);
     expect(deriveProjectRuntimeProjection(projection, { status: "interrupted", phase: "collaboration:repair-required", lastError: reason }).waiting)
-      .toEqual({ kind, reason });
+      .toEqual({ kind, reason, errorCode });
     expect(projection).toEqual(before);
+  });
+
+  it("displays a scheduled provider retry while retaining an older scoped Git incident", () => {
+    const projection = fixture();
+    const state = { status: "retrying", phase: "collaboration:harness-recovery",
+      workflowRecovery: { pending: true, reason: "Provider busy", failure: { code: "MODEL_PROVIDER_FAILED" } }
+    } as ProjectState;
+    expect(deriveProjectRuntimeProjection(projection, state).waiting).toMatchObject({
+      kind: "backoff", errorCode: "MODEL_PROVIDER_FAILED", reason: "Provider busy"
+    });
+    state.phase = "collaboration:scoped-waiting";
+    expect(deriveProjectRuntimeProjection(projection, state).waiting?.kind).not.toBe("backoff");
   });
 
   function authorizationFailure(): FailureAttempt {
@@ -53,6 +126,23 @@ describe("project waiting reasons", () => {
     expect(deriveProjectRuntimeProjection(projection, { status: "interrupted", phase: "collaboration:repair-required", lastError: "Current unrelated failure" }).waiting)
       .toEqual({ kind: "recovery", reason: "Current unrelated failure" });
     expect(projection).toEqual(before);
+  });
+
+  it("gives a current model balance interruption precedence over retained Git operations", () => {
+    const projection = fixture();
+    const state = { status: "interrupted", phase: "collaboration:repair-required",
+      lastError: "unexpected status 402 Payment Required: insufficient project reservation, url: https://gateway.invalid" } as const;
+    const runtime = deriveProjectRuntimeProjection(projection, state);
+    expect(runtime.waiting).toEqual({ kind: "balance", errorCode: "MODEL_INSUFFICIENT_BALANCE",
+      reason: "可用额度不足以支付本次模型请求。补充额度后，可以继续此项目。" });
+    expect(deriveProjectRuntimeProjection(projection, { ...state, lastError: "HTTP 429: too many requests" }).waiting?.kind)
+      .toBe("rate-limit");
+    expect(deriveProjectRuntimeProjection(projection, { ...state, lastError: "GitHub API returned HTTP 429: too many requests" }).waiting?.kind)
+      .toBe("recovery");
+    const gitFailure = { ...authorizationFailure(), redactedMessage: "HTTP 429: too many requests" };
+    projection.failureAttempts = [gitFailure];
+    expect(deriveProjectRuntimeProjection(projection, { ...state, lastError: gitFailure.redactedMessage }).waiting?.kind)
+      .toBe("authorization");
   });
 
   it("prioritizes the current GitHub authorization blocker over an older final integration incident", () => {

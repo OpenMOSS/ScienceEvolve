@@ -7,8 +7,8 @@ describe("SDK host harness composition", () => {
   it("uses the same supported harnesses as the common runtime", () => {
     const core = new HarnessRuntimeFacade();
     const sdk = createSdkHarnessRuntime();
-    expect(core.harnessIds().sort()).toEqual(["codex", "dsh", "pi"]);
-    expect(sdk.harnessIds().sort()).toEqual(["codex", "dsh", "pi"]);
+    expect(core.harnessIds().sort()).toEqual(["agy", "codex", "dsh", "pi"]);
+    expect(sdk.harnessIds().sort()).toEqual(core.harnessIds().sort());
   });
   it("supports an explicit host adapter set", () => {
     const sdk = createSdkHarnessRuntime({ adapters: [new CodexAdapter()] });

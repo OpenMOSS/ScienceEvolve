@@ -151,6 +151,27 @@ describe("scoped collaboration state schema", () => {
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 
+  it("uses workspace ownership and a bounded allowance when a scoped worker misses finish_task", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "workspace-supervision-"));
+    const db = CollaborationStateDatabase.open({ databasePath: join(directory, "state.sqlite"), hostId: "host", serviceId: "s", topology: "single-host" });
+    try {
+      activateFinalIntegrationFixture(db, directory);
+      const worker = db.scopedExecution("project-1", "exec-worker")!;
+      expect(worker.executionBranch).toBeUndefined();
+      const identity = { projectId: worker.projectId, executionId: worker.id, ownershipEpoch: worker.ownershipEpoch, invocationId: "inv_workspace_repair" };
+      const request = { ...identity, missing: ["finish_task"] };
+      db.beginScopedAgentTurn({ ...identity, runtimePath: join(directory, "runtime", identity.invocationId) });
+      expect(() => db.reserveScopedAgentMechanismRepair(request)).toThrow(/exact live native owner/);
+      db.markScopedAgentTurnOpened({ ...identity, nativeProcessOpened: true });
+      expect(() => db.reserveScopedAgentMechanismRepair({ ...request, invocationId: "inv_other" })).toThrow(/exact live native owner/);
+      expect(() => db.reserveScopedAgentMechanismRepair({ ...request, ownershipEpoch: 2 })).toThrow(/exact live native owner/);
+      expect([1, 2, 3, 4].map(() => db.reserveScopedAgentMechanismRepair(request))).toEqual([1, 2, 3, undefined]);
+      expect(db.scopedAgentTaskCompleted(identity.projectId, worker.id, worker.ownershipEpoch, identity.invocationId)).toBeFalsy();
+      db.recordScopedAgentTaskCompletion({ ...identity, agentId: worker.agentId, requestedAt: new Date().toISOString(), callId: "finish" });
+      expect(db.scopedAgentTaskCompleted(identity.projectId, worker.id, worker.ownershipEpoch, identity.invocationId)).toBeTruthy();
+    } finally { db.close(); await rm(directory, { recursive: true, force: true }); }
+  });
+
   it("recovers a stopped workspace report once and refuses an incomplete or cross-invocation return", async () => {
     const directory = await mkdtemp(join(tmpdir(), "workspace-return-"));
     const options = { databasePath: join(directory, "state.sqlite"), hostId: "host", serviceId: "s", topology: "single-host" as const };

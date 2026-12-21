@@ -121,6 +121,7 @@ export class CodexAdapter extends AdapterBase implements HarnessAdapter {
       mapEvent: mapCodexOfficialEvent,
       onActivity: request.onModelActivity,
       onEvent: context.onEvent,
+      onContextCompacted: context.onContextCompacted,
       onNativeUserInput: context.onNativeUserInput
     });
     const adaptedRequest = {

@@ -68,6 +68,7 @@ export function mediaTypeFor(filePath: string): string {
       ".jsonl": "application/x-ndjson; charset=utf-8",
       ".bib": "text/x-bibtex; charset=utf-8",
       ".csv": "text/csv; charset=utf-8",
+      ".tsv": "text/tab-separated-values; charset=utf-8",
       ".txt": "text/plain; charset=utf-8",
       ".py": "text/x-python; charset=utf-8",
       ".js": "text/javascript; charset=utf-8",
@@ -121,6 +122,16 @@ export function redactTrace(value: string): string {
     }
   }
   return redactPlainText(value);
+}
+
+/** Preserve the user's formatting when a JSON message contains no credentials. */
+export function redactConversationText(value: string): string {
+  const text = redactTrace(value);
+  if (value !== text && /^\s*[[{]/.test(value)) {
+    try { if (JSON.stringify(JSON.parse(value)) === text) return value; }
+    catch { /* Ordinary text can start with a brace. */ }
+  }
+  return text;
 }
 
 /**

@@ -51,6 +51,23 @@ workflow 必须通过 main 校验，Git-on 按 main 规范化为 v3；`--model`/
 Git 开启时会真实创建/推送 GitHub 仓库及 PR，启动前检查 repositoryName、private、账号权限。
 网关测试和运行都会请求真实模型，可能产生费用。
 
+### Antigravity（agy）
+
+在宿主机安装 `agy`，让命令可在 PATH 中找到，或在 `--runtime-config` 指向的文件中设置
+`{"harnesses":{"agy":"D:/tools/agy.exe"}}`。也可以通过 `SCIENCEEVOLVE_AGY_BIN` 指定路径。
+在工作流里为选定的 Agent 填写 `"harness": "agy"`，并通过 `--gateway` 或 `--gateway-bindings` 指定网关。
+SDK API 使用相同的 `gatewayBindings`，例如 `{"agents":{"main":"GATEWAY_ID"}}` 适用于只有 Main 的工作流。
+
+AGY 使用 Gemini 协议与 SDK 的本地代理通信。创建上游网关时，按供应商接口选择
+`responses`、`chat-completions` 或 `anthropic-messages`。`gemini` 不能作为 `gateway add --protocol` 的值。
+AGY 不支持导入个人登录配置，也不能绑定 Codex 原生 profile。
+
+```powershell
+scievolve gateway test GATEWAY_ID --data-dir D:/runs/main-data --model your-model --harness agy
+```
+
+`--harness all` 会测试 Codex、Pi、DSH 和 AGY。若只安装了一种运行器，直接指定该运行器。
+
 ### 推理档位
 
 上面的基础配置使用供应商默认推理策略。workflow 中有 `gatewayReasoningOption` 时，
@@ -360,12 +377,14 @@ expectedIdentity 可选，按前面的身份预检查填写真实 GitHub 数字 
 scievolve run resume RUN_ID --engine main --data-dir D:/runs/main-data
 scievolve run retry-git RUN_ID --engine main --data-dir D:/runs/main-data
 scievolve run events RUN_ID --engine main --data-dir D:/runs/main-data --after-seq 42
+scievolve run respond RUN_ID D:/research/answer.txt --data-dir D:/runs/main-data --expected-intervention-id INTERVENTION_ID
 scievolve run export RUN_ID --engine main --data-dir D:/runs/main-data --output D:/deliveries/new-result
 ```
 
-- Git-on `run cancel` 是 main F13 **可恢复 Stop**：原生 Stop 确认后是 paused /
-  collaboration:user-cancelled，保留执行/session/Git 现场，不假装 terminal cancelled。
-- Git-off `run cancel` 仍是终态取消；Ctrl+C/SIGTERM 请求安全暂停。
+- `run respond` 可带上待回复的介入请求 ID。请求已变更时 SDK 会拒绝这次回复，避免把旧答案交给新问题。
+- Git-on 和 Git-off 的 `run cancel` 都请求可恢复的停止。运行器确认停止后，状态为
+  `paused`，阶段为 `collaboration:user-cancelled`，可用 `run resume` 恢复。已处于 `cancelled` 的历史任务保持终态。
+- Ctrl+C/SIGTERM 在 Git-on 模式下请求停止，在 Git-off 模式下请求安全暂停。
 - `run pause` 使用 main 安全点规则，可能等待当前 turn 完成；不是强制杀进程。
 - 初始化/恢复中收到信号会先等宿主安全打开并 close，尚未开始的命令不再执行。
   命令已在执行则锁存信号，拿到 RunHandle 后请求 Stop；初始化没有强行加一个总超时。

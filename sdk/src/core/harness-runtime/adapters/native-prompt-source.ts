@@ -26,20 +26,22 @@ export async function collectInstalledHarnessPrompt(query: HarnessPromptQuery, b
         }));
         const rows = yaml.load(await readFile(requireInstalled.resolve("@deepseek-ai/dsh-sdk-app/cordis.patch.yml"), "utf8"), { schema });
         const config = rows.find((row: { id?: string }) => row.id === "system-prompt")?.config;
-        if (typeof config?.persona !== "string") throw new Error("Missing SDK persona");
+        if (typeof config?.personaPrefix !== "string") throw new Error("Missing SDK persona");
         const { Context } = await import(pathToFileURL(requireInstalled.resolve("@deepseek-ai/cordis")).href);
         const { SystemPrompt, renderPrompt } = await import(pathToFileURL(requireInstalled.resolve("@deepseek-ai/dsh-system-prompt")).href);
         const context = new Context();
-        new SystemPrompt(context, config);
+        // The SDK config schema wraps the persona in Cordis volatile values.
+        new SystemPrompt(context, SystemPrompt.Config(config));
         context.systemPrompt.variable("model", () => query.model);
-        context.systemPrompt.variable("cwd", () => "{{cwd}}");
         text = renderPrompt(await context.systemPrompt.assemble());
         source = "安装版 dsh-system-prompt · SDK profile persona";
-        scopeNote = "SDK 固定身份与 persona；{{cwd}} 在运行时替换。工具指导、Skills 和会话上下文另行追加。";
+        scopeNote = "SDK 固定身份与模型提示词。运行时另行追加工作目录、工具指导、Skills 和会话上下文。";
       } else {
         // Pi ships a model-independent builder. Explicit empty context/skills
         // prevent local workspace files from entering this public preview.
-        const modulePath = path.join(path.dirname(entry), "core", "system-prompt.js");
+        const entryDir = path.dirname(entry);
+        const dist = path.basename(entryDir) === "bundle" ? path.dirname(entryDir) : entryDir;
+        const modulePath = path.join(dist, "core", "system-prompt.js");
         const { buildSystemPrompt } = await import(pathToFileURL(modulePath).href);
         text = buildSystemPrompt({ cwd: "{{cwd}}", selectedTools: [], contextFiles: [], skills: [] });
         source = "安装版 pi · core/system-prompt.js · buildSystemPrompt";

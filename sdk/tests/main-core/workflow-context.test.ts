@@ -5,8 +5,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { cloneAgentOrchestrationTemplate } from "../../src/core/agent-orchestration.js";
-import { mergeAgentConfigs } from "../../src/core/validation.js";
+import { mergeAgentConfigs, normalizeAgentOrchestrationTemplate } from "../../src/core/validation.js";
+import { mainAgentOrchestrationDocument, parseAgentOrchestrationProposal } from "../../src/core/agent-orchestration-reconfiguration.js";
 import { publishAuthoritativeWorkflowFiles } from "../../src/core/orchestration-control-bridge.js";
+import { DecisionContext } from "../../src/core/decision-context.js";
+import { SearchTreeStore, type SearchTreeSnapshot } from "../../src/core/search-tree.js";
+import { assertInjectionBudget } from "../../src/core/context-injection-budget.js";
+import type { SessionRef } from "../../src/core/harness-runtime/contracts.js";
 import { prepareWorkflowContext } from "../../src/core/workflow-context.js";
 import { compileInvocationPolicy, compileWorkflowPrompt } from "../../src/core/harness-runtime/invocation-policy.js";
 import { compileFilesystemAuthority, filesystemAuthorityPrompt, prepareFilesystemAuthorityMcp } from "../../src/core/harness-runtime/filesystem-authority.js";
@@ -79,6 +84,299 @@ async function fixture() {
 }
 
 async function json(file: string) { return JSON.parse(await fs.readFile(file, "utf8")); }
+
+describe("direct scoped context and delivery receipts", () => {
+  const session: SessionRef = { schemaVersion: 1, durable: true, adapterVersion: "fixture", nativeId: "thread-A",
+    generation: 2, harnessId: "codex", createdAt: "2026-12-17T00:00:00Z" };
+  async function setup(count = 2) {
+    const f = await fixture();
+    const { state, request, inputs } = f;
+    state.requirement = "original-task-0123456789".repeat(200);
+    state.searchTree = { root: { name: "Explore precision" }, nodes: Array.from({ length: count },
+      (_, i) => ({ id: "n" + i, parentId: "root", name: "Variant-" + i, goal: "bounded-goal".repeat(20) })) };
+    const store = new SearchTreeStore(state.id, request.projectPath, false);
+    let tree = await store.initialize(state.searchTree, request.projectPath);
+    const write = async (action: object) => {
+      tree = await store.request({ kind: "agent", agentId: "execution", invocationId: "task-A" },
+        { expectedRevision: tree.revision, requestId: "req-" + tree.revision, ...action }) as SearchTreeSnapshot;
+    };
+    const render = async (ref = session, inbox = "来源：user\n内容：" + state.requirement) => {
+      const policy = compileInvocationPolicy(state.agents[request.agent], request);
+      const delivery = await DecisionContext.prepare(request, await prepareWorkflowContext(request, inputs), policy, ref);
+      const prompt = delivery.render({ inbox });
+      const ack = async () => {
+        let result: Record<string, number> | undefined;
+        await delivery.acknowledge(ref, prompt, (_, __, data) => { result = data?.contextDelivery as Record<string, number>; });
+        return result!;
+      };
+      return { prompt, delivery, ack, policy };
+    };
+    return { ...f, render, write };
+  }
+  it("sends the live graph and shared tree once, diffs nodes and edges independently and preserves exact updates", async () => {
+    const { state, write, render } = await setup();
+    const first = await render();
+    for (const key of ["child_private_node", "experiment_loop", "Workflow/组/G/出边/experiment_node",
+      "Variant-0", "Variant-1", "Workflow/全局", "search_tree", "FULL_INSTRUCTIONS_main"])
+      expect(first.prompt).toContain(key);
+    expect(first.prompt.split(state.requirement)).toHaveLength(2);
+    expect(first.prompt).not.toMatch(/gateway-credential|FULL_INSTRUCTIONS_execution|child-private-mcp/);
+    // Planning is not delivery.
+    expect((await render()).prompt).toContain("Variant-1");
+    const stats = await first.ack();
+    state.eventSeq++;
+    state.collaboration!.stateRevision++;
+    for (let i = 0; i < 3; i++) {
+      const wake = await render();
+      expect(wake.prompt).not.toMatch(/Variant-|original-task|experiment_loop|FULL_INSTRUCTIONS_main|Own the root outcome/);
+      const turn = await wake.ack();
+      expect(turn.skippedEstimate).toBeGreaterThan(4000);
+      expect(turn.cumulativeEstimate).toBeGreaterThan(stats.cumulativeEstimate);
+    }
+    await write({ operation: "claim", nodeId: "n0" });
+    const claimed = await render();
+    expect(claimed.prompt).toContain('"owner":"execution"');
+    await claimed.ack();
+    await write({ operation: "record", nodeId: "n0", progress: {
+      execution: { status: "succeeded" }, result: "loss 8.3%", evidence: ["tables/precision.json"] } });
+    const changed = await render();
+    expect(changed.prompt).toContain("loss 8.3%");
+    expect(changed.prompt).toContain("tables/precision.json");
+    expect(changed.prompt).not.toMatch(/Variant-1|experiment_loop|original-task/);
+    await changed.ack();
+    state.workflowRevision!++;
+    state.orchestration.scopedWorkflow!.groups[0].workflow.routes.experiment_node = [{ kind: "strong", target: "child_node" }];
+    const change = { id: "input-2", message: "必须先独立复算再解释，误差≤2%" } as ProjectState["userInputs"][number];
+    state.userInputs.push(change);
+    const adjusted = await render(session, "Please check the new constraint");
+    expect(adjusted.prompt).toContain("Workflow 7 → 8");
+    expect(adjusted.prompt).toContain("Workflow/组/G/出边/experiment_node");
+    expect(adjusted.prompt).toContain(change.message);
+    expect(adjusted.prompt).not.toMatch(/Variant-|experiment_loop|original-task|child_private_node/);
+    await adjusted.ack();
+    expect((await render()).prompt).not.toContain(change.message);
+  });
+  it("delivers all three changed latency-review edges only after adoption and retains unexplored alternatives", async () => {
+    const { state, render, write } = await setup();
+    const names = ["main", "compute", "interpret", "audit", "writer"];
+    const edge = (target: string) => [{ kind: "strong" as const, target }];
+    state.requirement = "稳健比较不同方案的时延。涉及结论的数字要先独立复核。";
+    state.orchestration = normalizeAgentOrchestrationTemplate({
+      schemaVersion: 3, input: { source: "input", target: "main" },
+      agents: names.map(name => ({ name })), collaborations: [],
+      scopedWorkflow: { schemaVersion: 1, rootAgentIds: names, groups: [] },
+      routes: { main: [{ kind: "weak", target: "compute" }], compute: edge("interpret"),
+        interpret: edge("audit"), audit: edge("writer"), writer: edge("main") },
+      decisionPlans: Object.fromEntries(names.map(name => [name, name + " assignment"])),
+      allowMainReconfiguration: true, allowUserIntervention: true,
+      termination: { agent: "main", decisionBy: "main", condition: "结论有独立复核证据", automatic: false }
+    });
+    state.agents = mergeAgentConfigs(undefined, state.orchestration);
+    await write({ operation: "claim", nodeId: "n0" });
+    await write({ operation: "record", nodeId: "n0", progress: {
+      execution: { status: "succeeded" }, result: "平均值和中位数结论相反", evidence: ["latency.csv"] } });
+    const first = await render();
+    expect(first.prompt).toContain("平均值和中位数结论相反");
+    expect(first.prompt).toContain("incoming and outgoing edges");
+    expect(first.prompt).toContain("可以保留待探索节点");
+    expect(first.prompt).toContain("Variant-1");
+    await first.ack();
+    // Script the Agent's proposal to test the host. The runtime must never invent these connections.
+    const document = mainAgentOrchestrationDocument(state.id, state.orchestration, state.agents);
+    Object.assign(document.orchestration.routes, { compute: edge("audit"), audit: edge("interpret"), interpret: edge("writer") });
+    const proposal = parseAgentOrchestrationProposal(JSON.stringify(document), state.id, state.orchestration, state.agents);
+    const pending = await render(session, "提案已提交，等待在途任务结束");
+    expect(pending.prompt).not.toMatch(/Workflow\/全局\/出边|Workflow 8/);
+    await pending.ack();
+    state.orchestration = proposal.orchestration;
+    state.workflowRevision = 8;
+    const applied = await render(session, "已确认新版本生效");
+    const changes = applied.prompt.split("\n").filter(line => line.startsWith("Workflow/全局/出边/"));
+    expect(changes).toHaveLength(3);
+    for (const [from, to] of [["compute", "audit"], ["audit", "interpret"], ["interpret", "writer"]]) {
+      const prefix = "Workflow/全局/出边/" + from + " ";
+      const line = changes.find(change => change.startsWith(prefix));
+      expect(line).toBeDefined();
+      expect(JSON.parse(line!.slice(prefix.length))).toEqual(edge(to));
+    }
+    expect(applied.prompt).not.toMatch(/Variant-|latency\.csv/);
+    await applied.ack();
+    expect((await render()).prompt).not.toContain("Workflow/全局/出边/");
+  });
+
+  it("restores only a gapped Workflow and never suppresses identical pending instructions or a new execution", async () => {
+    const { request, state, render } = await setup();
+    await (await render()).ack();
+    state.workflowRevision = 10;
+    const jump = await render();
+    expect(jump.prompt).toContain("Workflow 7 → 10");
+    expect(jump.prompt).toContain("experiment_loop");
+    expect(jump.prompt).not.toMatch(/Variant-1|original-task/);
+    await jump.ack();
+    state.workflowRevision = 9;
+    const rollback = await render();
+    expect(rollback.prompt).toContain("child_private_node");
+    await rollback.ack();
+    const text = "沿用上次结果，复核置信区间。".repeat(30);
+    const inbox = "来源：user\n内容：" + text;
+    for (const id of ["first", "repeat"]) {
+      state.userInputs.push({ id, status: "pending", message: text } as ProjectState["userInputs"][number]);
+      request.nativeInputNotices = [inbox];
+      const delivered = await render(session, inbox);
+      expect(delivered.prompt.split(text)).toHaveLength(2);
+      await delivered.ack();
+    }
+    request.nativeInputNotices = [];
+    request.taskSessionId = "first-task";
+    const assignment = "核对这份表格的平均值和异常点。".repeat(24);
+    await (await render(session, assignment)).ack();
+    request.taskSessionId = "second-task";
+    const identical = await render(session, assignment);
+    expect(identical.prompt).toContain("second-task");
+    expect(identical.prompt).not.toContain(assignment);
+  });
+
+  it("reminds a reused worker about a new experiment just once, without blocking reading and writing tasks", async () => {
+    const { request, render } = await setup();
+    request.agent = "execution"; request.kind = "worker";
+    request.project.agents.execution.mcpServers = [];
+    request.executionContext = { role: "delivery", groupRunId: "run-G", nodeRunId: "outer", executionId: "first",
+      ownershipEpoch: 1, executionWorktree: request.workspacePath };
+    const first = await render(session, "仅汇总现有数据");
+    expect(first.prompt).toContain("先认领已有节点");
+    await first.ack();
+    request.executionContext.executionId = "second";
+    const second = await render(session, "运行三组学习率实验");
+    expect(second.prompt).toContain("请先在搜索树中认领");
+    expect(second.prompt).not.toMatch(/Variant-|本项目必须用/);
+    await second.ack();
+    expect((await render(session, "运行三组学习率实验")).prompt).not.toContain("请先在搜索树中认领");
+    request.executionContext.executionId = "third";
+    expect((await render(session, "仅汇总已完成的实验并撰写报告")).prompt).not.toContain("请先在搜索树中认领");
+  });
+
+  it("keeps a repeated correction verbatim for a new user ID even without an adapter notice", async () => {
+    const { state, render } = await setup();
+    await (await render()).ack();
+    const message = "请按原始样本复算，不要引用先前的结论。".repeat(30);
+    const inbox = "来源：user\n内容：" + message;
+    for (const id of ["original", "resend"]) {
+      state.userInputs.push({ id, status: "delivered", message } as ProjectState["userInputs"][number]);
+      const issued = await render(session, inbox);
+      expect(issued.prompt.split(message)).toHaveLength(2);
+      expect(issued.prompt).toContain("被替代的要求");
+      await issued.ack();
+    }
+    expect((await render(session, inbox)).prompt).not.toContain(message);
+  });
+
+  it("invalidates previous scopes on compaction even after a failed physical turn", async () => {
+    const { request, render } = await setup();
+    await (await render()).ack();
+    request.permission = "compute";
+    await (await render()).ack();
+    const failed = await render();
+    await failed.delivery.observeFrame({ method: "session.event", params: { event: { type: "context/compacted" } } });
+    request.permission = "workspace";
+    const rebuilt = await render();
+    expect(rebuilt.prompt).toContain("Variant-0");
+    expect(rebuilt.prompt).toContain("experiment_loop");
+    await rebuilt.ack();
+    expect((await render()).prompt).not.toContain("Variant-0");
+  });
+
+  it("never shares the whole graph with a Worker or group Leader, but shares the results even with a reviewer", async () => {
+    const { request, write, render } = await setup();
+    await write({ operation: "claim", nodeId: "n0" });
+    await write({ operation: "record", nodeId: "n0", progress: { execution: { status: "failed", details: "unstable" },
+      evidence: ["failed.csv"], evaluation: "check confidence interval" } });
+    request.agent = "review"; request.kind = "worker";
+    request.workflowContext = { scope: "group", groupId: "G", groupRunId: "run-G" };
+    request.executionContext = { role: "leader", groupRunId: "run-G", nodeRunId: "outer", coordinatorEpoch: 1 };
+    const leader = await render();
+    expect(leader.prompt).toContain("experiment_loop");
+    expect(leader.prompt).toContain("child_node");
+    expect(leader.prompt).not.toMatch(/child_private_node|Sibling|FULL_INSTRUCTIONS_execution/);
+    await leader.ack();
+    request.workflowContext = undefined;
+    request.executionContext = { role: "delivery", groupRunId: "run-H", nodeRunId: "outer", executionId: "run-1",
+      ownershipEpoch: 1, executionWorktree: request.workspacePath };
+    const worker = await render();
+    expect(worker.prompt).not.toMatch(/experiment_loop|Sibling|FULL_INSTRUCTIONS_main|Workflow\/全局\/出边/);
+    for (const key of ["Variant-1", "unstable", "failed.csv", "check confidence interval"]) expect(worker.prompt).toContain(key);
+  });
+  it("separates native sessions, generations and permissions, resets after compaction and logs tool estimates", async () => {
+    const { request, render } = await setup();
+    await (await render()).ack();
+    for (const change of [{ generation: 3 }, { nativeId: "thread-B" }, { durable: false }])
+      expect((await render({ ...session, ...change })).prompt).toContain("Variant-1");
+    request.permission = "compute";
+    expect((await render()).prompt).toContain("Variant-1");
+    request.permission = "workspace";
+    const wake = await render();
+    expect(wake.prompt).not.toContain("Variant-1");
+    wake.delivery.observe({ kind: "tool.completed", tool: { outputPreview: "evidence", outputEstimate: 42000, truncated: true } } as never);
+    wake.delivery.observeFrame({ method: "thread/compacted" });
+    const metrics = await wake.ack();
+    expect(metrics.truncatedTools).toBe(1);
+    expect(metrics.maxToolPreviewEstimate).toBeGreaterThan(0);
+    expect(metrics.maxToolOutputEstimate).toBe(42000);
+    expect(metrics.toolOutputEstimate).toBeGreaterThan(metrics.toolPreviewEstimate);
+    expect(metrics.cumulativeEstimate).toBeGreaterThan(metrics.totalEstimate + metrics.toolOutputEstimate);
+    expect(metrics.repeatedEstimate).toBeGreaterThan(0);
+    const rebuilt = await render();
+    expect(rebuilt.prompt).toContain("Variant-1");
+    expect(rebuilt.prompt).toContain("original-task");
+  });
+  it("prioritizes active work, reports missing ranges and never acknowledges an omitted record", async () => {
+    const { state, write, render } = await setup(650);
+    await write({ operation: "claim", nodeId: "n649" });
+    state.agents.main.gatewaySnapshot!.modelContextWindows = { [state.agents.main.model]: 72_000 };
+    const first = await render();
+    assertInjectionBudget(first.prompt, 72_000, first.policy.constraintPrompt);
+    expect(first.prompt).toContain("Variant-649");
+    expect(first.prompt).toContain("信息有省略");
+    expect(first.prompt).not.toContain("Variant-647");
+    expect((await first.ack()).omitted).toBeGreaterThan(0);
+    state.agents.main.gatewaySnapshot!.modelContextWindows = { [state.agents.main.model]: 1_000_000 };
+    const second = await render();
+    expect(second.prompt).toContain("Variant-647");
+    expect(second.prompt).not.toContain("Variant-649");
+  });
+
+  it("keeps a late review, its parent and original evidence through long sessions and compaction", async () => {
+    const { state, write, render } = await setup(650);
+    state.agents.main.gatewaySnapshot!.modelContextWindows = { [state.agents.main.model]: 72_000 };
+    await write({ operation: "claim", nodeId: "n648" });
+    await write({ operation: "record", nodeId: "n648", progress: { execution: { status: "succeeded" },
+      result: "observed loss 8.3%", evidence: ["measurements/quantized.csv"] } });
+    await write({ operation: "claim", node: { id: "audit-loss", parentId: "n649", name: "Recompute loss", reviewOf: "n648" } });
+    const first = await render();
+    for (const key of ["搜索树/audit-loss", "Variant-649", "observed loss 8.3%", "measurements/quantized.csv",
+      "original-task", "信息有省略"]) expect(first.prompt).toContain(key);
+    const metrics = [await first.ack()];
+    const correction = "精度损失上限由 10% 改成 2%，其他要求保持不变";
+    for (let i = 1; i <= 16; i++) {
+      if (i === 4) state.userInputs.push({ id: "update-bound", message: correction } as ProjectState["userInputs"][number]);
+      const wake = await render(session, i === 4 ? "来源：user\n内容：" + correction : "同步本轮进度");
+      assertInjectionBudget(wake.prompt, 72_000, wake.policy.constraintPrompt);
+      expect(wake.prompt).not.toMatch(/original-task|experiment_loop|Recompute loss|quantized\.csv|Variant-649/);
+      expect(wake.prompt.split(correction)).toHaveLength(i === 4 ? 2 : 1);
+      if (i === 4) expect(wake.prompt).toContain("被替代的要求");
+      if (i === 8) wake.delivery.observe({ kind: "tool.completed", tool: { outputPreview: "short", truncated: true, outputEstimate: 65000 } } as never);
+      if (i === 9) expect(wake.prompt).toContain("接近窗口上限");
+      if (i === 16) await wake.delivery.observeFrame({ method: "thread/compacted" });
+      const stats = await wake.ack();
+      expect(stats.cumulativeEstimate).toBe(metrics.at(-1)!.cumulativeEstimate + stats.totalEstimate + stats.toolOutputEstimate);
+      metrics.push(stats);
+    }
+    const fresh = await render(session, "查看当前证据");
+    for (const key of ["original-task", correction, "搜索树/audit-loss", "Variant-649",
+      "observed loss 8.3%", "measurements/quantized.csv", "信息有省略"]) expect(fresh.prompt).toContain(key);
+    expect(fresh.prompt).not.toContain("接近窗口上限");
+    expect(Math.max(...metrics.map(row => row.maxToolOutputEstimate))).toBe(65000);
+  }, 20_000);
+});
 
 describe("management Workflow context", () => {
   // Linux fixture baseline (UTF-16 / UTF-8 / lines): global 18474/18726/167,
@@ -212,6 +510,25 @@ describe("management Workflow context", () => {
     expect(prompt).not.toContain("| Skills | autoSkills | MCP services |");
     expect(prompt).not.toContain("<openfars_inbox>");
     expect(prompt).not.toContain("FULL_INSTRUCTIONS_execution");
+  });
+
+  it("makes the group's own Gate definitions readable without disclosing other groups' checks", async () => {
+    const f = await fixture();
+    f.state.orchestration.gates = ["G", "H", "Sibling"].map(groupId => ({
+      groupId, id: groupId + "_gate", name: groupId, verifier: { kind: "agent", agentId: "review", instructions: "Check " + groupId }
+    }));
+    for (const group of f.state.orchestration.scopedWorkflow!.groups) {
+      group.workflow.nodes.push({ kind: "gate", gateId: group.id + "_gate", nodeId: group.id + "_gate" });
+    }
+    f.request.agent = "review";
+    f.request.kind = "worker";
+    f.request.workflowContext = { scope: "group", groupId: "G", groupRunId: "run-G", purpose: "route" };
+    const local = (await prepareWorkflowContext(f.request, f.inputs)).workflowContext!;
+    expect((await json(local.definitionPath)).workflow.gates).toEqual([f.state.orchestration.gates[0]]);
+    f.request.agent = "main";
+    f.request.kind = "main";
+    const global = (await prepareWorkflowContext(f.request, f.inputs)).workflowContext!;
+    expect((await json(global.definitionPath)).workflow.gates).toEqual(f.state.orchestration.gates);
   });
 
   it.each(["review"])("limits a non-Main Leader named %s to its group, keeping child groups as interfaces", async leader => {

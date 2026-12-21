@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { HarnessRuntimeError, SessionResumeError } from "../../src/core/harness-runtime/errors.js";
-import { MAX_TASK_REPAIR_WAKEUPS, superviseTask, supervisionHandoff, taskRepairPrompt, type TaskSupervisionInput } from "../../src/core/task-supervision.js";
+import { MAX_TASK_REPAIR_WAKEUPS, residentMainControlPrompt, superviseTask, supervisionHandoff, taskRepairPrompt, type TaskSupervisionInput } from "../../src/core/task-supervision.js";
 
 function fixture(key: string, count = 0) {
   let remaining = ["Uncommitted task file", "Owned process still running", "New mechanical fact without a dedicated tool branch"];
@@ -13,6 +13,19 @@ function fixture(key: string, count = 0) {
 }
 
 describe("shared task supervision", () => {
+  it.each(["codex", "pi", "dsh"])("identifies the resident management tools for %s", harness => {
+    const base = taskRepairPrompt(["finish_task"], "Submit your next decision with route_to_agent (target: writer).");
+    const prompt = residentMainControlPrompt(base, harness);
+    if (harness === "codex") {
+      expect(prompt.split("\n")).toEqual([
+        expect.stringContaining("set namespace=mcp__openfars_resident_control and set name to the tool name alone"),
+        expect.stringContaining("Call finish_task")
+      ]);
+      expect(prompt).toContain("tool_search");
+      expect(prompt).toContain("route_to_agent (target: writer)");
+    } else expect(prompt).toBe(base);
+  });
+
   it("asks for a receipt only while it is missing and retains concrete process and operation evidence", () => {
     const process = "Wait for the task's python3 process (pid 1234)";
     const git = "git_reconcile_push for retained operationId=op123";

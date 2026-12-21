@@ -623,19 +623,28 @@ export class GitHubAccountStore {
 
   private async tokenRequest(body: URLSearchParams, signal?: AbortSignal): Promise<OAuthTokenResponse> {
     let response: globalThis.Response;
+    const timeout = AbortSignal.timeout(20_000);
     try {
       response = await this.fetchImpl("https://github.com/login/oauth/access_token", {
         method: "POST",
         headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
         body,
-        signal
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout
       });
     } catch {
-      throw new GitHubAuthorizationError(401, "无法连接 GitHub 完成授权");
+      throw new GitHubAuthorizationError(503, timeout.aborted
+        ? "ScienceEvolve 等待 GitHub 授权响应超时，请重新发起授权"
+        : "ScienceEvolve 无法连接 GitHub 完成授权");
     }
     const data = await this.safeJson(response);
     const accessToken = typeof data.access_token === "string" ? data.access_token : "";
     if (!response.ok || !accessToken) {
+      if (data.error === "incorrect_client_credentials")
+        throw new GitHubAuthorizationError(503, "GitHub 拒绝了本站的 OAuth 应用凭证，请联系管理员核对配置");
+      if (data.error === "redirect_uri_mismatch")
+        throw new GitHubAuthorizationError(503, "GitHub 拒绝了本站的回调地址，请联系管理员核对配置");
+      if (timeout.aborted)
+        throw new GitHubAuthorizationError(503, "ScienceEvolve 等待 GitHub 授权响应超时，请重新发起授权");
       throw new GitHubAuthorizationError(401, "GitHub 授权码无效或已过期");
     }
     const scopes = this.parseScopes(data.scope);
@@ -655,6 +664,7 @@ export class GitHubAccountStore {
 
   private async fetchIdentity(accessToken: string): Promise<GitHubIdentityResponse> {
     let response: globalThis.Response;
+    const timeout = AbortSignal.timeout(20_000);
     try {
       response = await this.fetchImpl("https://api.github.com/user", {
         headers: {
@@ -662,10 +672,13 @@ export class GitHubAccountStore {
           Authorization: `Bearer ${accessToken}`,
           "X-GitHub-Api-Version": "2022-11-28",
           "User-Agent": "OpenFARS"
-        }
+        },
+        signal: timeout
       });
     } catch {
-      throw new GitHubAuthorizationError(401, "无法连接 GitHub 验证账号");
+      throw new GitHubAuthorizationError(503, timeout.aborted
+        ? "ScienceEvolve 等待 GitHub 返回账号信息超时，请重试"
+        : "ScienceEvolve 无法连接 GitHub 验证账号");
     }
     const data = await this.safeJson(response);
     if (!response.ok || typeof data.login !== "string" || !Number.isSafeInteger(data.id)) {

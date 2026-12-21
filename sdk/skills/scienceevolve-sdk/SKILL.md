@@ -47,6 +47,6 @@ Google co-scientist 可按已确认边界同步调度、用文件持久假设池
 
 先离线 validate，再核对 Skill 完整暂存、权限与实际工具；配置合法不证明科研流程已跑通。CLI 缺失时按项目 README 从源码或 tarball 安装，不猜测 registry 包名。运行时记录 run.started.runId，用 run.result 的 status 判断状态，只有 completed 表示 SDK 完成；Git-on 原目录交付还须 workspaceDelivery.status 为 synced，并检查真实成果与验收证据。
 
-Ctrl+C/SIGTERM 请求安全暂停，等待 CLI 退出并打印可复制的 resume 命令。同一 dataDir 一次只能有一个宿主；list/show/events 打开宿主也可能自动恢复，运行中看前台事件流。Git-off cancel 终态不可恢复；Git-on cancel 是可恢复 Stop。沿用原 dataDir/runtime-config/run ID，不能再次 start 当恢复。详见 [运行说明](references/usage.md)。
+两种 Git 模式的显式 cancel 都请求可恢复的停止。Ctrl+C/SIGTERM 在 Git-off 模式下请求安全暂停，在 Git-on 模式下请求停止。等待 CLI 退出并打印 resume 命令，沿用原 dataDir、runtime-config 和 run ID。一个 dataDir 同时只能有一个宿主。list/show/events 打开宿主时可能自动恢复任务，运行中请看前台事件流。详见 [运行说明](references/usage.md)。
 
 交付时列出文件、关键路由/终止条件、验证结果和可执行命令。真实运行时补充 run ID、最终状态、产物与未解决项；模拟模型/路由测试不作为论文结果复现证据。

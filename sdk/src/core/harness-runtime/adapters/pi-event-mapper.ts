@@ -16,7 +16,7 @@ import {
 export const mapPiOfficialEvent: OfficialEventMapper = (event, protocol = "chat-completions") => {
   const type = eventString(event.type) ?? "unknown";
   if (type === "session" || type === "agent_start" || type === "agent_end" ||
-    type === "turn_start" || type === "turn_end") {
+    type === "agent_settled" || type === "turn_start" || type === "turn_end") {
     return [{ kind: "lifecycle", sourceType: type, message: type }];
   }
   if (type === "tool_execution_start" || type === "tool_execution_update" ||
@@ -56,7 +56,8 @@ export const mapPiOfficialEvent: OfficialEventMapper = (event, protocol = "chat-
         toolType: "other",
         status,
         ...(event.args !== undefined ? { input: event.args } : {}),
-        ...(bounded ? { outputPreview: bounded.text, truncated: bounded.truncated || truncation?.truncated === true } : {}),
+        ...(bounded ? { outputPreview: bounded.text,
+          ...(bounded.outputEstimate !== undefined && { outputEstimate: bounded.outputEstimate }), truncated: bounded.truncated || truncation?.truncated === true } : {}),
         ...(status === "failed" ? { isError: true } : {})
       }
     }];

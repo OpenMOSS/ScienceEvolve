@@ -274,10 +274,13 @@ export class ExecFileGitCommandRunner implements GitCommandRunner {
     const secrets: string[] = [];
     if (this.credentialResolver && ["push", "fetch"].includes(request.args[0]!)) {
       const push = request.args[0] === "push";
+      const groupObjects = !push && request.args[3] === "--refmap=";
+      const originIndex = push ? 2 : groupObjects ? 4 : 3;
       const fixed = push
         ? request.args.length === 4 && request.args[1] === "--porcelain" && request.args[2] === "origin"
-        : request.args.length === 5 && request.args[1] === "--no-tags" &&
-          request.args[2] === "--no-write-fetch-head" && request.args[3] === "origin";
+        : request.args.length === originIndex + 2 && request.args[1] === "--no-tags" &&
+          request.args[2] === "--no-write-fetch-head" && request.args[originIndex] === "origin" &&
+          (!groupObjects || /^refs\/heads\/groups\/[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/.test(request.args[5]!));
       if (!fixed) throw new GitInputError("Authenticated Git transport requires a fixed origin operation");
       // Git expands insteadOf/pushInsteadOf here. Reject unsafe effective URLs
       // before resolving a token, including multiple push destinations.

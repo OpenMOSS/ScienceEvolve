@@ -53,6 +53,36 @@ describe("Codex external gateway model catalog", () => {
     await fs.writeFile(executable, 'console.log(JSON.stringify({models:[{slug:"ordinary-model",use_responses_lite:false,tool_mode:null}]}));');
     expect(await prepareCodexGatewayModelCatalog(executable, "ordinary-model", root)).toBeUndefined();
   });
+  it.each(["installed", "gpt-6.3-astra"])("inlines assistant tools for %s without disabling web search", async model => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "codex-assistant-catalog-")); roots.push(root);
+    const executable = path.join(root, "catalog.mjs");
+    const installed = { slug: "installed", use_responses_lite: false, supports_search_tool: true, web_search_tool_type: "text_and_image" };
+    await fs.writeFile(executable, `console.log(JSON.stringify({models:[${JSON.stringify(installed)}]}));`);
+    const output = await prepareCodexGatewayModelCatalog(executable, model, root, { inlineTools: true });
+    expect(JSON.parse(await fs.readFile(output!, "utf8")).models[0]).toMatchObject({
+      slug: model, supports_search_tool: false, web_search_tool_type: model === "installed" ? "text_and_image" : "text", use_responses_lite: false, tool_mode: null
+    });
+  });
+
+  it.each(["nex", "deepseek-v4.1-flash"])("keeps %s free of inherited GPT-only tools in both launch paths", async model => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "codex-external-catalog-")); roots.push(root);
+    const executable = path.join(root, "catalog.mjs");
+    const gpt = { slug: "gpt-5.5", use_responses_lite: false, shell_type: "unified_exec",
+      apply_patch_tool_type: "freeform", supports_search_tool: true, experimental_supported_tools: ["special"],
+      support_verbosity: true, default_verbosity: "low", web_search_tool_type: "text_and_image" };
+    await fs.writeFile(executable, `console.log(JSON.stringify({models:[${JSON.stringify(gpt)}]}));`);
+    for (const inlineTools of [true, false]) {
+      const output = await prepareCodexGatewayModelCatalog(executable, model, root, { inlineTools });
+      expect(JSON.parse(await fs.readFile(output!, "utf8")).models[0]).toMatchObject({
+        slug: model, shell_type: "unified_exec", apply_patch_tool_type: null, supports_search_tool: false,
+        experimental_supported_tools: [], support_verbosity: false, default_verbosity: null,
+        web_search_tool_type: "text", input_modalities: ["text"]
+      });
+    }
+    const output = await prepareCodexGatewayModelCatalog(executable, gpt.slug, root, { inlineTools: true });
+    expect(JSON.parse(await fs.readFile(output!, "utf8")).models[0]).toMatchObject({ ...gpt, supports_search_tool: false });
+  });
+
   it("uses an ordinary tool-loop template for an unknown gateway slug while preserving the selected name", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "codex-unknown-catalog-")); roots.push(root);
     const executable = path.join(root, "catalog.mjs");

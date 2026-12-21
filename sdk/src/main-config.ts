@@ -15,6 +15,7 @@ export type MainWorkflowAgentConfig = Omit<AgentConfig,
 export type MainProjectGitInput = Omit<ProjectGitInput, "accountId">;
 /** Credential-free definition validated by the pinned main kernel, not the legacy SDK schema. */
 export interface MainWorkflowConfig {
+  /** Initial shared exploration plan. Use nodes for new workflows. Legacy directions remain readable. */
   searchTree?: import("./core/search-tree.js").SearchTreeConfig;
   agents: Record<string, MainWorkflowAgentConfig>;
   orchestration: NormalizedAgentOrchestrationTemplate;
@@ -58,7 +59,7 @@ export function validateMainWorkflowConfig(input: unknown, options: MainWorkflow
   }
   for (const [name, agent] of Object.entries((source.agents ?? {}) as Record<string, unknown>)) {
     if (agent && typeof agent === "object" && "harness" in agent && agent.harness === "hermes")
-      throw new Error(`${name}: unsupported harness hermes; use codex, pi or dsh`);
+      throw new Error(`${name}: unsupported harness hermes; use codex, pi, dsh or agy`);
     if (agent && typeof agent === "object" && Object.keys(agent).some((key) =>
       key !== "gatewayReasoningOption" && /gateway|apiKey|baseUrl|profile/i.test(key))) {
       throw new Error(`${name}: gateway/profile values do not belong in a main workflow; use start.gatewayBindings and SDK gateway configuration`);

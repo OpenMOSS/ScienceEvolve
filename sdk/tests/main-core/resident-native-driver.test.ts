@@ -120,6 +120,39 @@ describe("Main assistance in the active native turn", () => {
 });
 
 describe("Codex resident handoff", () => {
+  it.each([
+    ["unexpected status 402 Payment Required: insufficient project reservation", "MODEL_INSUFFICIENT_BALANCE", "gateway", false, "模型调用余额不足。"],
+    ["unexpected status 429 Too Many Requests: insufficient_quota", "MODEL_INSUFFICIENT_BALANCE", "gateway", false, "模型调用余额不足。"],
+    ["unexpected status 429 Too Many Requests", "MODEL_RATE_LIMITED", "gateway", true, "模型请求受限。"],
+    ["Incomplete response returned, reason: max_output_tokens", "MODEL_OUTPUT_LIMIT_EXCEEDED", "gateway", false, expect.stringContaining("单次输出达到上限")],
+    ["Incomplete response returned, reason: length", "MODEL_OUTPUT_LIMIT_EXCEEDED", "gateway", false, expect.stringContaining("单次输出达到上限")],
+    ["Incomplete response returned, reason: content_filter", "HARNESS_CONTRACT_VIOLATION", "adapter", false, expect.stringContaining("content_filter")],
+    ["invalid value for max_output_tokens", "HARNESS_CONTRACT_VIOLATION", "adapter", false, expect.stringContaining("invalid value")],
+    ['unexpected status 400 Bad Request: {"error":{"message":"Validation: Failed to convert responses request: Custom tool grammar formats are not supported"}}',
+      "MODEL_TOOL_FORMAT_UNSUPPORTED", "gateway", false, "当前模型不支持所需的自定义工具格式。"],
+    ["Custom tools with a grammar format are not supported; only free-form text custom tools are accepted. (parameter=tools)",
+      "MODEL_TOOL_FORMAT_UNSUPPORTED", "gateway", false, "当前模型不支持所需的自定义工具格式。"],
+    ["unexpected status 400 Bad Request", "HARNESS_CONTRACT_VIOLATION", "adapter", false, expect.stringContaining("400 Bad Request")]
+  ] as const)("classifies a direct Codex turn failure (%s)", async (detail, code, source, retryable, message) => {
+    let requestId = 0;
+    const connection = {
+      requestId: () => ++requestId, send: vi.fn(), notify: vi.fn(),
+      consumeInitializationNotifications: vi.fn(), drainBufferedNotifications: vi.fn(),
+      next: vi.fn().mockResolvedValueOnce({ id: 1, result: {} })
+        .mockResolvedValueOnce({ id: 2, result: { thread: { id: "original-thread" } } })
+        .mockResolvedValueOnce({ id: 3, result: { turn: { id: "original-turn" } } })
+        .mockResolvedValueOnce({ method: "turn/completed", params: { threadId: "original-thread",
+          turn: { id: "original-turn", status: "failed", error: {
+            message: detail + ", url: https://gateway.invalid"
+          } } } })
+    };
+    const codec = codexAppServerCodec({ cwd: process.cwd(), model: "fixture", sandbox: "read-only" });
+    const opened = await codec.initialize(connection, session("codex", "pending:fixture"));
+    await expect(codec.submit(connection, opened, turn(1))).rejects.toMatchObject({
+      code, source, retryable, message
+    });
+  });
+
   const final = { id: "answer", type: "agentMessage", phase: "final_answer", text: "Verified result." };
   const progress = { id: "plan", type: "agentMessage", phase: "commentary", text: "I will verify it." };
   const user = { id: "user", type: "userMessage", content: [{ type: "text", text: "Original assignment." }] };
@@ -363,7 +396,58 @@ describe("ResidentTurnActivityClock", () => {
   });
 });
 
+describe("truncation outside Codex", () => {
+  it.each(["pi", "dsh"] as const)("rejects %s partial output without replaying the task", async harnessId => {
+    const pi = harnessId === "pi";
+    const codec = pi ? piRpcCodec() : dshSdkCodec();
+    const sessionId = harnessId + "-session";
+    const native = session(harnessId, sessionId);
+    let id = 0;
+    const frames = pi ? [
+      { id: "state-1", type: "response", command: "get_state", data: { isStreaming: false, sessionId } },
+      { id: "prompt-2", type: "response", command: "prompt", success: true },
+      { type: "agent_end", sessionId, messages: [{ role: "assistant", stopReason: "length" }] },
+      { id: "result-3", type: "response", command: "get_last_assistant_text", success: true, data: { text: "partial" } }
+    ] : [
+      { id: 1, result: { messageId: "msg-1" } },
+      { method: "session.status", params: { sessionId, status: "running" } },
+      { method: "session.event", params: { sessionId, event: { seq: 0, type: "turn/start", data: { turn: 1 } } } },
+      { method: "session.event", params: { sessionId, event: { seq: 1, type: "turn/end",
+        data: { turn: 1, reason: { kind: "max_output_tokens" } } } } }
+    ];
+    const connection = { requestId: () => ++id, send: vi.fn(), notify: vi.fn(), consumeInitializationNotifications: vi.fn(),
+      drainBufferedNotifications: vi.fn(), next: vi.fn(async () => frames.shift()!) };
+    if (pi) await codec.initialize(connection, native);
+    await expect(codec.submit(connection, native, turn(1))).rejects.toMatchObject({
+      code: "MODEL_OUTPUT_LIMIT_EXCEEDED", source: "gateway", retryable: false
+    });
+    expect(connection.send).toHaveBeenCalledTimes(pi ? 3 : 1);
+  });
+});
+
 describe.runIf(process.platform === "linux")("built-in resident native protocols", () => {
+  it.each([true, false])("requires confirmed tool completion before continuing a truncated native turn (%s)", async complete => {
+    const source = fakeSources["codex-app-server"]!
+      .replace("status:'completed',items:", "status:turn===1?'failed':'completed',error:{message:'Incomplete response returned, reason: max_output_tokens'},items:")
+      .replace("send({method:'item/completed'", `if (${complete}) send({method:'item/completed'`);
+    const child = await fakeNative("codex-app-server", source);
+    const outcomes: string[] = [];
+    const driver = await ResidentNativeDriver.open({ child, session: session("codex", "pending:fixture"),
+      codec: codexAppServerCodec({ cwd: process.cwd(), model: "fixture", sandbox: "read-only" }),
+      ownershipEpoch: 7, turnAuthority: { activate: async current => ({ inputId: current.inputId,
+        invocationId: current.invocationId, ownershipEpoch: 7,
+        release: async outcome => { outcomes.push(outcome); }
+      }) } });
+    try {
+      await expect(driver.submit(turn(1))).rejects.toMatchObject({
+        code: "MODEL_OUTPUT_LIMIT_EXCEEDED", retryable: false, ...(complete ? { details: { nativeTurnIdle: true } } : {})
+      });
+      expect(outcomes).toEqual([complete ? "truncated" : "failed"]);
+      expect((await driver.probe()).alive).toBe(complete);
+      if (complete) expect((await driver.submit(turn(2))).handoff).toBe("codex-2");
+    } finally { await driver.close(); }
+  });
+
   it.each([
     { pending: true, resumed: false, allocation: true, accepted: true },
     { pending: true, resumed: false, allocation: false, accepted: false },
@@ -1182,13 +1266,13 @@ describe.runIf(process.platform === "linux")("built-in resident native protocols
 
   it("retains a redacted provider reason after a terminal failed Codex turn", async () => {
     const source = fakeSources["codex-app-server"]!.replace("status:'completed',items:",
-      "status:'failed',error:{message:'rate limit: api_key=secret-fixture-value'},items:");
+      "status:'failed',error:{message:'unexpected gateway reply: api_key=secret-fixture-value'},items:");
     const child = await fakeNative("codex-app-server", source);
     const driver = await ResidentNativeDriver.open({ child, session: session("codex", "pending:fixture"),
       codec: codexAppServerCodec({ cwd: process.cwd(), model: "fixture", sandbox: "read-only" }),
       turnAuthority: inertAuthority(), ownershipEpoch: 1 });
     const failure = await driver.submit(turn(1)).catch(error => error as Error);
-    expect(failure.message).toContain("rate limit");
+    expect(failure.message).toContain("unexpected gateway reply");
     expect(failure.message).not.toContain("secret-fixture-value");
   });
 

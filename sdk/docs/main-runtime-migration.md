@@ -106,7 +106,12 @@ try {
 - harnesses() is asynchronous. Paths accept absolute native executables/JS CLIs, with packaged pi. Old executable+args is not falsely accepted after dropping args.
 - snapshot retains Git/runtime/collaboration/task/execution/PR/parallel/failure projections, without full Agent settings, gateway snapshots, or internal control context. Outputs/events/errors separately redact credentials.
 - events({afterSeq,follow:false}) fixes and pages the history boundary. Default subscription then replay avoids reconnect gaps. eventId, ownership/coordinator epoch, scope identity, and data.sourceType remain. Git-on completion does not require the old project.completed event; use wait()/snapshot().status.
-- wait returns on completion, terminal cancel, paused, or interrupted. AbortSignal stops consumers, not tasks. Git-on F13 cancel preserves state as paused / collaboration:user-cancelled for explicit resume; Git-off cancel is generally terminal. pause is safe-point pause, distinct from Stop.
+- `wait()` returns on completion, terminal cancellation, pause, interruption, or a pending question from Main.
+  When the status is `retrying`, the phase is `user-intervention-required`, and `userIntervention.status` is `pending`, the event stream also ends after the last available event.
+  Use `await run.respond(answer, { expectedInterventionId: userIntervention.id })` with the ID of the question the user saw, then call `run.wait()` again.
+  Existing calls to `respond(answer)` still work. Passing the ID prevents a delayed answer from reaching a newer question and lets an identical reply reuse the original receipt.
+- The `searchTree` in `run.snapshot()` holds the initial plan. Use `run.searchTree({ operation: "overview" })` for current state. See the [search tree reference in Chinese](search-tree.md).
+- `AbortSignal` stops the waiter or event consumer while the task keeps running. In both Git modes, Workflow v3 preserves state after a confirmed `cancel()` and returns `paused` / `collaboration:user-cancelled` for explicit `resume()`. Historical `cancelled` runs remain terminal. `pause()` waits for a safe point.
 - retryGitInitialization delegates idempotent retry, without recreating repositories or rerunning completed work. close wakes waiters. An unconfirmed resident Stop retains both the runtime directory guard and the physical database lock. An explicit close retry rechecks cleanup without relaunching work. Ordinary, scoped and Main routing opens share the coordinator’s drain.
 
 See packaged examples/main-runtime/workflow.json for a v3 implementation/audit group. Use the default start / --engine main, not legacy.

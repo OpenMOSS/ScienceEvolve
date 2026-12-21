@@ -1,8 +1,22 @@
 import { describe, expect, it } from "vitest";
 import { HarnessRuntimeError, ProtocolRecoveryExhaustedError, ProtocolToolArgumentsError,
-  formatHarnessError, harnessRecoveryDelayMs, proxyFailureError, transientHarnessFailure } from "../../src/core/harness-runtime/errors.js";
+  formatHarnessError, harnessRecoveryDelayMs, modelToolFormatError, proxyFailureError, transientHarnessFailure } from "../../src/core/harness-runtime/errors.js";
+import { modelFailurePresentation } from "../../src/core/internal/shared/project-balance.js";
 
 describe("shared Harness transport recovery", () => {
+  it("requires a native tool-format rejection, not a configuration wait, model quote or stale gateway cause", () => {
+    const detail = "Custom tool grammar formats are not supported";
+    const unsupported = new HarnessRuntimeError("HARNESS_CONTRACT_VIOLATION", detail);
+    const temporary = new HarnessRuntimeError("MODEL_PROVIDER_FAILED", "Gateway HTTP 503", {}, { cause: unsupported });
+    expect(modelFailurePresentation("configuration")).toBeUndefined();
+    expect(modelToolFormatError(new Error("Task output: " + detail))).toBeUndefined();
+    expect(modelToolFormatError(temporary)).toBeUndefined();
+    expect(transientHarnessFailure(temporary)).toBe(temporary);
+    const wrapped = modelToolFormatError(new Error("Scoped native turn failed", { cause: unsupported }));
+    expect(wrapped).toMatchObject({ code: "MODEL_TOOL_FORMAT_UNSUPPORTED", retryable: false });
+    expect(transientHarnessFailure(wrapped)).toBeUndefined();
+  });
+
   it("preserves the original parsing cause behind a recovery failure without credentials or cyclic causes", () => {
     const original = new Error("Invalid JSON at position 5564; Authorization: Bearer private-token");
     const recovery = new HarnessRuntimeError("SESSION_RESUME_FAILED", "Original Session recovery failed", {}, { cause: original });

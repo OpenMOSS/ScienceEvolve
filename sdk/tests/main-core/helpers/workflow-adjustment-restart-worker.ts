@@ -1,7 +1,6 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
 import { Orchestrator } from "../../../src/core/orchestrator.js";
 import { CollaborationRuntimeCoordinator, type CollaborationGitRuntime } from "../../../src/core/collaboration-runtime.js";
 import { createProductionCollaborationResidentLauncher } from "../../../src/core/collaboration-resident-launcher.js";
@@ -103,8 +102,9 @@ orchestrator = new Orchestrator(storage, new SkillCatalog([]), runner, { retryBa
 const snapshot = async () => {
   if (!projectId) throw new Error("Original project identity is not ready");
   const database = coordinator.database(), state = await storage.loadState(projectId);
-  const raw = new DatabaseSync(path.join(root, "collaboration-state.sqlite"), { readOnly: true });
-  const lease = raw.prepare("SELECT * FROM writer_service_owner").get(); raw.close();
+  // Ask the active writer so a concurrent exclusive commit cannot block a
+  // second SQLite connection opened solely for the test snapshot.
+  const lease = await database.writerLease();
   return { pid: process.pid, state, projection: await database.projectState(projectId), records: (await coordinator.getWorkflowAdjustments(state)).records,
     events: await database.eventsAfter(projectId, 0, 10_000), openCount, lease };
 };

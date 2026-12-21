@@ -2,7 +2,7 @@
 
 [← 返回 SDK README](../../../README_zh-CN.md) · [English](usage-en.md) | **简体中文**
 
-需要 Node >=24。Codex/DSH 按需安装；Pi 随包提供。
+需要 Node >=24。Codex、DSH 和 Antigravity（agy）按需安装。Pi 随包提供。
 每个 main dataDir 都是显式指定的绝对路径，不能复用 legacy/Web/其他 runtimeRevision 的数据。
 运行中同一目录只能有一个宿主。密钥不进入 workflow、需求或输出。
 
@@ -39,7 +39,7 @@ scievolve start workflow.json research_proposal.txt --data-dir /absolute/new-mai
 ```
 
 示例模板使用 high 思考选项，必须在导入前用 SDK_CODEX_REASONING_FILE（或 JSON）
-定义模型映射。使用其他 Harness 时换成 SDK_PI / SDK_DSH。
+定义模型映射。导入 Pi 或 DSH 的配置时换成 SDK_PI / SDK_DSH。
 例如上游确实支持 Responses reasoning.effort 时：
 
 ```json
@@ -53,6 +53,10 @@ option 并明确使用 Provider 默认策略。必须逐 Harness/model/option te
 
 profile 导入是 API-key 配置的一次性复制；不是 Codex 原生 OAuth 登录路线。
 API-key 自定义 provider 也用网关路线。model 不从 profile 默认值覆盖。
+
+使用 Antigravity 时，安装 `agy` 或设置 `SCIENCEEVOLVE_AGY_BIN`。用 `gateway add` 配置上游网关，
+用 `gateway test GATEWAY_ID --data-dir /absolute/new-main-data --model ACTUAL_MODEL --harness agy` 探测。
+Gemini 只用于 AGY 与本地代理之间的通信。上游协议选 `responses`、`chat-completions` 或 `anthropic-messages`。
 
 多网关使用 --gateway-bindings FILE（与 --gateway 互斥）：
 
@@ -116,8 +120,8 @@ scievolve run export RUN_ID --data-dir /absolute/new-main-data --output /absolut
 scievolve run sync-workspace RUN_ID --data-dir /absolute/new-main-data
 ```
 
-Git-off 显式 cancel 是不可恢复取消；Ctrl+C 是安全点暂停。Git-on cancel 是原生 Stop，
-确认后可 resume。安全暂停可能等当前调用结束；重复信号不强杀。CLI close 确认退出后
+两种 Git 模式的显式 cancel 都会请求停止，确认后可 resume。Ctrl+C 在 Git-off 模式下请求安全点暂停，
+在 Git-on 模式下请求停止。安全暂停可能等当前调用结束。重复信号不强杀。CLI close 确认退出后
 才打印彩色 resume 命令，保留 dataDir/runtime-config；stdout 保持 JSONL。
 run export 仅适用于已完成 Git-on，目标目录必须不存在；Git-off 在停机后复制所需交付文件。
 

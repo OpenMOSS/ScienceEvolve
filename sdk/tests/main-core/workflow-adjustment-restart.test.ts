@@ -105,7 +105,7 @@ describe("Workflow adjustment recovery through independent backend processes", (
     const input = await second.waitEvent("native-input");
     expect(input.instructions).toBe(mode === "withdraw" ? "Original Main instructions" : "Exact user instructions for the original next Main task");
     const admitted = await second.request("snapshot");
-    expect(admitted.lease.epoch).toBeGreaterThan(before.lease.epoch); expect(admitted.lease.instance_id).not.toBe(before.lease.instance_id);
+    expect(admitted.lease.epoch).toBeGreaterThan(before.lease.epoch); expect(admitted.lease.instanceId).not.toBe(before.lease.instanceId);
     expect(admitted.state.requirement).toBe(before.state.requirement); expect(admitted.state.cycle).toBe(before.state.cycle);
     expect(digest(immutable(admitted.records[0]))).toBe(originalRecord);
     expect(admitted.records[0].status).toBe(mode === "withdraw" ? "withdrawn" : "applied");

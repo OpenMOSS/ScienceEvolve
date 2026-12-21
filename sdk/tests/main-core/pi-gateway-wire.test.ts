@@ -17,10 +17,10 @@ import { HarnessRuntimeFacade } from "../../src/core/harness-runtime/runtime.js"
 import { startProtocolProxy } from "../../src/core/protocol-router.js";
 import type { AgentRunRequest, GatewayModelStreamEvent, GatewayUsageReport, ProjectState, TraceSink } from "../../src/core/types.js";
 
-const managedPi = path.resolve("../harness/pi/node_modules/@mariozechner/pi-coding-agent/dist/cli.js");
+const managedPi = path.resolve("../harness/pi/node_modules/.bin/pi");
 const sdkPackage = "@earendil-works/pi-coding-agent";
 const sdkPi = createRequire(import.meta.url).resolve.paths(sdkPackage)?.map(dir => path.join(dir, sdkPackage, "dist", "cli.js")).find(existsSync);
-const pi = sdkPi ?? managedPi;
+const pi = existsSync(managedPi) ? managedPi : sdkPi ?? managedPi;
 const paths = { responses: "/v1/responses", "chat-completions": "/v1/chat/completions", "anthropic-messages": "/v1/messages" };
 const answer = "The fixture file was read.";
 const args = { path: "wire input.txt", offset: 2, limit: 1 };
@@ -64,6 +64,7 @@ function providerFrames(protocol: AgentProtocol, tool?: string): string {
 const cases = [
   ["assistant", "chat-completions", "chat-completions"],
   ["assistant", "responses", "responses"],
+  ["assistant", "anthropic-messages", "anthropic-messages"],
   ["ordinary", "responses", "responses"],
   ["resident", "responses", "responses"],
   ["resident", "anthropic-messages", "anthropic-messages"],
@@ -79,8 +80,9 @@ it("rejects an unsupported gateway protocol before opening the Pi proxy", async 
   expect(protocolProxyFactory).not.toHaveBeenCalled();
 });
 
-it.skipIf(!existsSync(pi)).concurrent.each(cases)("installed Pi %s sends %s through the proxy to %s", async (mode, source, target) => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-gateway-wire-"));
+it.skipIf(!existsSync(pi)).concurrent.for(cases)("installed Pi %s sends %s through the proxy to %s", async ([mode, source, target], context) => {
+  if (mode === "resident" && process.platform !== "linux") context.skip("Resident launch fencing requires Linux process identity");
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "pi-gateway-wire-"));
   const projectId = "prj_" + randomUUID().replaceAll("-", "");
   const invocationId = "inv_" + randomUUID();
   const projectPath = path.join(root, projectId);
@@ -178,8 +180,11 @@ it.skipIf(!existsSync(pi)).concurrent.each(cases)("installed Pi %s sends %s thro
     expect(cliUrl.hostname).toBe("127.0.0.1");
     expect(cliUrl.port).not.toBe(String((upstream.address() as AddressInfo).port));
     expect(proxyPorts.size).toBe(1);
+    // Pi 1.x's Anthropic SDK can add its beta marker to the local request.
+    // The gateway-facing URL below must still be the exact canonical endpoint.
+    const sourcePath = source === "anthropic-messages" ? expect.stringMatching(/^\/v1\/messages(?:\?beta=true)?$/) : paths[source];
     for (const port of new Set([Number(cliUrl.port), ...proxyPorts])) {
-      expect(incoming.filter(req => req.port === port).map(req => req.path)).toEqual([paths[source], paths[source]]);
+      expect(incoming.filter(req => req.port === port).map(req => req.path)).toEqual([sourcePath, sourcePath]);
     }
     expect(observed).toEqual([false, true].map(hasResult => ({ path: paths[target], stream: true, hasResult })));
     expect(forwarded).toEqual([0, 1].map(() => expect.objectContaining({ harness: "pi", sourceProtocol: source, targetProtocol: target })));

@@ -30,7 +30,21 @@ describe("main workflow config uses main's actual contracts", () => {
     orchestration.gates[0].verifier = { kind: "code", interpreter: "node", code: "console.log(1)", output: "json" };
     expect(() => validateMainWorkflowConfig({ orchestration })).toThrow("actual predecessor");
   });
-  it("round-trips the optional search tree through shared validation and binding", () => {
+  it("preserves unified search nodes and validates the plan before starting a run", () => {
+    const root = { name: "Root" };
+    const plan = { id: "quality", name: "Quality", parentId: "root", hypothesis: "Lower error", required: true };
+    const review = { id: "check", name: "Review", parentId: "quality", reviewOf: "quality", origin: "suggested" };
+    const searchTree = { root, nodes: [plan, review] };
+    const config = validateMainWorkflowConfig({ searchTree });
+    expect(bindMainWorkflowConfig(config, { harness: "pi", model: "fixture" }).searchTree).toEqual(searchTree);
+    expect(validateMainWorkflowConfig(JSON.parse(JSON.stringify(config))).searchTree).toEqual(searchTree);
+    expect(validateMainWorkflowConfig({ searchTree: { root } }).searchTree).toEqual({ root, nodes: [] });
+    for (const nodes of [[{ ...plan, reviewOf: "missing" }], [{ ...plan, claim: {} }], [{ ...plan, result: 1 }]]) {
+      expect(() => validateMainWorkflowConfig({ searchTree: { root, nodes } })).toThrow();
+    }
+    expect(() => validateMainWorkflowConfig({ searchTree: { ...searchTree, directions: [] } })).toThrow();
+  });
+  it("keeps legacy direction plans readable through shared validation and binding", () => {
     const searchTree = { root: { name: "Root" }, directions: [{ id: "quality", kind: "direction", name: "Quality", parentId: "root" }] };
     const config = validateMainWorkflowConfig({ searchTree });
     expect(bindMainWorkflowConfig(config, { harness: "pi", model: "fixture" }).searchTree).toEqual(searchTree);

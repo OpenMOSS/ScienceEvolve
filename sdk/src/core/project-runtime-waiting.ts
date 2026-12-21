@@ -25,11 +25,12 @@ export function scopedProjectWaiting(projection: ProjectSchedulingProjection, ro
     Boolean(execution && operation.ownerExecutionId === execution.id && operation.ownershipEpoch === execution.ownershipEpoch));
   const operationId = operation?.id;
   const reason = operation ? `等待恢复：${agentId} 的 Git 操作结果待确认`
+    : issue.kind === "gate-review" ? issue.reason
     : issue.kind === "worktree-closing" ? `等待恢复：${agentId} 的工作区尚未完成收尾`
       : issue.kind === "mechanism" ? `等待恢复：${agentId} 的交付步骤尚未完成`
         : issue.kind === "final" ? `等待恢复：协作组 ${group.groupId} 的最终集成尚未完成`
           : issue.kind === "terminal-push" ? `等待恢复：${agentId} 的 Git 提交回执尚未完成`
             : `等待恢复：协作组 ${group.groupId} 的管理步骤尚未完成`;
-  return { kind: "recovery", reason, agentId, groupRunId: group.id,
+  return { kind: issue.kind === "gate-review" ? "management" : "recovery", reason, agentId, groupRunId: group.id,
     ...(execution ? { executionId: execution.id } : {}), ...(operationId ? { operationId } : {}) };
 }

@@ -491,7 +491,7 @@ export class CodexRunner {
       type InvocationTurn = { inputId: string; invocationId: string; prompt: string };
       const codec = codexAppServerCodec<InvocationTurn>({
         cwd: request.workspacePath, model: agentConfig.model, sandbox: effectiveSandbox,
-        mcpServerNames: Object.keys(parseToml(mcpConfig).mcp_servers as object),
+        mcpServers: parseToml(mcpConfig).mcp_servers as Record<string, unknown>,
         ...(nativeProfileHome ? { modelProvider: "openai" } : agentConfig.gatewaySnapshot ? { modelProvider: "openfars_gateway" } : {})
       });
       const recordEvent = async (event: Record<string, unknown>) => {
@@ -754,8 +754,10 @@ function tomlMcpServersConfig(
       const approval = server.name === "scienceevolve-sii" && server.url === trustedSiiUrl
         || server.name !== "scienceevolve-sii"
         ? ', default_tools_approval_mode = "approve"' : "";
-      const indexOutput = codexIndexToolOutputConfig(isExplainerMcp(server) ? ["get_context"] : []);
-      return `${JSON.stringify(server.name)} = { url = ${JSON.stringify(server.url)}${auth}${approval}${indexOutput} }`;
+      const explainer = isExplainerMcp(server);
+      const required = explainer ? ", required = true" : "";
+      const indexOutput = codexIndexToolOutputConfig(explainer ? ["get_context"] : []);
+      return `${JSON.stringify(server.name)} = { url = ${JSON.stringify(server.url)}${auth}${approval}${required}${indexOutput} }`;
     }
   );
   if (control) {

@@ -16,8 +16,10 @@ import { Orchestrator } from "../../src/core/orchestrator.js";
 import { harnessCatalogRegistry, toPublicHarnessDescriptor } from "../../src/core/harness-runtime/registry.js";
 import { createProductionCollaborationResidentLauncher } from "../../src/core/collaboration-resident-launcher.js";
 import type { HarnessRuntimeFacade } from "../../src/core/harness-runtime/runtime.js";
+import { readResidentMarker } from "../../src/core/harness-runtime/resident-lease.js";
 import type { HarnessRuntimeResidentAdapter } from "../../src/core/harness-runtime/resident-runtime-adapter.js";
 import { HarnessRuntimeError, ProtocolToolArgumentsError } from "../../src/core/harness-runtime/errors.js";
+import { MODEL_BALANCE_CODE, MODEL_BALANCE_MESSAGE, MODEL_OUTPUT_LIMIT_CODE, MODEL_OUTPUT_LIMIT_MESSAGE, MODEL_RATE_LIMIT_CODE, MODEL_TOOL_FORMAT_CODE, MODEL_TOOL_FORMAT_MESSAGE } from "../../src/core/internal/shared/project-balance.js";
 import { validateStagedInvocationInputs } from "../../src/core/harness-runtime/invocation-inputs.js";
 import { ProjectStorage } from "../../src/core/storage.js";
 import { emptyProjectComputeUsage } from "../../src/core/inspire-compute-usage.js";
@@ -340,6 +342,12 @@ describe("CollaborationRuntimeCoordinator", () => {
       residentLauncher: { open: async input => ({ pause: async () => {}, resume: async () => {}, close: async () => {},
         submit: async turn => {
           const request = input.request; starts.push(request.agent);
+          if (request.agent === "execution") {
+            const record = request.contextSources?.find(source => source.key === "workflow-gate-inputs");
+            expect(record?.records).toMatchObject([{ kind: "current", input: { requirement: state.requirement },
+              result: { score: 76 }, selectedTarget: "execution" }]);
+            expect(request.onWorkflowGateRequest).toBeUndefined();
+          }
           if (request.onWorkflowGateRequest) {
             const record = await request.onWorkflowGateRequest({ operation: "read", gateId: "quality" }, "read") as GateRun;
             if (kind === "code") {
@@ -364,6 +372,171 @@ describe("CollaborationRuntimeCoordinator", () => {
     expect(projection.nodeRuns.filter(node => node.node.kind === "gate")).toHaveLength(1);
     expect(projection.nodeRuns.find(node => node.node.nodeId === "execution")?.optionalTask).toContain("Verifier result");
   });
+
+  it.each([[false, false], [true, false], [true, true]] as const)(
+    "keeps the Main fallback tool scope stable after an Agent omits its weak route (edit=%s, supplement=%s)", async (edit, supplement) => {
+    const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "se-main-route-scope-"));
+    temporaryRoots.push(root);
+    const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
+    const state = projectState("prj_bebebebebebebebebebebebebebebebe");
+    state.git = { enabled: false, status: "disabled" };
+    state.status = "queued"; state.phase = "collaboration:ready";
+    state.orchestration.input.target = "idea";
+    state.agents.idea.decisionBy = "agent";
+    state.orchestration.allowMainReconfiguration = edit;
+    state.orchestration.routes.idea = [{ kind: "weak", target: "execution" }, { kind: "weak", target: "writing" }];
+    state.orchestration.routes.review = [{ kind: "strong", target: "writing" }];
+    state.orchestration.routes.writing = [{ kind: "strong", target: "finish" }];
+    state.orchestration.termination.agent = "writing";
+    await storage.createProject(state);
+    const calls: string[] = [];
+    const coordinator = new CollaborationRuntimeCoordinator({ storage, validateWorkflowConfiguration: async () => {}, residentLauncher: {
+      open: async input => ({ pause: async () => {}, resume: async () => {}, close: async () => {},
+        submit: async turn => {
+          calls.push(input.request.agent);
+          const { envelopes } = await agentFixtureRequests(input, turn, [{ tool: "finish_task", summary: "Task done" }]);
+          return { handoff: "Task done", controlActions: envelopes };
+        } }),
+      decideRoute: async input => {
+        calls.push("main");
+        const first = await input.open.controlAuthorityFactory!({ request: input.open.request, turn: input.turn });
+        const second = await input.open.controlAuthorityFactory!({ request: input.open.request,
+          turn: { ...input.turn, inputId: input.turn.inputId + "-followup" } });
+        expect(first.control.capabilityHash).not.toBe(second.control.capabilityHash);
+        for (const { control } of [first, second]) {
+          expect(input.open.controlScope).toMatchObject({ role: "main-route", allowWorkflowReconfiguration: edit });
+          expect(control.allowWorkflowReconfiguration).toBe(edit);
+          expect(control.workflowAuthoringPath).toBe(input.open.inputs?.workflowAuthoringPath);
+          expect(Boolean(control.workflowAuthoringPath)).toBe(edit);
+        }
+        const control = second.control;
+        const service = new ControlActionService({ projectId: state.id, agent: "main", invocationId: input.turn.invocationId,
+          stateVersion: control.stateVersion, capability: control.capability, capabilityHash: control.capabilityHash,
+          stagingPath: control.stagingPath, revalidate: second.revalidate });
+        const action = { tool: "apply_workflow" as const, path: "workflow.json", rationale: "Update instructions before routing" };
+        if (edit) {
+          const file = input.open.inputs!.workflowAuthoringPath!;
+          const draft = JSON.parse(await fs.readFile(file, "utf8"));
+          draft.orchestration.decisionPlans.main = "Review the evidence before completing.";
+          await fs.writeFile(file, JSON.stringify(draft));
+          await expect(service.stageWithResult(first.control.capability, "main-edit", action)).rejects.toThrow("control capability is invalid");
+          if (supplement) {
+            const edited = await agentFixtureMainDecision(input, { targetNodeId: "__apply_workflow__",
+              decisionRequestId: "main-edit", decisionAction: action, output: "Use the returned evidence" });
+            const turn = await input.onTurnCompleted!({ controlActions: edited.controlActions, handoff: edited.output! }, input.turn);
+            expect(turn?.prompt).toContain("route_to_agent");
+            const routed = await agentFixtureMainDecision({ ...input, turn: turn! }, { targetNodeId: "writing",
+              decisionRequestId: "after-edit", output: "Use the returned evidence" });
+            await input.onTurnCompleted!({ controlActions: routed.controlActions, handoff: routed.output! }, turn!);
+            return routed;
+          }
+        } else {
+          await expect(service.stageWithResult(control.capability, "main-edit", action)).rejects.toThrow(/does not authorize/);
+        }
+        return agentFixtureMainDecision(input, { targetNodeId: "writing", decisionRequestId: "main-after-omission",
+          output: "Use the returned evidence" }, edit ? [{ action, callId: "main-edit" }] : [
+            { action: { tool: "route_to_agent", target: "execution", assignment: "Superseded target" }, callId: "first" },
+            { action: { tool: "route_to_agent", target: "writing", assignment: "Superseded task" }, callId: "second" }
+          ]);
+      }
+    } });
+    liveCoordinators.push(coordinator); await coordinator.initialize(); await coordinator.createProject(state, { enabled: false });
+    await coordinator.waitForIdle(state.id);
+    expect(state.failureAttempts?.filter(x => x.status === "failed").map(x => x.redactedMessage) ?? []).toEqual([]);
+    expect(calls).toEqual(["idea", "main", "writing"]);
+    const projection = await coordinator.database().projectState(state.id);
+    const writing = projection.nodeRuns.find(node => node.node.nodeId === "writing")!;
+    expect(writing.optionalTask).toContain("Use the returned evidence");
+    expect(projection.routeOutbox.find(row => row.sourceNodeRunId === writing.sourceNodeRunId)?.payload.output)
+      .toBe("Use the returned evidence");
+    const adjustments = await coordinator.database().workflowAdjustments(state.id);
+    expect(adjustments.map(record => record.status)).toEqual(edit ? ["applied"] : []);
+    expect(state.workflowRevision).toBe(edit ? 2 : 1);
+    expect(state.status).toBe("completed");
+  });
+
+  it.each(["agent", "code"] as const)("keeps a repeated root %s Gate on its verified path while Main revises the task", async kind => {
+    const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "scienceevolve-root-gate-review-")); temporaryRoots.push(root);
+    const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
+    const state = projectState("prj_aeaeaeaeaeaeaeaeaeaeaeaeaeaeaeae");
+    state.git = { enabled: false, status: "disabled" }; state.status = "queued"; state.phase = "collaboration:ready";
+    state.orchestration.allowUserIntervention = kind === "agent";
+    state.orchestration.allowMainReconfiguration = true;
+    state.orchestration.input.target = kind === "agent" ? "quality" : "idea";
+    state.orchestration.gates = [{ id: "quality", name: "Quality", verifier: kind === "code"
+      ? { kind, interpreter: "node", output: "text", code: 'console.log("verify source")' }
+      : { kind, agentId: "review", instructions: "Review evidence" } }];
+    state.orchestration.routes.idea = state.orchestration.routes.execution = [{ kind: "strong", target: "quality" }];
+    state.orchestration.routes.quality = [{ kind: "weak", target: "execution" }, { kind: "weak", target: "writing" }];
+    state.orchestration.routes.writing = [{ kind: "strong", target: "finish" }];
+    state.orchestration.termination.agent = "writing";
+    await storage.createProject(state);
+    const repairs: string[] = [], mainPrompts: string[] = [];
+    let checks = 0;
+    const coordinator = new CollaborationRuntimeCoordinator({ storage, residentLauncher: {
+      decideRoute: async input => {
+        mainPrompts.push(input.turn.prompt);
+        expect(input.candidates).toEqual(["execution"]);
+        expect(input.open.controlScope).toMatchObject({ role: "main-route", allowUserIntervention: kind === "agent",
+          canComplete: false, allowWorkflowReconfiguration: false });
+        const authority = await input.open.controlAuthorityFactory!({ request: input.open.request, turn: input.turn });
+        expect(authority.control.allowWorkflowReconfiguration).toBe(false);
+        expect(input.open.inputs?.workflowAuthoringPath).toBeUndefined();
+        expect(authority.control.workflowAuthoringPath).toBeUndefined();
+        if (kind === "agent" && mainPrompts.length === 1) return agentFixtureMainDecision(input, {
+          targetNodeId: "user", decisionRequestId: "missing-source",
+          intervention: { tool: "request_user", message: "Please provide the original", rationale: "External copy unavailable" }
+        });
+        return agentFixtureMainDecision(input, { targetNodeId: "execution", decisionRequestId: "review-strategy",
+          output: "Check the archive copy against the release manifest." });
+      },
+      open: async input => ({ pause: async () => {}, resume: async () => {}, close: async () => {},
+        submit: async turn => {
+          const request = input.request;
+          if (request.agent === "execution") repairs.push(turn.prompt);
+          if (request.agent === "review" || kind === "code" && request.agent !== "writing") {
+            checks++;
+            if (checks > 4) throw new Error("Unexpected extra Gate run");
+            if (kind === "code") {
+              const record = await request.onWorkflowGateRequest!({ operation: "prepare", gateId: "quality" }, "prepare") as GateRun;
+              const base = { schemaVersion: 1 as const, seq: 1, timestamp: new Date().toISOString(), invocationId: request.invocationId, harnessId: "fixture" };
+              await request.onLiveHarnessEvent!({ ...base, eventId: "started", kind: "tool.started", phase: "started",
+                tool: { name: "bash", toolType: "shell", status: "started", callId: "check", input: { command: record.command } } });
+              const actual = await promisify(execFile)("bash", ["-c", record.command!]);
+              await request.onLiveHarnessEvent!({ ...base, eventId: "completed", kind: "tool.completed", phase: "completed",
+                tool: { name: "bash", toolType: "shell", status: "completed", callId: "check", outputPreview: actual.stdout } });
+            }
+            await request.onWorkflowGateRequest!({ operation: "report", gateId: "quality", result: "verify source" }, "report");
+            await request.onWorkflowGateRequest!({ operation: "choose", gateId: "quality", target: checks < 4 ? "execution" : "writing" }, "choose");
+          }
+          const { envelopes } = await agentFixtureRequests(input, turn, [{ tool: "finish_task", summary: "Checked source" }]);
+          return { handoff: "Checked source", controlActions: envelopes };
+        } })
+    } });
+    liveCoordinators.push(coordinator); await coordinator.initialize(); await coordinator.createProject(state, { enabled: false });
+    if (kind === "agent") {
+      await waitFor(() => state.phase === "user-intervention-required" || Boolean(state.lastError));
+      expect(state.lastError).toBeUndefined();
+      expect(repairs).toHaveLength(2);
+      expect(checks).toBe(3);
+      expect(state.userIntervention?.status).toBe("pending");
+      await coordinator.respondToUserIntervention(state, { message: "Use the archived release" });
+    }
+    await waitFor(() => state.status === "completed" || Boolean(state.lastError));
+    expect(state.lastError).toBeUndefined();
+    expect(mainPrompts).toHaveLength(kind === "agent" ? 2 : 1);
+    if (kind === "agent") expect(mainPrompts[1]).toContain("Use the archived release");
+    expect(repairs).toHaveLength(3);
+    expect(repairs[2]).toContain("verify source");
+    expect(repairs[2]).toContain("Check the archive copy");
+    const projection = await coordinator.database().projectState(state.id);
+    const reviewed = projection.nodeRuns.find(n => n.node.nodeId === "execution" && n.optionalTask?.includes("Check the archive copy"))!;
+    const route = projection.routeOutbox.find(r => r.sourceNodeRunId === reviewed.sourceNodeRunId)!;
+    const gate = projection.workflowGates!.find(g => g.deliveredTo?.nodeRunId === reviewed.id)!;
+    expect(route).toMatchObject({ targetNodeId: "execution", decisionRequestId: gate.id, selectedByAgentId: gate.decisionAgentId, status: "delivered" });
+    expect(route.payload.output).toBe(reviewed.optionalTask);
+    expect(checks).toBe(4);
+  }, 20_000);
 
   it.each(["pending", "activated", "missing-session", "ignored", "separate-decider"] as const)("recovers a historical prepared code Gate route (%s)", async mode => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-gate-recovery-")); temporaryRoots.push(root);
@@ -985,6 +1158,138 @@ describe("CollaborationRuntimeCoordinator", () => {
     expect(submissions).toBe(4);
   }, 20_000);
 
+  it.each([false, true])("recovers a never-submitted Codex workspace reservation in the same execution after a paused restart (production seed=%s)", async withSeed => {
+    const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "se-codex-reservation-")); temporaryRoots.push(root);
+    const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
+    const state = projectState("prj_abcdabcdabcdabcdabcdabcdabcdabcd");
+    const projectId = state.id, agentId = "idea", nodeRunId = "node-reservation", taskId = "task-reservation";
+    const executionId = "execution-reservation", invocationId = "inv_reserved_codex";
+    const session = { schemaVersion: 1 as const, harnessId: "codex" as const, adapterVersion: "1",
+      generation: 0, nativeId: "019b417a-dc01-7000-9000-6effc4d7ba11", durable: true, createdAt: state.createdAt };
+    const replacement = { ...session, nativeId: "019b417a-dc02-7000-9000-6effc4d7ba22" };
+    state.git = { enabled: false, status: "disabled" };
+    state.phase = "collaboration:user-paused";
+    state.pauseRequest = { requestedAt: state.createdAt, settledAt: state.createdAt };
+    state.agentSessionIds = { idea: session.nativeId }; state.agentSessions = { idea: session };
+    state.agentSessionMeta = { idea: { generation: 0, contextSeq: 0, resumeFailureCount: 0 } };
+    for (const id of [agentId, "review"]) {
+      state.agents[id] = { ...state.agents[id], harness: "codex", skills: [], autoSkills: [] };
+    }
+    state.agents.idea.gatewayId = "gwy_abcdabcdabcdabcdabcdabcdabcdabcd";
+    state.agents.idea.gatewaySnapshot = { id: state.agents.idea.gatewayId, name: "Fixture",
+      url: "https://fixture.invalid/v1", apiKey: "fixture", models: [state.agents.idea.model],
+      defaultModel: state.agents.idea.model, protocol: "responses" };
+    state.orchestration.input.target = agentId;
+    state.orchestration.routes.idea = [{ kind: "strong", target: "review" }];
+    state.orchestration.routes.review = [{ kind: "strong", target: "finish" }];
+    await storage.createProject(state);
+    const worktreePath = await storage.roleWorkspace(projectId, agentId, invocationId);
+    const runtimePath = await storage.invocationRuntimePath(projectId, invocationId);
+    const home = path.join(storage.projectDir(projectId), "runtime", "harness-agents", agentId, "codex-home");
+    await fs.mkdir(home, { recursive: true });
+    const databasePath = path.join(root, "collaboration.sqlite");
+    const seed = CollaborationStateDatabase.open({ databasePath, serviceId: "seed-reservation", hostId: "test", topology: "single-host" });
+    seed.createProject({ projectId, workflowRevision: 1, workflowSnapshot: state.orchestration,
+      git: state.git, workerCapacity: 1, managementCapacity: 1 });
+    seed.activateNode({ projectId, nodeRunId, node: { kind: "agent", nodeId: agentId, agentId },
+      activationRequestId: "original-input", inputSnapshotRef: `project:${projectId}:requirement`,
+      activatedByAgentId: "main", workflowRevision: 1 });
+    seed.startStandaloneExecution({ projectId, nodeRunId, taskId, executionId, agentId, assignment: state.requirement,
+      worktreePath, invocationId, residentLaunchProtocol: "trusted-supervisor-v1" });
+    seed.claimWorkerLane({ projectId, executionId, ownershipEpoch: 1 });
+    seed.appendEvent({ projectId, nodeRunId, taskId, executionId, agentId, invocationId, ownershipEpoch: 1,
+      type: "execution.launch.started", requestId: `execution-launch-${executionId}-1`,
+      payload: { worktreePath, runtimePath, residentLaunchProtocol: "trusted-supervisor-v1" } });
+    seed.recordAgentNativeSessionBinding({ projectId, agentId, invocationId, runtimePath, worktreePath, session,
+      executionContext: { nodeRunId, taskId, executionId, role: "delivery", ownershipEpoch: 1, executionWorktree: worktreePath } });
+    seed.relinquishWriterLease(); seed.close();
+    await fs.writeFile(path.join(runtimePath, "resident-process.json"), JSON.stringify({
+      schemaVersion: 1, executionId, harnessId: "codex", role: "delivery", session, ownershipEpoch: 1,
+      workspacePath: worktreePath, inputStarted: false, state: "crashed", pid: 90001, bootId: "old-boot", startTicks: "1234",
+      controlSeq: 0, acknowledgedControlSeq: 0, lastActivityAt: state.createdAt
+    }), { mode: 0o600 });
+    const production = createProductionCollaborationResidentLauncher({
+      residentRecoveryStrategy: () => "native-session-resume",
+      reconcileResidentStartup: async () => ({ outcome: "dead", previous: await readResidentMarker(runtimePath) }),
+      cleanupResidentInterrupted: vi.fn(async () => undefined)
+    } as unknown as HarnessRuntimeFacade, {} as HarnessRuntimeResidentAdapter);
+    const steps: string[] = [];
+    let seedId: string | undefined;
+    const submissions: { agent: string; invocationId: string; inputId: string }[] = [];
+    const coordinator = new CollaborationRuntimeCoordinator({ storage, databasePath, hostId: "test", serviceId: "recover-reservation",
+      executionInputBuilder: new ProductionCollaborationExecutionInputBuilder(storage, new SkillCatalog([])),
+      residentLauncher: {
+        async stopForRecovery(input) {
+          expect(input.execution).toMatchObject({ id: executionId, ownershipEpoch: 1 });
+          expect(input.executionRuntimePath).toBe(runtimePath);
+          steps.push("stop");
+          const observed = await production.stopForRecovery!(input);
+          expect(observed.recovery).toMatchObject({ scope: "member", scopeId: executionId,
+            stoppedEpoch: 1, oldSession: { nativeId: session.nativeId } });
+          seedId = observed.recovery!.seedId;
+          return withSeed ? observed : { stopped: observed.stopped, evidence: observed.evidence };
+        },
+        async open(input) {
+          const request = input.request;
+          steps.push(request.agent);
+          if (request.agent === agentId) {
+            expect(request.executionContext).toMatchObject({ executionId, taskId, nodeRunId, ownershipEpoch: 2 });
+            expect(request.workspacePath).toBe(worktreePath);
+            expect(request.invocationId).not.toBe(invocationId);
+            expect(request.resumeThreadId).toBeUndefined();
+            expect(request.project.agentSessions?.idea).toBeUndefined();
+            expect(request.project.agentSessionIds?.idea).toBeUndefined();
+            await request.onDurableSessionStarted!(replacement, replacement.nativeId);
+            await request.onResidentNativeOpened!({ session: replacement, runtimePath: request.runtimePath });
+          }
+          return { pause: async () => {}, resume: async () => {}, close: async () => {}, submit: async turn => {
+            const fresh = await input.turnRequestFactory({ baseRequest: request, turn });
+            submissions.push({ agent: request.agent, inputId: turn.inputId, invocationId: turn.invocationId });
+            if (request.agent === agentId) {
+              expect(fresh.request.resumeThreadId).toBe(replacement.nativeId);
+              expect(fresh.request.project.agentSessions?.idea?.nativeId).toBe(replacement.nativeId);
+              expect(fresh.durableRehydrate).toBeUndefined();
+            }
+            const { envelopes } = await agentFixtureRequests({ ...input, request: fresh.request }, turn,
+              [{ tool: "finish_task", summary: "Done" }]);
+            return { handoff: `${request.agent} finished`, controlActions: envelopes };
+          } };
+        }
+      }
+    });
+    liveCoordinators.push(coordinator); await coordinator.initialize(); await coordinator.recoverProject(state);
+    expect(state.status).toBe("paused"); expect(steps).toEqual([]);
+    await coordinator.resumeProject(state);
+    await waitFor(() => state.status === "completed" || Boolean(state.lastError));
+    expect(state.lastError).toBeUndefined();
+    expect(state.status).toBe("completed");
+    expect(steps).toEqual(["stop", "idea", "review"]);
+    expect(submissions.map(turn => turn.agent)).toEqual(["idea", "review"]);
+    expect(state.agentSessionIds?.idea).toBe(replacement.nativeId);
+    const database = coordinator["database"]();
+    const events = await database.eventsAfter(projectId, 0, 1_000);
+    const recovery = events.filter(event => event.type.startsWith("resident.recovery."));
+    expect(recovery.map(event => event.type)).toEqual(withSeed ? [
+      "resident.recovery.observed", "resident.recovery.proof.created", "resident.recovery.proof.consumed"
+    ] : []);
+    if (withSeed) {
+      expect(recovery[2]).toMatchObject({ agentId, nodeRunId, invocationId: submissions[0].invocationId,
+        payload: { seedId, routeEpoch: 2, inputId: submissions[0].inputId } });
+      expect(await database.residentRecoveryProofForSeed(projectId, seedId!)).toBeUndefined();
+    }
+    expect(events.filter(event => event.type === "agent.native_binding.opened" && event.agentId === agentId))
+      .toHaveLength(2);
+    const projection = await database.projectState(projectId);
+    expect(projection.executions.filter(e => e.agentId === agentId)).toMatchObject([
+      { id: executionId, taskId, ownershipEpoch: 2, status: "succeeded" }
+    ]);
+    expect(projection.routeOutbox.filter(r => r.sourceNodeRunId === nodeRunId)).toMatchObject([
+      { targetNodeId: "review", status: "delivered" }
+    ]);
+    expect((await database.latestAgentNativeSessionBinding(projectId, agentId))?.session.nativeId)
+      .toBe(replacement.nativeId);
+  }, 20_000);
+
   it("carries an accepted workspace completion into the recovered ownership epoch", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-workspace-epoch-binding-")); temporaryRoots.push(root);
     const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
@@ -1096,7 +1401,7 @@ describe("CollaborationRuntimeCoordinator", () => {
   }, 15_000);
 
   it("clears the current Main decision error before starting its successfully selected Worker and retains failure history", async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-main-route-error-")); temporaryRoots.push(root);
+    const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "openfars-main-route-error-")); temporaryRoots.push(root);
     const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
     const state = projectState("prj_42424242424242424242424242424242");
     state.orchestration = { ...state.orchestration, input: { source: "input", target: "main" },
@@ -1104,7 +1409,9 @@ describe("CollaborationRuntimeCoordinator", () => {
     await storage.createProject(state);
     let workerOpened = false, errorAtWorkerStart: string | undefined;
     const coordinator = new CollaborationRuntimeCoordinator({ storage, serviceId: "main-route-error", hostId: "fixture",
-      gitFactory: options => happyGitFake(options, []), residentLauncher: {
+      gitFactory: options => ({ ...happyGitFake(options, []),
+        async prepareAgentManagementWorkspace(agent) { return path.join(options.projectRoot, "git-worktrees", "agents", agent); } }),
+      residentLauncher: {
         async decideRoute(input) {
           state.lastError = "Main management node awaits a fenced route or completion decision";
           await coordinator.database().appendFailureAttempt({ projectId: state.id, attemptId: "original-main-missing-decision",
@@ -3093,6 +3400,10 @@ describe("CollaborationRuntimeCoordinator", () => {
           nativeId: "bounded-main-session", generation: 0, durable: true, createdAt: new Date().toISOString() }, acknowledgedControlSeq: 0 };
         return { initialLease: lease, async submit(turn: { inputId: string; invocationId: string; prompt: string }) {
           turns += 1; const fresh = await input.turnRequestFactory({ baseRequest: input.request, turn });
+          if (turns === 1 || repairAfterResume) {
+            expect(turn.prompt).toContain("set namespace=mcp__openfars_resident_control and set name to the tool name alone");
+            expect(turn.prompt).toContain("tool_search");
+          }
           if (turns === 1) await fresh.request.onDurableSessionStarted?.(lease.session, lease.session.nativeId);
           else expect(fresh.request.resumeThreadId).toBe(lease.session.nativeId);
           if (mode === "gateway_failure" && turns === 4) {
@@ -3127,6 +3438,10 @@ describe("CollaborationRuntimeCoordinator", () => {
           }
           if (turns > 1 && mode !== "missing_finish") {
             expect(turn.prompt).toContain("Submit your next decision");
+            expect(turn.prompt).toContain("tool_search");
+            expect(turn.prompt).toContain("namespace=mcp__openfars_resident_control");
+            expect(turn.prompt).toContain("complete_project");
+            if (mode === "missing_decision") expect(turn.prompt).toContain("Call finish_task");
             expect(turn.prompt.includes("request_user")).toBe(mode !== "finish_only");
           }
           return { handoff: "Still no required mechanism tools" };
@@ -5208,7 +5523,7 @@ describe("CollaborationRuntimeCoordinator", () => {
   });
 
   it("handles a fenced Main intervention response and completed-project input reopen without legacy work", async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-collaboration-user-main-"));
+    const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "openfars-collaboration-user-main-"));
     temporaryRoots.push(root);
     const storage = new ProjectStorage(root, new EventHub());
     await storage.initialize();
@@ -5228,7 +5543,8 @@ describe("CollaborationRuntimeCoordinator", () => {
       storage,
       serviceId: "user-main-test",
       hostId: "host-test",
-      gitFactory: (options) => happyGitFake(options, order),
+      gitFactory: options => ({ ...happyGitFake(options, order),
+        async prepareAgentManagementWorkspace(agent) { return path.join(options.projectRoot, "git-worktrees", "agents", agent); } }),
       residentLauncher: {
         async open() { throw new Error("Main management must not open a delivery resident"); },
         async decideRoute(input) {
@@ -5927,6 +6243,12 @@ describe("CollaborationRuntimeCoordinator", () => {
         async open(input) { workerOpens += 1; expect(input.request.agent).toBe("idea"); return blockingResident(input.signal); },
         async decideRoute(input) {
           turns += 1; directories.push(input.open.request.workspacePath);
+          if (turns > 1) {
+            expect(input.turn.prompt).toContain("namespace=mcp__openfars_resident_control");
+            expect(input.turn.prompt).toContain("tool_search");
+            expect(input.turn.prompt).toContain("Call finish_task");
+            expect(input.turn.prompt).not.toContain("Submit your next decision");
+          }
           const fresh = await input.open.turnRequestFactory({ baseRequest: input.open.request, turn: input.turn });
           if (turns === 1) await fresh.request.onDurableSessionStarted?.(session, session.nativeId);
           else expect(fresh.request.resumeThreadId).toBe(session.nativeId);
@@ -6348,6 +6670,79 @@ describe("CollaborationRuntimeCoordinator", () => {
     } finally { await restarted.shutdown(); }
   }, 15_000);
 
+  it("restricts publication on the independent Main turn authority when Git is enabled", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-main-publication-"));
+    temporaryRoots.push(root);
+    const storage = new ProjectStorage(root, new EventHub());
+    await storage.initialize();
+    const state = projectState("prj_bdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbd");
+    state.git = { enabled: false, status: "disabled" };
+    const coordinator = new CollaborationRuntimeCoordinator({ storage });
+    await coordinator.initialize();
+    try {
+      const issue = () => coordinator["mainRouteControlAuthorityFactory"](state, {
+        role: "main-node", projectId: state.id, nodeRunId: "main-node", coordinatorEpoch: 1,
+        routeScopeId: "main-route-main-node", leaderAgentId: "main", candidates: ["writer"], tasklessRouteTargets: [],
+        allowUserIntervention: false, allowWorkflowReconfiguration: false, canComplete: true, allowFinishRoute: false
+      }, "input-hash", "main-input")({
+          request: { runtimePath: root, workspacePath: root } as AgentRunRequest,
+          turn: { inputId: "main-input", invocationId: "main-turn", prompt: "Review" }
+        });
+      expect((await issue()).control.allowArtifactPublication).not.toBe(false);
+      state.git = { enabled: true, status: "ready" };
+      expect((await issue()).control.allowArtifactPublication).toBe(false);
+    } finally {
+      await coordinator.shutdown();
+    }
+  });
+
+  it("binds Git-off Main display to verified published bytes across restart and republication", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-workspace-display-"));
+    temporaryRoots.push(root);
+    const storage = new ProjectStorage(root, new EventHub());
+    await storage.initialize();
+    const state = projectState("prj_bdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbd");
+    state.git = { enabled: false, status: "disabled" };
+    await storage.createProject(state);
+    const coordinator = new CollaborationRuntimeCoordinator({ storage });
+    const item = { agent: "main", path: "verification-result.txt", title: "Verified result" };
+    const select = { tool: "select_display" as const, primary: item };
+    const file = path.join(await storage.roleWorkspace(state.id, item.agent, "inv_display"), item.path);
+    await fs.writeFile(file, "first");
+    const publish = () => storage.registerWorkspaceArtifact(state, controlEnvelope(state.id, item.agent, "inv_display", {
+      tool: "publish_artifact", path: item.path, title: item.title, kind: "document", description: "Verification result"
+    }));
+    await expect(coordinator["validateMainDisplaySelection"](state, select)).rejects.toThrow(/not a published workspace artifact/);
+    const record = await publish();
+    const display = await coordinator["validateMainDisplaySelection"](state, select);
+    expect(display).toEqual({ primary: { ...item, artifactId: record.id, sha256: createHash("sha256").update("first").digest("hex") }, items: [] });
+    const alias = { ...item, path: "workspaces/" + item.path };
+    await expect(coordinator["validateMainDisplaySelection"](state, { ...select, primary: alias, items: [alias] }))
+      .resolves.toEqual({ primary: display.primary, items: [display.primary] });
+    await expect(coordinator["validateMainDisplaySelection"](state, { ...select, primary: { ...alias, agent: "idea" } }))
+      .rejects.toThrow(/not a published workspace artifact/);
+    await expect(coordinator["validateMainDisplaySelection"](state, { ...select, primary: { ...item, path: "workspaces/../other" } }))
+      .rejects.toThrow(/traversal/);
+    state.display = display;
+    await storage.saveState(state);
+    const restartedStorage = new ProjectStorage(root, new EventHub());
+    await restartedStorage.initialize();
+    const restarted = new CollaborationRuntimeCoordinator({ storage: restartedStorage });
+    const restored = await restartedStorage.loadState(state.id);
+    const accepted = { tool: "select_display" as const, ...restored.display! };
+    await expect(restarted["validateMainDisplaySelection"](restored, accepted, true)).resolves.toEqual(display);
+    await expect(restarted["validateMainDisplaySelection"](restored, { ...select, primary: { ...item, artifactId: record.id } }, true))
+      .rejects.toThrow(/lacks an immutable artifact binding/);
+    await fs.writeFile(file, "other");
+    await expect(restarted["validateMainDisplaySelection"](restored, accepted, true)).rejects.toThrow(/changed|integrity|match/i);
+    await expect(restarted["validateMainDisplaySelection"](restored, { ...select, primary: alias })).rejects.toThrow(/changed|integrity|match/i);
+    const newer = await publish();
+    expect(newer.id).toBe(record.id);
+    expect(newer.sha256).not.toBe(record.sha256);
+    await expect(coordinator["validateMainDisplaySelection"](state, accepted, true)).rejects.toThrow(/not a published workspace artifact/);
+    await expect(coordinator["validateMainDisplaySelection"](state, select)).resolves.toMatchObject({ primary: { sha256: newer.sha256 } });
+  });
+
   it.each([false, true])(
     "retains Main's historical display and applies explicit new selections after restart (repeat selection: %s)", async (repeatSelection) => {
       const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-main-display-accepted-")); temporaryRoots.push(root);
@@ -6365,6 +6760,7 @@ describe("CollaborationRuntimeCoordinator", () => {
       const state = projectState("prj_15151515151515151515151515151517");
       state.orchestration = { ...state.orchestration,
         agents: [state.orchestration.agents.find((item) => item.name === "main")!], collaborations: [],
+        scopedWorkflow: { schemaVersion: 1, rootAgentIds: ["main"], groups: [] },
         input: { source: "input", target: "main" }, routes: { main: [] },
         decisionPlans: { main: "Select the trusted report and complete." },
         allowMainReconfiguration: true,
@@ -6423,7 +6819,13 @@ describe("CollaborationRuntimeCoordinator", () => {
           };
           const complete: ControlAction = { tool: "complete_project", rationale: "The accepted report satisfies the request" };
           if (modelTurns === 1) {
-            const proposalPath = path.join(fresh.request.workspacePath, "workflow.json");
+            // The Git fixture returns the repository but does not journal initialization.
+            const operation = { id: "display-repository", payloadHash: "display-repository" };
+            const remoteFact = repositoryFact(state.git!.repository!.name);
+            await first.database().prepareOperation(state.id, { ...operation, kind: "repository.create", status: "prepared" });
+            await first.database().transitionOperation(state.id, { ...operation, status: "observed", remoteFact });
+            await first.database().transitionOperation(state.id, { ...operation, status: "finalized", remoteFact });
+            const proposalPath = input.inputs!.workflowAuthoringPath!;
             const proposal = JSON.parse(await fs.readFile(proposalPath, "utf8"));
             proposal.orchestration.decisionPlans.main = "Agent's unsubmitted proposal must survive this native failure.";
             unfinishedProposal = `${JSON.stringify(proposal, null, 2)}\n`;
@@ -6434,7 +6836,7 @@ describe("CollaborationRuntimeCoordinator", () => {
             throw new Error("fixture native response lost after Main received its completion receipt failure");
           }
           expect(modelTurns).toBe(2); expect(toolFailureReturned).toBe(true);
-          expect(await fs.readFile(path.join(fresh.request.workspacePath, "workflow.json"), "utf8")).toBe(unfinishedProposal);
+          expect(await fs.readFile(input.inputs!.workflowAuthoringPath!, "utf8")).toBe(unfinishedProposal);
           expect(await fs.readFile(path.join(fresh.request.workspacePath, "pending-main-note.txt"), "utf8"))
             .toBe("Agent-authored uncommitted note");
           await call({ ...select, primary: { ...select.primary, title: "Revised selection" } });
@@ -6452,7 +6854,11 @@ describe("CollaborationRuntimeCoordinator", () => {
       } };
       const gitFactory = (options: CollaborationGitFactoryOptions): CollaborationGitRuntime => {
         const git = happyGitFake(options, [], true, false, memories);
-        return { ...git, async commitManagementMemory() {
+        return { ...git, async prepareAgentManagementWorkspace(agent) {
+          const workspace = path.join(storage.projectDir(state.id), "git-worktrees", "agents", agent);
+          await fs.mkdir(workspace, { recursive: true });
+          return workspace;
+        }, async commitManagementMemory() {
           expect(finishToolActive).toBe(true); managementAttempts += 1;
           throw new Error("System completion must not write or commit Memory");
         } };
@@ -6464,10 +6870,10 @@ describe("CollaborationRuntimeCoordinator", () => {
       try {
         await first.createProject(state, { enabled: true, provider: "github" });
         await waitFor(() => ["paused", "retrying"].includes(state.status));
-        expect(modelTurns).toBe(1); expect(managementAttempts).toBe(0); expect(memories).toHaveLength(0);
+        expect(modelTurns, `${state.phase}: ${state.lastError}`).toBe(1); expect(managementAttempts).toBe(0); expect(memories).toHaveLength(0);
         expect(state.display).toBeUndefined();
         const facts = await first.database().eventsAfter(state.id, 0, 10_000);
-        expect(facts.filter((event) => event.type === "main.route_action.accepted")).toHaveLength(1);
+        expect(facts.filter((event) => event.type === "main.route_action.accepted"), state.lastError).toHaveLength(1);
         expect(facts.some((event) => event.type === "main.route.task_completion.committed")).toBe(false);
         // A newer publication appears while the old native writer is stopped;
         // its path must not silently replace the already accepted report SHA.
@@ -6787,7 +7193,14 @@ describe("CollaborationRuntimeCoordinator", () => {
       storage,
       serviceId: "main-route-recovery-test",
       hostId: "host-test",
-      gitFactory: (options) => happyGitFake(options, []),
+      gitFactory: (options) => ({
+        ...happyGitFake(options, []),
+        async prepareAgentManagementWorkspace(agentId: string) {
+          const folder = path.join(options.projectRoot, "git-worktrees", "agents", agentId);
+          await fs.mkdir(folder, { recursive: true });
+          return folder;
+        }
+      }),
       residentLauncher: {
         async open() { throw new Error("System Main must remain management-only"); },
         async decideRoute(input) {
@@ -7279,8 +7692,129 @@ describe("CollaborationRuntimeCoordinator", () => {
     database.close();
   });
 
-  it("continues automatic independent Main recovery beyond the fast retry limit", async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-main-route-bounded-"));
+  it.each([
+    ["authority conflict", false, "HARNESS_CONTRACT_VIOLATION", "Resident control authority changed its stable tool scope", "recovery"],
+    ["authority conflict", true, "HARNESS_CONTRACT_VIOLATION", "Resident control authority changed its stable tool scope", "recovery"],
+    ["insufficient balance", false, MODEL_BALANCE_CODE, MODEL_BALANCE_MESSAGE, "balance"],
+    ["insufficient balance", true, MODEL_BALANCE_CODE, MODEL_BALANCE_MESSAGE, "balance"],
+    ["output limit", false, MODEL_OUTPUT_LIMIT_CODE, MODEL_OUTPUT_LIMIT_MESSAGE, "configuration"],
+    ["unsupported tool grammar", false, MODEL_TOOL_FORMAT_CODE, MODEL_TOOL_FORMAT_MESSAGE, "configuration"],
+    ["unsupported tool grammar", true, MODEL_TOOL_FORMAT_CODE, MODEL_TOOL_FORMAT_MESSAGE, "configuration"]
+  ] as const)("keeps %s frozen until explicit Main resume after restart (legacy retry: %s)", async (_, legacy, code, message, kind) => {
+    const nativeError = 'Codex resident turn did not complete successfully: {"error":{"message":"Validation: Failed to convert responses request: Custom tool grammar formats are not supported"}}';
+    const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "scienceevolve-main-balance-"));
+    temporaryRoots.push(root);
+    const storage = new ProjectStorage(root, new EventHub());
+    await storage.initialize();
+    const state = projectState("prj_17171717171717171717171717171719");
+    state.git = { enabled: false, status: "disabled" };
+    state.status = "queued";
+    state.phase = "collaboration:ready";
+    state.orchestration = {
+      ...state.orchestration,
+      agents: [state.orchestration.agents.find((item) => item.name === "main")!],
+      collaborations: [],
+      scopedWorkflow: { schemaVersion: 1, rootAgentIds: ["main"], groups: [] },
+      input: { source: "input", target: "main" },
+      routes: { main: [] },
+      decisionPlans: { main: state.orchestration.decisionPlans.main! },
+      termination: { ...state.orchestration.termination, agent: "main", condition: "Main confirms completion" }
+    };
+    state.agents = { main: state.agents.main };
+    state.runCounts = { main: 0 };
+    state.tokenUsage.byAgent = { main: state.tokenUsage.byAgent.main! };
+    await storage.createProject(state);
+    let decisions = 0;
+    const observedEpochs: number[] = [];
+    let stopConfirmed = !legacy;
+    const coordinatorFor = (storage: ProjectStorage) => new CollaborationRuntimeCoordinator({
+      storage,
+      serviceId: "main-balance-test",
+      hostId: "host-test",
+      residentLauncher: {
+        async open() { throw new Error("System Main must remain management-only"); },
+        async decideRoute(input) {
+          if (++decisions === 1) {
+            if (code === "HARNESS_CONTRACT_VIOLATION") {
+              throw new Error("Main route turn failed", { cause: new HarnessRuntimeError(code, message) });
+            }
+            if (legacy && code === MODEL_TOOL_FORMAT_CODE) {
+              throw new Error("Main route turn failed", { cause: new HarnessRuntimeError("HARNESS_CONTRACT_VIOLATION", nativeError) });
+            }
+            throw new HarnessRuntimeError(code, message, {}, { source: "gateway", retryable: false });
+          }
+          return agentFixtureMainDecision(input, {
+            targetNodeId: "finish", decisionRequestId: "main-after-top-up", output: "Recovered Main verified completion"
+          });
+        },
+        async observeMainRouteRecovery(input) {
+          observedEpochs.push(input.routeEpoch);
+          return { stopped: stopConfirmed, evidence: { stopped: stopConfirmed } };
+        }
+      }
+    });
+    const expectRepairWait = (project: ProjectState, failureReason: string = message) => {
+      expect(project).toMatchObject({
+        status: "interrupted", phase: "collaboration:repair-required", lastError: message,
+        runtime: { waiting: { kind, ...(kind === "recovery" ? {} : { errorCode: code }) } },
+        collaboration: { frozen: true },
+        nodeRuns: [{ status: "paused", failureReason }]
+      });
+      expect(project.workflowRecovery).toBeUndefined();
+      expect(project.retryAt).toBeUndefined();
+      expect(decisions).toBe(1);
+      expect(observedEpochs).toEqual([]);
+    };
+    const first = coordinatorFor(storage);
+    liveCoordinators.push(first);
+    await first.initialize();
+    await first.createProject(state, { enabled: false });
+    await first.waitForIdle(state.id);
+    expectRepairWait(state);
+    await first.shutdown();
+
+    const freshStorage = new ProjectStorage(root, new EventHub());
+    await freshStorage.initialize();
+    const restored = await freshStorage.loadState(state.id);
+    if (legacy) {
+      // Old Workers persisted the retry wrapper while SQLite kept the cause.
+      if (code === MODEL_TOOL_FORMAT_CODE) {
+        const raw = new DatabaseSync(path.join(path.dirname(storage.projectsDir()), "collaboration-state.sqlite"));
+        try {
+          raw.prepare("UPDATE node_runs SET failure_reason = ? WHERE project_id = ? AND status = 'paused'").run(nativeError, state.id);
+        } finally { raw.close(); }
+      }
+      restored.status = "retrying";
+      restored.phase = "collaboration:main-recovery-required";
+      restored.lastError = "Independent Main route is frozen pending bounded recovery";
+      restored.interruptedAt = undefined;
+      expect(checkpointWorkflowRecovery(restored)).toBe(true);
+      await freshStorage.saveState(restored);
+    }
+    const restarted = coordinatorFor(freshStorage);
+    liveCoordinators.push(restarted);
+    await restarted.initialize();
+    expect(await restarted.recoverProject(restored)).toBe(true);
+    expectRepairWait(restored, legacy && code === MODEL_TOOL_FORMAT_CODE ? nativeError : message);
+    if (!stopConfirmed) {
+      await restarted.resumeProject(restored);
+      expect(restored.collaboration?.frozen).toBe(true);
+      expect(decisions).toBe(1);
+      expect(observedEpochs).toEqual([1]);
+      stopConfirmed = true;
+    }
+    await restarted.resumeProject(restored);
+    await restarted.waitForIdle(restored.id);
+    expect(observedEpochs).toEqual(legacy ? [1, 1] : [1]);
+    expect(restored.lastError).toBeUndefined();
+    expect(decisions).toBe(2);
+    expect(restored.status).toBe("completed");
+    expect(restored.collaboration?.frozen).toBe(false);
+    await restarted.shutdown();
+  });
+
+  it.each(["crash", "rate-limit", "stop-unconfirmed"])("bounds independent Main recovery after the fast retry limit (%s)", async (initialFailure) => {
+    const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "openfars-main-route-bounded-"));
     temporaryRoots.push(root);
     const storage = new ProjectStorage(root, new EventHub());
     await storage.initialize();
@@ -7303,25 +7837,36 @@ describe("CollaborationRuntimeCoordinator", () => {
       serviceId: "main-route-bounded-test",
       hostId: "host-test",
       harnessRecoveryDelayMs: () => 10,
-      gitFactory: (options) => happyGitFake(options, []),
+      gitFactory: (options) => ({ ...happyGitFake(options, []),
+        async prepareAgentManagementWorkspace(agentId) { return path.join(options.projectRoot, "git-worktrees", "agents", agentId); } }),
       residentLauncher: {
         async open() { throw new Error("System Main must remain management-only"); },
         async decideRoute() {
           decisions += 1;
+          if (initialFailure === "rate-limit" && decisions === 1) {
+            throw new HarnessRuntimeError(MODEL_RATE_LIMIT_CODE, "模型请求受限。", {}, { source: "gateway", retryable: true });
+          }
           throw new Error(`fixture Main crash ${decisions}`);
         },
         async observeMainRouteRecovery() {
           stopObservations += 1;
-          return { stopped: true, evidence: { stopped: true } };
+          return { stopped: initialFailure !== "stop-unconfirmed", evidence: {} };
         }
       }
     });
     if (coordinator instanceof CollaborationRuntimeCoordinator) liveCoordinators.push(coordinator);
     await coordinator.initialize();
     await coordinator.createProject(state, { enabled: true, provider: "github" });
-    await waitFor(() => decisions >= 4 && state.status === "retrying");
+    // Interrupted status is assigned before the durable failure projection arrives.
+    await waitFor(() => state.status === "interrupted" && state.failureAttempts?.at(-1)?.errorCode === "WORKFLOW_RETRY_LIMIT");
     expect(stopObservations).toBeGreaterThanOrEqual(3);
-    expect(state.workflowRecovery?.pending).toBe(true);
+    expect(decisions).toBe(initialFailure === "stop-unconfirmed" ? 1 : initialFailure === "crash" ? 4 : 5);
+    if (initialFailure === "stop-unconfirmed") expect(stopObservations).toBe(4);
+    expect(state.workflowRecovery).toBeUndefined();
+    expect(state.retryAt).toBeUndefined();
+    expect(state.phase).toBe("collaboration:repair-required");
+    expect(state.failureAttempts?.at(-1)).toMatchObject({ errorCode: "WORKFLOW_RETRY_LIMIT", retryable: false });
+    expect(state.collaboration?.frozen).toBe(true);
     expect(state.userIntervention).toBeUndefined();
     await coordinator.shutdown();
   });
@@ -8855,7 +9400,7 @@ describe("CollaborationRuntimeCoordinator", () => {
   });
 
   it.each([false, true])("keeps an ordinary source while Main uses its configured tools and selects a weak route into a group (reconfiguration=%s)", async reconfiguration => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-main-selected-group-"));
+    const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "openfars-main-selected-group-"));
     temporaryRoots.push(root);
     const storage = new ProjectStorage(root, new EventHub());
     await storage.initialize();
@@ -8868,8 +9413,18 @@ describe("CollaborationRuntimeCoordinator", () => {
         id: "main-selected-team",
         displayName: "Main selected team",
         renamePolicy: "editable",
-        memberAgentIds: ["execution", "review"]
+        memberAgentIds: []
       }],
+      scopedWorkflow: { schemaVersion: 1, rootAgentIds: ["main", "idea", "writing"], groups: [{
+        id: "main-selected-team", leaderAgentId: "main", allowLeaderReconfiguration: false,
+        workflow: {
+          nodes: [{ kind: "agent", nodeId: "task-taskless-main-selected", agentId: "execution" },
+            { kind: "agent", nodeId: "check-main-selected", agentId: "review" }],
+          input: { source: "input", edges: [{ kind: "parallel", target: "task-taskless-main-selected" }] },
+          routes: { "task-taskless-main-selected": [{ kind: "strong", target: "check-main-selected" }],
+            "check-main-selected": [{ kind: "strong", target: "finish" }] }
+        }
+      }] },
       routes: {
         ...state.orchestration.routes,
         idea: [
@@ -8885,13 +9440,39 @@ describe("CollaborationRuntimeCoordinator", () => {
       delete state.orchestration.routes[member]; delete state.orchestration.decisionPlans[member];
     }
     await storage.createProject(state);
+    let dispatchedTo: string | undefined;
     const coordinator = new CollaborationRuntimeCoordinator({
       storage,
       serviceId: "main-selected-group-test",
+      validateWorkflowConfiguration: async () => {},
       hostId: "host-test",
-      gitFactory: (options) => happyGitFake(options, []),
+      gitFactory: options => {
+        const git = happyGitFake(options, []);
+        const heads = new Map([["main", "a".repeat(40)]]);
+        return {
+          ...git,
+          async beginGroup(request) {
+            const result = await git.beginGroup(request);
+            heads.set(result.group.branch, result.group.baseCommit);
+            return result;
+          },
+          async observeRemoteRef(repository, ref) {
+            const sha = heads.get(ref);
+            return { owner: repository.owner, repository: repository.name, ref, observedAt: new Date().toISOString(),
+              ...(sha ? { status: "present" as const, sha } : { status: "missing" as const }) };
+          },
+          async createGroupFinalPullRequest() { throw new Error("Unexpected group integration before task delivery"); },
+          async mergeGroupFinalPullRequest() { throw new Error("Unexpected group integration before task delivery"); },
+          async reconcileGroupFinalPullRequest() { throw new Error("Unexpected group integration before task delivery"); },
+          async checkpointGroupCompletion() { throw new Error("Unexpected group completion before task delivery"); },
+          async prepareAgentManagementWorkspace(agentId) {
+            return path.join(options.projectRoot, "git-worktrees", "agents", agentId);
+          }
+        };
+      },
       residentLauncher: {
         async open(input) {
+          await input.onOpened?.();
           if (input.request.executionContext?.role === "leader") {
             expect(input.request.agent).toBe("main");
             return {
@@ -8907,9 +9488,8 @@ describe("CollaborationRuntimeCoordinator", () => {
                   coordinatorEpoch: input.request.executionContext!.coordinatorEpoch!,
                   tasks: [{
                     taskId: "task-taskless-main-selected",
-                    assignment: "Implement the work derived from the shared current state.",
-                    assigneeAgentId: "execution"
-                  }]
+                    assignment: "Implement the work derived from the shared current state."
+                  }, { taskId: "check-main-selected", assignment: "Review the delivered work." }]
                 };
                 const envelope = {
                   projectId: state.id,
@@ -8929,7 +9509,10 @@ describe("CollaborationRuntimeCoordinator", () => {
               async close() {}
             };
           }
-          if (input.request.agent !== "idea") return blockingResident(input.signal);
+          if (input.request.agent !== "idea") {
+            dispatchedTo = input.request.agent;
+            return blockingResident(input.signal);
+          }
           return {
             async submit(turn) { return agentFixtureDelivery(input, turn, { handoff: "ordinary source result" }, coordinator); },
             async pause() {},
@@ -8945,9 +9528,11 @@ describe("CollaborationRuntimeCoordinator", () => {
           });
           expect(authority.control.tasklessRouteTargets).toEqual(["main-selected-team"]);
           expect(authority.control.allowWorkflowReconfiguration).toBe(reconfiguration);
+          expect(input.open.inputs?.workspacePath).toBe(path.join(storage.projectDir(state.id), "git-worktrees", "agents", "main"));
+          expect(Boolean(input.open.inputs?.workflowAuthoringPath)).toBe(reconfiguration);
           const preparations: Array<{ callId: string; action: ControlAction }> = [];
           if (reconfiguration) {
-            const proposalPath = path.join(input.open.inputs!.workspacePath, "workflow.json");
+            const proposalPath = input.open.inputs!.workflowAuthoringPath!;
             const proposal = JSON.parse(await fs.readFile(proposalPath, "utf8"));
             proposal.orchestration.decisionPlans.main = "Use the current explicit Main instructions";
             await fs.writeFile(proposalPath, JSON.stringify(proposal));
@@ -8968,36 +9553,44 @@ describe("CollaborationRuntimeCoordinator", () => {
     if (coordinator instanceof CollaborationRuntimeCoordinator) liveCoordinators.push(coordinator);
     await coordinator.initialize();
     await coordinator.createProject(state, { enabled: true, provider: "github" });
-    await waitFor(() => state.groupRuns?.length === 1).catch(error => {
+    await waitFor(() => state.scopedGroupRuns?.length === 1).catch(error => {
       throw new Error(`Main weak-route tools did not reach group dispatch: ${JSON.stringify({ status: state.status,
         phase: state.phase, error: state.lastError, failures: state.failureAttempts?.map(item => item.redactedMessage) })}`, { cause: error });
     });
-    await waitFor(() => state.tasks?.some((task) =>
-      task.id === "task-taskless-main-selected"));
-
-    const group = state.groupRuns![0]!;
-    const node = state.nodeRuns?.find((entry) => entry.id === group.nodeRunId);
+    const group = state.scopedGroupRuns![0]!;
+    await waitFor(() => Boolean(dispatchedTo)).catch(error => {
+      throw new Error(`Main group plan was not dispatched: ${state.lastError ?? state.phase}`, { cause: error });
+    });
+    expect(dispatchedTo).toBe("execution");
+    const node = state.nodeRuns?.find(entry => entry.activationRequestId === group.activationRequestId);
     expect(state.agents.idea.decisionBy).toBe("main");
     expect(group.leaderAgentId).toBe("main");
+    expect(state.workflowRevision).toBe(reconfiguration ? 2 : 1);
+    if (reconfiguration) expect(state.orchestration.decisionPlans.main).toBe("Use the current explicit Main instructions");
     expect(node).toMatchObject({
       sourceAgentId: "idea",
       activatedByAgentId: "main"
     });
-    expect(await groupActivationOriginEvent(storage, state.id, "main-selected-team"))
-      .toMatchObject({
-        kind: "main-selection",
-        sourceNodeRunId: node?.sourceNodeRunId,
-        sourceAgentId: "idea"
-      });
+    const activation = await coordinator.database().eventByRequestId(state.id, group.activationRequestId);
+    expect(activation).toMatchObject({ type: "scoped.group.activated", nodeId: "main-selected-team", nodeRunId: node?.id,
+      payload: { groupRunId: group.id } });
+    const source = state.nodeRuns?.find(entry => entry.id === node?.sourceNodeRunId);
+    expect(source?.node).toMatchObject({ kind: "agent", agentId: "idea" });
     expect(state.collaboration?.routeOutbox[0]).toMatchObject({
       decisionKind: "weak",
+      targetNodeId: "main-selected-team",
+      sourceNodeRunId: source?.id,
       selectedByAgentId: "main",
       decisionRequestId: "main-selected-team-decision",
       status: "delivered"
     });
-    expect(state.tasks).toEqual(expect.arrayContaining([
+    expect(await coordinator.database().scopedArrivals(group.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ agentId: "execution", targetNodeId: "task-taskless-main-selected" })
+    ]));
+    const plan = await coordinator.database().scopedGroupPlan(state.id, group.id);
+    expect(plan?.tasks).toEqual(expect.arrayContaining([
       expect.objectContaining({
-        id: "task-taskless-main-selected",
+        taskId: "task-taskless-main-selected",
         assignment: "Implement the work derived from the shared current state."
       })
     ]));
@@ -14615,6 +15208,123 @@ describe("CollaborationRuntimeCoordinator", () => {
     expect(state.collaboration?.frozen).toBe(true);
     await coordinator.shutdown();
   });
+
+  it.each([false, true])(
+    "keeps main-route controlScope aligned with mainRouteControlAuthorityFactory when source is not main (allowMainReconfiguration=%s)",
+    async (allowReconfig) => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-main-route-scope-parity-"));
+      temporaryRoots.push(root);
+      const storage = new ProjectStorage(root, new EventHub());
+      await storage.initialize();
+      const state = projectState(
+        allowReconfig
+          ? "prj_43434343434343434343434343434341"
+          : "prj_43434343434343434343434343434342"
+      );
+      state.agents.idea.decisionBy = "main";
+      state.git = { enabled: false, status: "disabled" };
+      state.status = "queued";
+      state.phase = "collaboration:ready";
+      state.orchestration = {
+        ...state.orchestration,
+        agents: state.orchestration.agents.filter((agent) => ["main", "idea"].includes(agent.name)),
+        collaborations: [],
+        allowMainReconfiguration: allowReconfig,
+        input: { source: "input", target: "idea" },
+        routes: {
+          idea: [
+            { target: "main", kind: "weak" },
+            { target: "finish", kind: "weak" }
+          ],
+          main: [{ target: "idea", kind: "weak" }]
+        },
+        decisionPlans: {
+          idea: "Route to finish once verified.",
+          main: "Route to idea or finish."
+        },
+        termination: {
+          agent: "idea",
+          automatic: false,
+          decisionBy: "main",
+          condition: "Idea verified."
+        }
+      };
+      state.agents = { main: state.agents.main, idea: state.agents.idea };
+      state.runCounts = { main: 0, idea: 0 };
+      state.tokenUsage.byAgent = {
+        main: state.tokenUsage.byAgent.main!,
+        idea: state.tokenUsage.byAgent.idea!
+      };
+      await storage.createProject(state);
+      let decideCalls = 0;
+      const coordinator = new CollaborationRuntimeCoordinator({
+        storage,
+        serviceId: "main-route-scope-parity-test",
+        hostId: "host-test",
+        residentLauncher: {
+          async open(input) {
+            expect(input.request.agent).toBe("idea");
+            return {
+              async submit(turn) {
+                const authority = await input.controlAuthorityFactory!({ request: input.request, turn });
+                const envelope: ControlActionEnvelope = {
+                  projectId: state.id,
+                  agent: "idea",
+                  invocationId: turn.invocationId,
+                  callId: `finish-${turn.invocationId}`,
+                  stateVersion: authority.control.stateVersion,
+                  capabilityHash: authority.control.capabilityHash,
+                  receivedAt: new Date().toISOString(),
+                  action: { tool: "finish_task", summary: "idea completed" }
+                };
+                await authority.revalidate(envelope, []);
+                return { handoff: "idea completed", controlActions: [envelope] };
+              },
+              async pause() {},
+              async resume() {},
+              async close() {}
+            };
+          },
+          async decideRoute(input) {
+            decideCalls += 1;
+            expect(input.sourceAgentId).toBe("idea");
+            expect(input.open.controlScope?.role).toBe("main-route");
+            const authority = await input.open.controlAuthorityFactory!({
+              request: input.open.request,
+              turn: input.turn
+            });
+            expect(input.open.controlScope?.allowWorkflowReconfiguration).toBe(allowReconfig);
+            expect(authority.control.allowWorkflowReconfiguration).toBe(allowReconfig);
+            return agentFixtureMainDecision(input, {
+              targetNodeId: "finish",
+              decisionRequestId: `main-route-scope-parity-${allowReconfig}`,
+              output: "Main verified result."
+            });
+          }
+        }
+      });
+      liveCoordinators.push(coordinator);
+      await coordinator.initialize();
+      try {
+        await coordinator.createProject(state, { enabled: false });
+        await waitFor(() => state.status === "completed", 15_000).catch((error) => {
+          throw new Error(
+            `Scope parity test did not complete (decideCalls=${decideCalls}): ${JSON.stringify({
+              status: state.status,
+              phase: state.phase,
+              lastError: state.lastError,
+              failures: state.failureAttempts?.map((entry) => entry.redactedMessage)
+            })}`,
+            { cause: error }
+          );
+        });
+        expect(decideCalls).toBe(1);
+      } finally {
+        await coordinator.shutdown();
+      }
+    },
+    25_000
+  );
 });
 
 function initializationFake(

@@ -75,7 +75,7 @@ try {
 }
 ```
 
-`wait()` also returns on pause or interruption. Use `run.snapshot()`, `pause()`, `resume()`, `addInput()`, and `respond()` to inspect and manage tasks. See the [API and lifecycle reference](skills/scienceevolve-sdk/references/usage-en.md#esm-api).
+`wait()` also returns on pause, interruption, or a pending question from Main. Use `run.snapshot()`, `pause()`, `resume()`, `addInput()`, and `respond()` to inspect and manage tasks. See the [API and lifecycle reference](skills/scienceevolve-sdk/references/usage-en.md#esm-api) and [search tree reference in Chinese](docs/search-tree.md).
 
 ## Guides
 

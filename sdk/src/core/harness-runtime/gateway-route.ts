@@ -104,6 +104,14 @@ export async function openInvocationGatewayRoute(
       { source: "gateway" }
     );
   }
+  if (gateway.protocol === "gemini") {
+    throw new HarnessRuntimeError(
+      "PROTOCOL_ROUTE_FAILED",
+      "Upstream Gateway protocol gemini is not supported as a direct target",
+      { harnessId: descriptor.id },
+      { source: "gateway" }
+    );
+  }
   const targetProtocol = gateway.protocol;
   const sourceProtocol = options.sourceProtocol ?? selectModelProtocol(descriptor, targetProtocol);
   let proxy: ProtocolProxy;
@@ -112,8 +120,14 @@ export async function openInvocationGatewayRoute(
     proxy = await (options.protocolProxyFactory ?? startProtocolProxy)({
       sourceProtocol,
       targetProtocol,
+      // DSH retries malformed tool JSON without showing the parse error to
+      // the model. Delegate that one correction to our same-Session recovery.
+      ...(descriptor.id === "dsh" ? { validateToolArguments: true } : {}),
       gatewayUrl: gateway.url,
       gatewayApiKey: gateway.apiKey,
+      ...(sourceProtocol === "gemini"
+        ? { upstreamModel: request.project.agents[request.agent].model }
+        : {}),
       ...(request.gatewayModelFetch ? { modelFetch: request.gatewayModelFetch } : {}),
       webSearchModel: request.project.agents[request.agent].model,
       webSearchEnabled: request.project.agents[request.agent].webSearch === true &&

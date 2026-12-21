@@ -154,6 +154,7 @@ export class DshAdapter extends AdapterBase implements HarnessAdapter {
       invocationId: spec.invocationId,
       mapEvent: dshOfficialEventMapper(spec.session!.nativeId),
       onActivity: request.onModelActivity,
+      onContextCompacted: context.onContextCompacted,
       onNativeUserInput: context.onNativeUserInput,
       onFullAssistantMessage: (message) => {
         handoff = message;
@@ -900,7 +901,7 @@ function assertInitializeResponse(frame: Record<string, unknown>): void {
 }
 
 function assertPromptResponse(frame: Record<string, unknown>): void {
-  // DSH 0.1.2's official SessionPromptResult exposes only messageId. Native
+  // DSH's official SessionPromptResult exposes only messageId. Native
   // session identity is therefore proven by session.status/session.event and
   // by the persistence header, never inferred from assistant/tool text.
   const result = isRecord(frame.result) ? frame.result : undefined;
@@ -1073,5 +1074,12 @@ export function dshExplainerPatch(workspacePath: string): string {
 /** Isolated native provider: scan only this Agent's staged, selected roots. */
 export function dshSelectedSkillsPatch(paths: readonly string[]): string {
   const roots = [...new Set(paths.map(file => path.dirname(path.dirname(file))))];
-  return `- id: skill-filesystem\n  config:\n    includeDefaultRoots: false\n    watch: false\n    customSkillDirs: ${JSON.stringify(roots)}\n- id: skill-badge\n  disabled: true\n`;
+  // SDK 0.3 adds Office and recommendation skills independently of filesystem
+  // roots. Keep only the Skills selected by this Agent's workflow.
+  return [
+    "- id: skill-filesystem", "  config:", "    includeDefaultRoots: false",
+    "    watch: false", `    customSkillDirs: ${JSON.stringify(roots)}`,
+    "- id: skill-office", "  disabled: true",
+    "- id: action-cards", "  config:", "    enabled: false", ""
+  ].join("\n");
 }

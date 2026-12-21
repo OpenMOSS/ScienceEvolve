@@ -68,7 +68,7 @@ describe("main CLI transport with actual main Git-off kernel/SQLite, simulated A
     await expect(runMainCli(["gateway", "import"], options(root, { harness: "hermes", model: "fixture", source: "env" }), services))
       .rejects.toThrow("--harness must be one of: codex, pi, dsh");
     await expect(runMainCli(["gateway", "test", "gwy_" + "a".repeat(32)], options(root, { harness: "hermes", model: "fixture" }), services))
-      .rejects.toThrow("--harness must be one of: codex, pi, dsh");
+      .rejects.toThrow("--harness must be one of: codex, pi, dsh, agy");
     expect(() => mainApi.validateMainWorkflowConfig({ ...workflow(), agents: { main: { model: "fixture", harness: "hermes", skills: [], autoSkills: [] } } }))
       .toThrow(/harness|Harness|hermes/);
     expect(create).not.toHaveBeenCalled();
@@ -207,13 +207,26 @@ describe("main CLI transport with actual main Git-off kernel/SQLite, simulated A
   it("refuses invalid import source/profile options before opening runtime data", async () => {
     const create = vi.fn(), root = await directory();
     const services = { api: { ...mainApi, createMainResearchSdk: create }, ...output() };
+    await expect(runMainCli(["gateway", "import"], options(root, { harness: "agy", model: "fixture", source: "profile" }), services)).rejects.toThrow(/gateway add/);
     await expect(runMainCli(["gateway", "import"], options(root, { harness: "codex", model: "fixture", source: "auto" }), services)).rejects.toThrow(/source/);
     await expect(runMainCli(["gateway", "import"], options(root, { harness: "codex", model: "fixture", source: "env", "profile-path": root }), services)).rejects.toThrow(/profile-path/);
     await expect(runMainCli(["gateway", "import"], options(root, { harness: "codex", model: "fixture", source: "profile", "profile-path": "relative" }), services)).rejects.toThrow(/absolute/);
     expect(create).not.toHaveBeenCalled();
   });
-  it("adds/binds a gateway, starts through the main engine, reopens snapshots and replays events", async () => {
-    const root = await directory(); const dataDir = path.join(root, "data"); const api = actualKernelApi();
+  it("refuses a native Codex profile for Antigravity before launching a model", async () => {
+    const root = await directory(), workflowFile = path.join(root, "workflow.json"), task = path.join(root, "task.txt");
+    await fs.writeFile(workflowFile, JSON.stringify(workflow()));
+    await fs.writeFile(task, "Check bindings");
+    const invoked = vi.fn();
+    await expect(runMainCli(["start", workflowFile, task], options(path.join(root, "data"), {
+      harness: "agy", model: "fixture", "native-codex-profile": "login"
+    }), { api: actualKernelApi(invoked), ...output() })).rejects.toThrow(/Native Codex binding conflicts/);
+    expect(invoked).not.toHaveBeenCalled();
+  });
+  it.each(["default", "agy"])("binds a gateway (%s), starts through the main engine, reopens snapshots and replays events", async (harness) => {
+    const root = await directory(); const dataDir = path.join(root, "data");
+    const invoked = vi.fn();
+    const api = actualKernelApi(async (request) => { invoked(request.project.agents.main); });
     const workflowFile = path.join(root, "workflow.json"), requirement = path.join(root, "research_proposal.txt");
     await fs.writeFile(workflowFile, JSON.stringify(workflow())); await fs.writeFile(requirement, "Bounded CLI fixture");
     process.env.SCIENCEEVOLVE_MAIN_CLI_TEST_KEY = "opaque-cli-fixture-key";
@@ -223,9 +236,14 @@ describe("main CLI transport with actual main Git-off kernel/SQLite, simulated A
     const gateway = added.entries()[0].gateway;
     expect(JSON.stringify(added.entries())).not.toContain("opaque-cli-fixture-key");
     const started = output();
-    expect(await runMainCli(["start", workflowFile, requirement], options(dataDir, { gateway: gateway.id }), { api, ...started })).toBe(0);
+    const selection: Record<string, string> = harness === "agy" ? { harness, model: "fixture" } : {};
+    const code = await runMainCli(["start", workflowFile, requirement], options(dataDir, { gateway: gateway.id, ...selection }), { api, ...started });
+    const outcome = started.entries().find((line) => line.type === "run.result")?.result;
+    expect(code, outcome?.lastError).toBe(0);
+    expect(invoked).toHaveBeenCalled();
+    if (harness === "agy") expect(invoked).toHaveBeenCalledWith(expect.objectContaining({ harness, model: "fixture", gatewayId: gateway.id }));
     const id = started.entries().find((line) => line.type === "run.started").runId;
-    expect(started.entries().find((line) => line.type === "run.result").result.status).toBe("completed");
+    expect(outcome?.status).toBe("completed");
     expect(started.entries().every((line) => line.engine === "main")).toBe(true);
     expect(started.stderrText()).not.toContain("run resume");
     const shown = output(); await runMainCli(["run", "show", id], options(dataDir), { api, ...shown });
@@ -300,7 +318,7 @@ describe("main CLI lifecycle transport contracts (simulated RunHandle; not nativ
     let state = { id: "fixture-id", status: "running", phase: "running", eventSeq: 7, git: { enabled: git } };
     const setState = (value) => { state = { ...state, ...value }; };
     const run = { id: state.id, snapshot: async () => ({ ...state }), wait: async () => ({ ...state }),
-      cancel: vi.fn(async () => { setState(git ? { status: "paused", phase: "collaboration:user-cancelled" } : { status: "cancelled", phase: "cancelled" }); return state; }),
+      cancel: vi.fn(async () => { setState({ status: "paused", phase: "collaboration:user-cancelled" }); return state; }),
       pause: vi.fn(async () => { setState({ status: "paused", phase: "paused" }); return state; }),
       resume: vi.fn(async () => { setState({ status: "completed", phase: "completed" }); return state; }),
       retryGitInitialization: vi.fn(async () => { setState({ status: "completed", phase: "completed" }); return state; }),
@@ -312,16 +330,36 @@ describe("main CLI lifecycle transport contracts (simulated RunHandle; not nativ
     const services = { ...out, signals, api: { ...mainApi, createMainResearchSdk: async () => ({ getRun: async () => run, close }) } };
     return { root, services, signals, run, out, close, setState };
   }
-  it("treats Git-on Stop as a successful resumable operation, not a failed terminal cancellation", async () => {
-    const { root, services, run, out, close } = await fixture();
+  it.each([true, false])("passes a response with an optional intervention ID (provided=%s)", async (provided) => {
+    const { root, services, run } = await fixture();
+    const file = path.join(root, "reply.txt");
+    await fs.writeFile(file, "Continue");
+    const flags: Record<string, string> = provided ? { "expected-intervention-id": "intervention-1" } : {};
+    expect(await runMainCli(["run", "respond", run.id, file], options(root, flags), services)).toBe(0);
+    expect(run.respond.mock.calls).toEqual([provided ? ["Continue", { expectedInterventionId: "intervention-1" }] : ["Continue"]]);
+    expect(run.addInput).not.toHaveBeenCalled();
+  });
+  it("shows a guarded reply command after Main asks a question and the runtime closes", async () => {
+    const { root, services, run, out, close, setState } = await fixture();
+    run.resume.mockImplementationOnce(async () => undefined);
+    setState({ status: "retrying", phase: "user-intervention-required", userIntervention: { id: "question-1", status: "pending" } });
+    close.mockImplementationOnce(async () => { expect(out.stderrText()).toBe(""); });
+    expect(await runMainCli(["run", "resume", run.id], options(root), services)).toBe(2);
+    expect(out.stderrText()).toContain(`scievolve run respond ${run.id} ANSWER.txt`);
+    expect(out.stderrText()).toContain("--expected-intervention-id question-1");
+  });
+  it.each([true, false])("treats a confirmed Stop as a successful resumable operation (git=%s)", async (git) => {
+    const { root, services, run, out, close } = await fixture(git);
     expect(await runMainCli(["run", "cancel", run.id], options(root), services)).toBe(0);
     expect(out.entries()[0].result.phase).toBe("collaboration:user-cancelled");
     expect(out.stderrText()).toContain(`scievolve run resume ${run.id}`);
     expect(out.stderrText()).toContain("--engine main"); expect(out.stderrText()).toContain(root);
     expect(close).toHaveBeenCalledOnce();
   });
-  it("retains Git-off terminal cancel without offering a resume command", async () => {
-    const { root, services, run, out } = await fixture(false);
+  it("accepts an existing terminal cancellation without offering a resume command", async () => {
+    const { root, services, run, out, setState } = await fixture(false);
+    setState({ status: "cancelled", phase: "cancelled" });
+    run.cancel.mockImplementationOnce(run.snapshot);
     expect(await runMainCli(["run", "cancel", run.id], options(root), services)).toBe(0);
     expect(out.entries()[0].result.status).toBe("cancelled"); expect(out.stderrText()).toBe("");
   });

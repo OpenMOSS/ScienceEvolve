@@ -4,10 +4,51 @@ import path from "node:path";
 import { mediaTypeFor, safeProjectRelativePath } from "./utils.js";
 import type { ArtifactDirectoryEntry, ArtifactDirectoryPage, ArtifactFileVariant, ArtifactListItem, ProjectState } from "./types.js";
 
-interface WorkspaceSource { id: string; label: string; root: string; producer: string }
+export interface WorkspaceSource { id: string; label: string; root: string; producer: string }
 const visible = (name: string) => name.split("/").every(part => part.length > 0 && !part.startsWith("."));
 const absent = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
 function missing(message: string): never { throw Object.assign(new Error(message), { code: "ENOENT" }); }
+
+export function workspaceSourceId(relative: string) {
+  return relative === "workspaces" ? "shared" : relative === "repository" ? "repository"
+    : `worktree_${createHash("sha256").update(relative).digest("hex").slice(0, 24)}`;
+}
+
+export async function workspaceSources(rootPath: string, gitEnabled: boolean): Promise<WorkspaceSource[]> {
+  const projectRoot = await fs.realpath(rootPath), result: WorkspaceSource[] = [];
+  const add = async (relative: string, label: string, producer: string, git = false) => {
+    const root = path.join(projectRoot, relative);
+    try {
+      const stats = await fs.lstat(root);
+      if (!stats.isDirectory() || stats.isSymbolicLink() || await fs.realpath(root) !== root) return;
+      if (git) {
+        const metadata = await fs.lstat(path.join(root, ".git"));
+        if (metadata.isSymbolicLink() || !(metadata.isDirectory() || metadata.isFile())) return;
+      }
+      result.push({ id: workspaceSourceId(relative), label, root, producer });
+    } catch (error) { if (!absent(error)) throw error; }
+  };
+  if (gitEnabled) await add("repository", "项目文件", "shared", true);
+  await add("workspaces", "共享工作区", "shared");
+  if (gitEnabled) {
+    const worktrees = path.join(projectRoot, "git-worktrees");
+    try {
+      if (await fs.realpath(worktrees) !== worktrees) return result;
+      for (const entry of (await fs.readdir(worktrees, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (!entry.isDirectory() || !visible(entry.name)) continue;
+        if (["agents", "groups"].includes(entry.name)) {
+          const container = path.join(worktrees, entry.name);
+          if (await fs.realpath(container) !== container) continue;
+          for (const child of (await fs.readdir(container, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+            if (child.isDirectory() && visible(child.name))
+              await add(path.join("git-worktrees", entry.name, child.name), `工作区 · ${child.name}`, entry.name === "agents" ? child.name : "shared", true);
+          }
+        } else await add(path.join("git-worktrees", entry.name), `工作区 · ${entry.name}`, "shared", true);
+      }
+    } catch (error) { if (!absent(error)) throw error; }
+  }
+  return result;
+}
 
 /** A user's live project file browser. Publication/evidence resolvers remain
  * separate: seeing a worktree file does not publish it or satisfy a Git gate. */
@@ -15,43 +56,7 @@ export class ProjectFileBrowser {
   constructor(private readonly projectRoot: string, private readonly state: ProjectState,
     private readonly published: () => Promise<ArtifactListItem[]>) {}
 
-  private async sources(): Promise<WorkspaceSource[]> {
-    const projectRoot = await fs.realpath(this.projectRoot), result: WorkspaceSource[] = [];
-    const add = async (relative: string, label: string, producer: string, git = false) => {
-      const root = path.join(projectRoot, relative);
-      try {
-        const stats = await fs.lstat(root);
-        if (!stats.isDirectory() || stats.isSymbolicLink() || await fs.realpath(root) !== root) return;
-        if (git) {
-          const metadata = await fs.lstat(path.join(root, ".git"));
-          if (metadata.isSymbolicLink() || !(metadata.isDirectory() || metadata.isFile())) return;
-        }
-        const id = relative === "workspaces" ? "shared" : relative === "repository" ? "repository"
-          : `worktree_${createHash("sha256").update(relative).digest("hex").slice(0, 24)}`;
-        result.push({ id, label, root, producer });
-      } catch (error) { if (!absent(error)) throw error; }
-    };
-    if (this.state.git?.enabled) await add("repository", "项目文件", "shared", true);
-    await add("workspaces", "共享工作区", "shared");
-    if (this.state.git?.enabled) {
-      const worktrees = path.join(projectRoot, "git-worktrees");
-      try {
-        if (await fs.realpath(worktrees) !== worktrees) return result;
-        for (const entry of (await fs.readdir(worktrees, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
-          if (!entry.isDirectory() || !visible(entry.name)) continue;
-          if (["agents", "groups"].includes(entry.name)) {
-            const container = path.join(worktrees, entry.name);
-            if (await fs.realpath(container) !== container) continue;
-            for (const child of (await fs.readdir(container, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
-              if (child.isDirectory() && visible(child.name))
-                await add(path.join("git-worktrees", entry.name, child.name), `工作区 · ${child.name}`, entry.name === "agents" ? child.name : "shared", true);
-            }
-          } else await add(path.join("git-worktrees", entry.name), `工作区 · ${entry.name}`, "shared", true);
-        }
-      } catch (error) { if (!absent(error)) throw error; }
-    }
-    return result;
-  }
+  private sources() { return workspaceSources(this.projectRoot, !!this.state.git?.enabled); }
 
   private relative(value: string, directory = false): string {
     if (directory && !value.trim()) return "";

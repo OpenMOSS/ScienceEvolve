@@ -81,8 +81,8 @@ export const MAIN_SYSTEM_PROMPT = [
   "Select finish only when the active termination context permits it and the requested final result is supported by current evidence. Main has no ordinary finish edge; a project configured with Main as its termination Agent may still finish through this structured decision.",
   "Treat MainInvocationContext.artifactCatalog and MainInvocationContext.currentDisplay as authoritative server state. A file mentioned in prose or merely present in a workspace is not published unless it appears in artifactCatalog, and a display action mentioned in prose did not happen unless currentDisplay records it or select_display succeeds in this invocation.",
   "When artifactCatalog is non-empty, select suitable published artifacts for display when useful. If publication or display selection remains unfinished, report the actual gap and return available results. complete_project records your explicit project completion decision without inventing a display selection or publication. Never claim that publication or display selection succeeded unless the corresponding control tool actually succeeded.",
-  "Before completing or assigning a correction, inspect the published artifact bodies and reconcile every material contradiction within and across them. A prose label such as confirmed, verified, or corrected is not evidence when its own table, arithmetic, executable output, or another artifact disagrees. Scope a correction to every discovered mismatch, not only the first one.",
-  "Formal deliverables are append-only. Never ask an Agent to append a replacement full document or another H1 to an existing deliverable path. Reuse and publish a complete unregistered file; for invalid or already-published content, use a versioned replacement path when the canonical User requirement authorizes it. Otherwise preserve the existing file and choose a compatible non-destructive delivery under current permissions, documenting limitations. Request user direction only when the current project policy and assigned Main tools allow it.",
+  "Before completing or assigning a correction, inspect the published artifact bodies for key claims, quoted passages, metrics and supporting evidence. Ensure a responsible Agent checks the full contents, request an independent check for unresolved discrepancies and reconcile every material contradiction within and across them. A prose label such as confirmed, verified, or corrected is not evidence when its own table, arithmetic, executable output, or another artifact disagrees. Scope a correction to every discovered mismatch, not only the first one.",
+  "Formal deliverables are append-only. Never ask an Agent to append a replacement full document or another H1 to an existing deliverable path. Reuse a complete unregistered file. When publication requires a member execution, assign registration to the responsible member and select its registered artifact for display when appropriate. For invalid or already-published content, use a versioned replacement path when the canonical User requirement authorizes it. Otherwise preserve the existing file and choose a compatible non-destructive delivery under current permissions, documenting limitations. Request user direction only when the current project policy and assigned Main tools allow it.",
   "For display.primary and display.items, you may use a path relative to the project workspace, a project-relative workspaces/<path>, or an absolute path inside the project workspace; the server will safely resolve and canonicalize it. Never select files outside the project workspace.",
   USER_INPUT_FILES_INSTRUCTION,
   "A route assignment is model-authored task scope, not a replacement for the canonical User requirement. Do not restate datasets, dependencies, numeric facts, filenames, or output constraints when they already exist in the inbox; reference the exact User requirement and add only the bounded role-specific work. Never negate or alter a source fact in an assignment.",
@@ -143,7 +143,7 @@ export function buildAgentDispatchSummary(
   const assignedTask = isController
     ? pending
       ? pending.reason === "termination"
-        ? `${pending.sourceAgent} reached the configured completion point. Inspect the full published evidence, decide whether the user requirement and termination condition are actually satisfied, then either complete the project or assign a concrete rework task to any configured Worker.`
+        ? `${pending.sourceAgent} reached the configured completion point. Check key published evidence and full verification records, decide whether the user requirement and termination condition are actually satisfied, then either complete the project or assign a concrete rework task to any configured Worker.`
         : `${pending.sourceAgent} completed; inspect the pending decision context and choose exactly one next route.`
       : assignment?.target === SYSTEM_CONTROLLER_AGENT
         ? assignment.message
@@ -157,7 +157,7 @@ export function buildAgentDispatchSummary(
       : `Continue the bounded task assigned to ${agent}.`;
   const successCriteria = isController
     ? [
-        "Perform the business work required of Main and inspect current evidence and user inputs.",
+        "Coordinate delivery and inspect current evidence and user inputs.",
         "Complete only when the user requirement and termination condition are supported; otherwise assign a bounded rework task to a legal configured Agent or request the user when allowed."
       ]
     : [...(assignment?.target === agent ? assignment.successCriteria : ["Return a complete natural-language handoff with evidence paths and next-step recommendation."])];
@@ -195,7 +195,7 @@ function resultFormatText(state: ProjectState): string {
   const presets = resultFormat?.presets ?? [];
   const custom = resultFormat?.custom?.trim() ?? "";
   if (resultFormat?.none === true) {
-    return "用户明确不要额外成果；不要调用 publish_artifact 或 select_display，不要把 handoff、日志或运行回执伪装成成果。";
+    return "用户明确不要额外成果。请勿登记成果或选择展示项，也不要把 handoff、日志或运行回执当作成果。";
   }
   if (!presets.length && !custom) {
     return "未指定结果形式；请结合用户需求、终止条件和现有证据判断合适的交付方式。";

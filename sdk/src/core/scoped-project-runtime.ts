@@ -1,11 +1,12 @@
 import { gitDeliveryRef } from "./collaboration-git/contracts.js";
-import { requireGateChoice, gateFeedback } from "./workflow-gate.js";
+import { requireGateChoice, gateFeedback, gateDecisionRequirement } from "./workflow-gate.js";
+import { gateInputSources } from "./workflow-gate-binding.js";
 import { workflowMessagesText, type WorkflowDirectMessage } from "./workflow-input.js";
 import { createHash, randomUUID } from "node:crypto";
 import { AgentContextSources } from "./agent-context-index.js";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { transientHarnessFailure } from "./harness-runtime/errors.js";
+import { ResidentLaunchPreparationError, transientHarnessFailure } from "./harness-runtime/errors.js";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentRunRequest, AgentRunResult, ControlActionEnvelope, ControlMcpRequest, ProjectState, TraceSink, TaskCompletionRecord } from "./types.js";
 import type { InvocationInputs } from "./harness-runtime/contracts.js";
@@ -19,6 +20,7 @@ import type { SynchronizedPullRequestFact } from "./collaboration-git/facade.js"
 import { ProjectStorage } from "./storage.js";
 import { agentGitOperationId, executeAgentGitTool, isAgentGitAction, type AgentGitFacts } from "./agent-git-tools.js";
 import { agentGitDeliveryStatus, type AgentGitDeliveryStatus } from "./agent-git-delivery.js";
+import { ScopedMergeRecovery } from "./agent-git-synchronization.js";
 import { agentGitOperationJournal } from "./agent-git-operation-journal.js";
 import type { ScopedFinalIntegrationRecord } from "./collaboration-state/contracts.js";
 import { ScopedWorkflowRuntime, ScopedManagementDeferredError, type ScopedWorkflowGit, type ActivateRuntimeScopedGroupInput } from "./scoped-workflow-runtime.js";
@@ -30,8 +32,10 @@ import { sameWorkflowConfigurationVersion } from "./workflow-adjustments.js";
 import { credentialFreeAgentConfiguration, restoreAgentConfiguration } from "./scoped-agent-configuration.js";
 import { mainAgentOrchestrationDocument, parseAgentOrchestrationProposal, type AgentOrchestrationProposal } from "./agent-orchestration-reconfiguration.js";
 import { prepareWorkflowContext } from "./workflow-context.js";
+import { scopedManagementContext } from "./scoped-management-context.js";
 import { redactTrace } from "./utils.js";
 import { scopedGroupOutput, scopedPredecessorOutput, scopedPredecessorMessages } from "./scoped-group-output.js";
+import { gateReviewId, scopedGateHistory } from "./gate-review.js";
 import { withholdR12MergeResponse } from "./acceptance-r12.js";
 import { withholdR14ReportHead } from "./acceptance-r14.js";
 import { rejectR03InitialFinish } from "./acceptance-r03.js";
@@ -48,7 +52,7 @@ export interface ScopedProjectRuntimeDependencies {
   database: CollaborationStateDatabase;
   state: ProjectState;
   storage: ProjectStorage;
-  git?: ScopedWorkflowGit & ScopedAgentExecutionGit & Partial<Pick<CollaborationGitFacade, "observePullRequest" | "observePullRequestForExecution" | "closePullRequest" | "prepareConflictResolution">>;
+  git?: ScopedWorkflowGit & ScopedAgentExecutionGit & Partial<Pick<CollaborationGitFacade, "observePullRequest" | "observePullRequestForExecution" | "closePullRequest" | "prepareConflictResolution" | "prepareAgentManagementWorkspace">>;
   repository?: GitHubRepositoryFact;
   launcher: CollaborationResidentLauncher;
   inputBuilder?: CollaborationExecutionInputBuilder;
@@ -87,6 +91,7 @@ export class ScopedProjectRuntime {
   private readonly requests = new Map<string, AgentRunRequest>();
   private readonly nativeAgents = new Set<string>();
   private readonly agentGitFacts = new Map<string, AgentGitFacts>();
+  private readonly mergeRecovery = new ScopedMergeRecovery();
   private readonly agentObservedPulls = new Map<string, Map<number, GitHubPullRequestFact>>();
   private managementTail: Promise<unknown> = Promise.resolve();
   private recoveryTail: Promise<unknown> = Promise.resolve();
@@ -115,15 +120,22 @@ export class ScopedProjectRuntime {
     const invoker = new ResidentScopedAgentTurnInvoker({ open: async input => this.openAgentResident(input) }, {
       prepare: async (input) => this.prepareAgent(input),
       missingActions: async (input) => {
-        const delivery = workspace ? { missingActions: [] } : await this.agentGitDelivery(input);
+        const missing = workspace ? [] : await this.mergeRecovery.missingActions({
+          execution: input.execution, repository: this.repository, git: this.git, database: this.d.database,
+          facts: this.agentGitFacts.get(input.invocationId), signal: input.signal, inspect: () => this.agentGitDelivery(input)
+        });
         const weakCandidates = (input.workflow.routes[input.arrival.targetNodeId] ?? [])
           .filter((edge) => edge.kind === "weak").map((edge) => edge.target);
         const retainedRoute = this.capabilities.get(input.invocationId)?.retained?.some((entry) => entry.action.tool === "route_to_agent")
           || Boolean(input.reportRepair?.report.selectedWeakTarget);
-        const routeMissing = this.d.state.agents[input.execution.agentId]?.decisionBy === "agent" && weakCandidates.length > 0 && !retainedRoute;
+        const routeMissing = input.arrival.targetKind !== "gate" && this.d.state.agents[input.execution.agentId]?.decisionBy === "agent" &&
+          weakCandidates.length > 0 && !retainedRoute;
+        const gate = input.arrival.targetKind === "gate" && input.arrival.gateRunId
+          ? await this.d.database.workflowGate(this.d.state.id, input.arrival.gateRunId) : undefined;
         return [!(await this.d.database.scopedAgentTaskCompleted(this.d.state.id, input.execution.id,
           input.execution.ownershipEpoch, input.reportRepair?.report.invocationId ?? input.invocationId)) && "finish_task",
-          ...delivery.missingActions.map(action => action === "git_push" && input.missingReportRepair
+          gate?.status === "result" && gate.decisionAgentId === input.execution.agentId && gateDecisionRequirement(gate),
+          ...missing.map(action => action === "git_push" && input.missingReportRepair
             ? "github_get_pr for the retained merged PR head; report any current checkout mismatch" : action),
           routeMissing && `route_to_agent (${weakCandidates.join(", ")})`
         ].filter(Boolean) as string[];
@@ -222,10 +234,29 @@ export class ScopedProjectRuntime {
               : "A genuinely necessary user decision may be requested only through the assigned Main tools."}`, true);
         },
         continueSkipped: async (group, arrival) => {
-          if (!(await this.d.database.scopedArrivalRouteDecision(this.d.state.id, arrival))) await this.manage(group, "route", arrival,
-            "Global Main approved skipping this failed task. Explicitly plan its local continuation; no business policy is forced by the server. The skipped task is not a successful execution.");
-          await this.d.database.continueScopedSkippedArrival(this.d.state.id, group.id, arrival);
-          await dependencies.publish();
+          const { state, database, signal } = this.d;
+          let rejected = await database.scopedSkippedContinuationRejection(state.id, arrival);
+          while (!rejected?.exhausted) {
+            signal.throwIfAborted();
+            if (!(await database.scopedArrivalRouteDecision(state.id, arrival))) {
+              await this.manage(group, "route", arrival, [
+                "Global Main approved skipping this failed task. Explicitly plan its local continuation; no business policy is forced by the server. The skipped task is not a successful execution.",
+                ...(rejected ? [
+                  `Your route from ${arrival} to ${rejected.targetNodeId} (invocation ${rejected.invocationId}) could not be applied. No successor was created.`,
+                  `Reason: ${rejected.reason}`,
+                  "Reconsider your route using the current workflow and available evidence. Choose how to proceed with route_to_agent."
+                ] : [])
+              ].join("\n"));
+            }
+            signal.throwIfAborted();
+            await this.d.assertManagementActive?.();
+            const result = await database.continueScopedSkippedArrival(state.id, group.id, arrival);
+            await dependencies.publish();
+            if (!result) return;
+            if (result.invocationId === rejected?.invocationId) throw new Error("Skipped continuation needs a fresh Leader route decision");
+            rejected = result;
+          }
+          return { exhaustedReason: rejected.reason };
         }
       }, { workspace, agentOwnsGit: !workspace, beforeAdmission: () => dependencies.applyWaitingWorkflowAdjustments?.() ?? Promise.resolve(),
         invokeFinalAgent: { invokeAgent: async (integration) => this.integrateFinalAsAgent(integration) } });
@@ -300,15 +331,38 @@ export class ScopedProjectRuntime {
       await d.database.stopScopedFinalNativeTurn(turn, true);
     }
     const projection = await d.database.projectState(d.state.id);
-    for (const execution of projection.scopedExecutions ?? []) {
+    await this.reconcileAgentTurns(projection.scopedExecutions ?? []);
+    if (d.state.git?.enabled && !(await d.database.projectCancellationIntent(d.state.id))) for (const group of projection.scopedGroupRuns ?? []) await d.database.recoverScopedFinalIntegration(d.state.id, group.id);
+    await d.publish();
+  }
+
+  /** Before explicit Resume only reconcile original, never-acknowledged
+   * reservations left by a prior writer. A missing open event alone never
+   * proves absence of a process. The exact supervisor proof is still required. */
+  async reconcileAgentTurns(executions: readonly ScopedExecutionRecord[], interruptedRootNodeId?: string): Promise<void> {
+    const d = this.d;
+    for (const execution of executions) {
       if (!["running", "integrating", "merged", "failed"].includes(execution.status)) continue;
       const turn = await d.database.scopedAgentTurn(d.state.id, execution.id, execution.ownershipEpoch);
       if (!turn) continue;
+      if (interruptedRootNodeId) {
+        if (execution.status !== "running" || turn.status !== "reserved" || turn.openedAt || turn.stoppedAt ||
+          turn.writerLeaseEpoch >= (await d.database.writerLease()).epoch || !/^inv_[0-9a-f]{32}$/.test(turn.invocationId) ||
+          turn.runtimePath !== path.join(d.storage.projectDir(d.state.id), "runtime", turn.invocationId)) continue;
+        const original = await d.database.eventByRequestId(d.state.id, `scoped-native-reserve:${execution.id}:${execution.ownershipEpoch}`);
+        if (original?.type !== "scoped.agent.native_reserved" || original.agentId !== execution.agentId ||
+          original.payload.executionId !== execution.id || original.payload.groupRunId !== execution.groupRunId ||
+          original.payload.ownershipEpoch !== execution.ownershipEpoch || original.payload.invocationId !== turn.invocationId ||
+          original.payload.runtimePath !== turn.runtimePath ||
+          await d.database.scopedAgentReport(d.state.id, execution.id, execution.ownershipEpoch)) continue;
+      }
       const alreadyStopped = turn.status === "stopped" && (turn.writerLeaseEpoch === (await d.database.writerLease()).epoch ||
         (await d.database.scopedAgentRecoveredForCurrentWriter(d.state.id, execution.id, execution.ownershipEpoch, turn.invocationId)));
       if (!alreadyStopped) {
         if (!d.launcher.stopScopedForRecovery) throw new Error("Retained scoped business invocation requires supervisor reconciliation");
-        const proof = await d.launcher.stopScopedForRecovery({ state: d.state, nodeRunId: await this.rootNode((await d.database.scopedGroupRun(d.state.id, execution.groupRunId))!),
+        const nodeRunId = await this.rootNode((await d.database.scopedGroupRun(d.state.id, execution.groupRunId))!);
+        if (interruptedRootNodeId && nodeRunId !== interruptedRootNodeId) continue;
+        const proof = await d.launcher.stopScopedForRecovery({ state: d.state, nodeRunId,
           scopeId: execution.id, agentId: execution.agentId, role: "delivery", ownershipEpoch: execution.ownershipEpoch, executionRuntimePath: turn.runtimePath });
         if (!proof.stopped) throw new Error("Scoped business process stop remains unconfirmed");
         await d.database.reconcileScopedAgentTurn({ projectId: d.state.id, executionId: execution.id, ownershipEpoch: execution.ownershipEpoch,
@@ -325,8 +379,6 @@ export class ScopedProjectRuntime {
           ownershipEpoch: execution.ownershipEpoch, residentStopConfirmed: true, reason: "Interrupted native invocation stopped; its group Leader must coordinate recovery of the original task" });
       }
     }
-    if (d.state.git?.enabled && !(await d.database.projectCancellationIntent(d.state.id))) for (const group of projection.scopedGroupRuns ?? []) await d.database.recoverScopedFinalIntegration(d.state.id, group.id);
-    await d.publish();
   }
 
   private async rootNode(group: ScopedGroupRunRecord): Promise<string> {
@@ -402,7 +454,6 @@ export class ScopedProjectRuntime {
       executionId: integration.id, ownershipEpoch: integration.ownershipEpoch, agentId, invocationId, runtimePath })))
       throw new ScopedManagementDeferredError();
     const turn = (await d.database.scopedFinalNativeTurns(d.state.id)).find((entry) => entry.invocationId === invocationId)!;
-    const workspace = path.join(d.storage.projectDir(d.state.id), "git-worktrees", "agents", agentId);
     const facts: AgentGitFacts = { pushedHeadSha: integration.expectedHeadSha,
       ...(retained ? { pullRequest: retained } : {}), ...(retained && synchronization ? { merged: { ...retained, localSynchronization: synchronization } } : {}) };
     const deliveryStatus = async () => agentGitDeliveryStatus({ executionId: integration.id, ownershipEpoch: integration.ownershipEpoch,
@@ -420,9 +471,15 @@ export class ScopedProjectRuntime {
     sources.record("final-delivery-facts", "Retained provider facts", facts);
     let handle: CollaborationResidentHandle | undefined;
     let launchBegan = false;
+    let opened = false;
     let stopped = false;
     let returned = false;
     try {
+      // The Leader may appoint an Agent whose earlier checkout never opened.
+      // Its exclusive final slot permits the same canonical workspace check as
+      // management, without reviving that skipped delivery or changing its ref.
+      if (!this.git.prepareAgentManagementWorkspace) throw new Error("Final delivery requires the canonical Agent workspace service");
+      const workspace = await this.git.prepareAgentManagementWorkspace(agentId, d.signal);
       const inbox = await d.storage.writeInbox(d.state, agentId, invocationId, assignment);
       const context: NonNullable<AgentRunRequest["executionContext"]> = { role: "delivery", nodeRunId: await this.rootNode(group),
         groupRunId: group.id, executionId: integration.id, ownershipEpoch: integration.ownershipEpoch, executionWorktree: workspace };
@@ -467,20 +524,20 @@ export class ScopedProjectRuntime {
               throw new Error("Final supplemental launch lineage changed before native open");
           } } } : {}),
         filesystemAuthorityInput: await d.filesystem(), onTrace: d.trace(agentId, invocationId),
-        onOpened: async () => { await d.database.markScopedFinalNativeOpened(turn); },
+        onOpened: async () => { opened = true; await d.database.markScopedFinalNativeOpened(turn); },
         turnRequestFactory: async () => ({ request: { ...request, project: structuredClone(d.state) }, onTrace: d.trace(agentId, invocationId) }),
         controlScope: { role: "scoped-agent", projectId: d.state.id, nodeRunId: context.nodeRunId, groupRunId: group.id,
           executionId: integration.id, agentId, ownershipEpoch: integration.ownershipEpoch, candidates: [], decisionBy: "agent" },
         controlAuthorityFactory }, () => { launchBegan = true; });
       await d.publish();
-      const initial = await d.submit(handle, { inputId: `scoped-final:${integration.id}:initial`, invocationId, prompt: assignment });
+      const initial = await this.submitManagementTurn(handle, agentId, invocationId, `scoped-final:${integration.id}:initial`, assignment);
       const supervised = await superviseTask({ key: `${d.state.id}:${integration.id}`, value: initial, signal: d.signal,
         inspect: async () => [!d.state.taskCompletions?.[taskId] && "finish_task", ...(await deliveryStatus()).missingActions,
           ...await handle!.supervisionActions?.() ?? []].filter((item): item is string => Boolean(item)),
         reserve: async missing => await d.database.reserveScopedFinalSupervisionRepair({ projectId: d.state.id,
           executionId: integration.id, groupRunId: group.id, ownershipEpoch: integration.ownershipEpoch, invocationId, missing }),
-        invoke: async (attempt, missing) => d.submit(handle!, { inputId: `scoped-final:${integration.id}:supervision:${attempt}`, invocationId,
-          supervision: true, prompt: taskRepairPrompt(missing) }),
+        invoke: async (attempt, missing) => this.submitManagementTurn(handle!, agentId, invocationId, `scoped-final:${integration.id}:supervision:${attempt}`,
+          taskRepairPrompt(missing), true),
         record: async (outcome, missing, reason) => {
           await d.database.appendEvent({ projectId: d.state.id, agentId, invocationId,
             type: "execution.supervision.finished", payload: { executionId: integration.id, ownershipEpoch: integration.ownershipEpoch,
@@ -491,6 +548,12 @@ export class ScopedProjectRuntime {
       try { await d.storage.writeHandoff(d.state, agentId, invocationId, supervisionHandoff(supervised.value.handoff ?? "", supervised)); }
       catch (error) { console.warn(`Final handoff diagnostics unavailable (${integration.id}): ${supervisionError(error)}`); }
       return facts.merged ?? facts.pullRequest;
+    } catch (error) {
+      if (launchBegan && !handle && !opened && error instanceof ResidentLaunchPreparationError && error.matches(turn)) {
+        stopped = true;
+        throw error.cause;
+      }
+      throw error;
     } finally {
       if (handle) {
         try { await handle.close(); stopped = true; }
@@ -575,14 +638,15 @@ export class ScopedProjectRuntime {
         : `Update agent-memory/${input.execution.agentId}/Memory.md with durable facts useful to later work, using native file tools when appropriate. Preserve existing entries. Complete any Memory update before your final Git delivery so this round can be delivered together. finish_task records a completion receipt without editing Memory or creating a commit. If any requested step remains unfinished, return your available result and actual limitations.`,
       (() => {
         const weak = (input.workflow.routes[input.arrival.targetNodeId] ?? []).filter((edge) => edge.kind === "weak").map((edge) => edge.target);
-        return d.state.agents[input.execution.agentId]?.decisionBy === "agent" && weak.length
+        return input.arrival.targetKind !== "gate" && d.state.agents[input.execution.agentId]?.decisionBy === "agent" && weak.length
           ? `This Agent owns the current local weak route. After completing this task, call route_to_agent with exactly one of: ${weak.join(", ")}. A prose handoff is not a formal route receipt.` : "";
       })(),
       d.state.git?.enabled ? "Publish artifacts through MCP and use the Git/GitHub tools to deliver changes." : "Publish workspace artifacts through MCP."].filter(Boolean).join("\n\n");
     sources.record("delivery-reference", "Delivery protocol and retained evidence", background);
     const messages: WorkflowDirectMessage[] = [];
     if (plannedTask) messages.push({ sender: input.groupRun.leaderAgentId, body: plannedTask.assignment });
-    messages.push(...scopedPredecessorMessages(projection, input.arrival, input.workflow.routes));
+    messages.push(...scopedPredecessorMessages(projection, input.arrival, input.workflow.routes, sources));
+    if (projection.workflowGates?.length) await this.appendGateStrategy(input.arrival.requestId, messages);
     if (input.reportRepair) messages.push({ sender: "OpenFARS", body:
       `Continue the original task. Missing formal mechanism facts: ${input.reportRepair.missing.join(", ")}. Preserve accepted reports and receipts.` });
     if (input.missingReportRepair) messages.push({ sender: "OpenFARS", body:
@@ -600,7 +664,9 @@ export class ScopedProjectRuntime {
     const request = await this.request(input.execution.agentId, input.invocationId, input.execution.worktreePath, runtime, inbox, assignment, context);
     request.contextSources = [...sources.sources, ...(request.contextSources ?? [])];
     const decisionBy = d.state.agents[input.execution.agentId].decisionBy === "main" ? "main" : "agent";
-    const candidates = decisionBy === "agent" ? (input.workflow.routes[input.arrival.targetNodeId] ?? []).filter((edge) => edge.kind === "weak").map((edge) => edge.target) : [];
+    // Gate choices use their own evidence-bound workflow_gate receipt.
+    const candidates = input.arrival.targetKind !== "gate" && decisionBy === "agent"
+      ? (input.workflow.routes[input.arrival.targetNodeId] ?? []).filter((edge) => edge.kind === "weak").map((edge) => edge.target) : [];
     const repairIdentity = input.reportRepair ? { projectId: d.state.id, executionId: input.execution.id,
       ownershipEpoch: input.execution.ownershipEpoch, agentId: input.execution.agentId,
       invocationId: input.invocationId, runtimePath: runtime, originalReportInvocationId: input.reportRepair.report.invocationId } : undefined;
@@ -928,6 +994,13 @@ export class ScopedProjectRuntime {
     return receipt;
   }
 
+  private async appendGateStrategy(arrivalId: string, messages: WorkflowDirectMessage[]) {
+    const event = await this.d.database.eventByRequestId(this.d.state.id, `scoped-issue-resolved:${gateReviewId(arrivalId)}`);
+    if (event?.type === "scoped.group.issue.resolved" && event.payload.arrivalRequestId === arrivalId &&
+      event.agentId && typeof event.payload.reason === "string")
+      messages.push({ sender: event.agentId, body: `Gate review instructions for this attempt: ${event.payload.reason}` });
+  }
+
   private async manage(group: ScopedGroupRunRecord, purpose: "plan" | "route" | "root-route" | "recover" | "complete" | "assist", sourceArrivalRequestId?: string, context = "", globalMain = false,
     routeContext: { sourceArrivalGroupRunId?: string; sourceOuterNodeRunId?: string; routeCandidates?: string[] } = {}): Promise<void> {
     const attempt = () => {
@@ -1072,12 +1145,14 @@ export class ScopedProjectRuntime {
           : purpose === "complete"
             ? !d.state.git?.enabled ? "Review the actual member handoffs. Call finish_task for your management turn and complete_group for this group run." : "This is a group completion control turn. Record your management handoff with finish_task. After the final integration task returns, call complete_group and describe its actual delivery facts; otherwise call request_group_integration with an eligible Agent, including yourself. Report any remaining process omissions without inventing delivery. Assigned business Git work runs in its separate delivery task."
             : purpose === "recover"
-              ? "This is a recovery control turn for existing retained failures. Use coordinate_group_task for the distinct recovery actions described below. assign_group_tasks produces a plan and does not resolve these failures. Do not perform business work or dispatch outside this scope."
+              ? "This is a recovery control turn for existing retained failures. Use coordinate_group_task for the distinct recovery actions described below. They take effect after you return. Do not wait for workers or poll this turn's frozen inputs. Call finish_task once and return. assign_group_tasks produces a plan and does not resolve these failures. Do not perform business work or dispatch outside this scope."
+          : purpose === "route" && source?.status === "skipped"
+                ? "Use route_to_agent to plan a local continuation for the skipped task. The candidate list describes destinations. Check the source facts and Gate input bindings before choosing."
           : purpose === "route" || purpose === "root-route"
                 ? "This is a local routing control turn. Use route_to_agent to choose an available weak route for the source arrival. Do not replace this routing decision with a new task plan or perform business work."
-                : "Plan only direct graph nodes with assign_group_tasks. Do not execute business work or dispatch outside this scope.",
+                : "Plan only direct graph nodes with assign_group_tasks. Call finish_task once and return so the scheduler can dispatch the members. Do not wait for them, spawn substitutes, execute business work or request integration in this planning turn.",
         "Call finish_task for this management round and include any durable Agent-authored memory there. It keeps your channel open for separate authorized group/control actions; a previous round's completion does not finish this one.",
-        source ? `Choose exactly one local weak route for ${source.requestId}: ${routeCandidates.join(", ")}.` : purpose === "root-route" ? `Choose exactly one weak outer route for ${group.groupId}: ${routeCandidates.join(", ")}.` : "",
+        source ? `Choose exactly one local ${source.status === "skipped" ? "continuation" : "weak route"} for ${source.requestId}: ${routeCandidates.join(", ")}.` : purpose === "root-route" ? `Choose exactly one weak outer route for ${group.groupId}: ${routeCandidates.join(", ")}.` : "",
         ordinaryFailureIds.length ? `Use coordinate_group_task for these retained failures: ${ordinaryFailureIds.join(", ")}. Choose only an operation listed for that exact arrival in recoveryOptions. ${globalMain ? userEscalationGuidance : "You cannot skip tasks."}` : "",
         recoveryOptions.length && !d.state.git?.enabled ? `Available decisions: ${sources.list("recovery-options", "Available decisions", recoveryOptions)}. Choose an available action for the failed arrival and finish this management turn.`
           : recoveryOptions.length ? `Current recoveryOptions: ${sources.list("recovery-options", "Current recoveryOptions", recoveryOptions)}. blockedOperations explains prerequisites to resolve; repeating a blocked skip does not settle Git. Retry retains the original Agent/session; repairNodeIds are exact eligible graph nodes for final-conflict retry only. Omit repairNodeId for ordinary retries. After recording your decisions, use finish_task and finish this management turn so the system can apply them.` : "",
@@ -1100,23 +1175,57 @@ export class ScopedProjectRuntime {
             : "Only Main can adjust the workflow; this Leader's planning and routing tools do not change the graph."].filter(Boolean).join("\n\n");
       sources.record("management-reference", "Management facts and protocol reference", background);
       const rootNodeId = await this.rootNode(group);
-      const rootNode = (await d.database.projectState(d.state.id)).nodeRuns.find(node => node.id === rootNodeId);
-      const messages: WorkflowDirectMessage[] = [];
+      const planProjection = await d.database.projectState(d.state.id);
+      const rootNode = planProjection.nodeRuns.find(node => node.id === rootNodeId);
+      const messages: WorkflowDirectMessage[] = [{ sender: "OpenFARS", body: scopedManagementContext({
+        group, workflow, orchestration: d.state.orchestration, projection: planProjection, agentId, globalMain, purpose,
+        source, candidates: routeCandidates, failures: recoveryCandidates
+      }) }];
+      const reviews = recoveryCandidates.filter(item => item.kind === "gate-review");
+      if (purpose === "recover" && reviews.length) {
+        const runs = new Map(planProjection.workflowGates?.map(run => [run.id, run]));
+        const checks = reviews.flatMap(item => scopedGateHistory(item.failedArrivalRequestId,
+          planProjection.scopedArrivals ?? [], id => runs.get(id)).map(run => {
+          const worker = planProjection.scopedExecutions?.find(entry => entry.groupRunId === item.originGroupRunId &&
+            entry.arrivalRequestId === run.origin.sourceRunId && entry.status === "completed");
+          const report = worker && planProjection.scopedAgentReports?.find(entry => entry.executionId === worker.id &&
+            entry.ownershipEpoch === worker.ownershipEpoch);
+          return { arrivalRequestId: item.arrivalRequestId, gateRunId: run.id, gateId: run.gate.id, selectedTarget: run.selectedTarget,
+            result: run.result, evidence: run.evidence, sourceRunId: run.origin.sourceRunId,
+            ...(report ? { workerReport: report.output } : {}) };
+        }));
+        const reference = sources.list("gate-review-history", "Recent Gate results, newest first per arrival", checks);
+        messages.push({ sender: "OpenFARS", body: [
+          ...reviews.map(item => `${item.arrivalRequestId} — ${item.reason}`), reference,
+          "Compare the evidence and actual changes. Do not bypass the selected path or weaken acceptance criteria.",
+          "Use coordinate_group_task with retry for one revised attempt. Give the worker a concrete new strategy in rationale. For an external dependency use wait to delay that attempt by 15 minutes.",
+          globalMain ? userEscalationGuidance : "Escalate an unresolved blocker to the parent manager. Only GLOBAL Main can request user assistance when enabled."
+        ].join("\n") });
+      }
       if (purpose === "plan") {
         if (group.parentGroupRunId && group.parentArrivalRequestId) {
           const parent = (await d.database.scopedGroupRun(d.state.id, group.parentGroupRunId))!;
-          const arrival = (await d.database.scopedArrivals(parent.id)).find(item => item.requestId === group.parentArrivalRequestId);
+          const arrival = planProjection.scopedArrivals?.find(item => item.groupRunId === parent.id && item.requestId === group.parentArrivalRequestId);
           const task = (await d.database.scopedGroupPlan(d.state.id, parent.id))?.tasks.find(item => item.taskId === arrival?.targetNodeId);
           if (task) messages.push({ sender: parent.leaderAgentId, body: task.assignment });
-          if (arrival) messages.push(...scopedPredecessorMessages((await d.database.projectState(d.state.id)), arrival,
-            (await d.database.scopedGroupWorkflow(d.state.id, parent.id)).routes));
+          if (arrival) {
+            messages.push(...scopedPredecessorMessages(planProjection, arrival,
+              (await d.database.scopedGroupWorkflow(d.state.id, parent.id)).routes));
+            await this.appendGateStrategy(arrival.requestId, messages);
+            sources.sources.push(...gateInputSources(planProjection.workflowGates, { projectId: d.state.id, scopeId: parent.id,
+              sourceRunId: arrival.requestId, nodeId: arrival.targetNodeId }));
+          }
         } else if (rootNode?.optionalTask) {
           messages.push({ sender: rootNode.sourceAgentId ?? (rootNode.inputSnapshotRef.startsWith("project:") ? "user" : rootNode.activatedByAgentId), body: rootNode.optionalTask });
+          sources.sources.push(...gateInputSources(planProjection.workflowGates, { projectId: d.state.id,
+            sourceRunId: rootNode.id, nodeId: rootNode.node.nodeId }));
         }
       }
-      if (context) messages.push({ sender: sourceArrivalRequestId
-        ? (await d.database.scopedArrivals(routeContext.sourceArrivalGroupRunId ?? group.id)).find(item => item.requestId === sourceArrivalRequestId)?.agentId ?? "OpenFARS"
-        : purpose === "complete" || purpose === "root-route" ? group.leaderAgentId : "OpenFARS", body: context });
+      if (context) messages.push({
+        sender: source?.status === "skipped" ? "OpenFARS" : source?.agentId ??
+          (purpose === "complete" || purpose === "root-route" ? group.leaderAgentId : "OpenFARS"),
+        body: context
+      });
       messages.push(...leaderRequests.map(message => ({ sender: message.agentId ?? "member",
         body: `Explicit Leader request ${message.requestId}:\n${message.payload.message}` })));
       messages.push(...pendingInputs.map(input => ({ sender: "user", body: input.message })));
@@ -1305,7 +1414,7 @@ export class ScopedProjectRuntime {
           if (!retainedActions.some(entry => entry.invocationId === envelope.invocationId && entry.callId === envelope.callId)) retainedActions.push(envelope);
         }
       };
-      const initial = await d.submit(handle, { inputId, invocationId, prompt: assignment });
+      const initial = await this.submitManagementTurn(handle, agentId, invocationId, inputId, assignment);
       retain(initial);
       let repairReservation: CollaborationEvent | undefined;
       const supervised = await superviseTask({ key: `${d.state.id}:management:${repairScopeKey}`, value: initial,
@@ -1329,8 +1438,8 @@ export class ScopedProjectRuntime {
             : purpose === "plan" ? "Submit your plan with assign_group_tasks."
             : purpose === "recover" ? "Use the recovery action available for this arrival."
             : "Submit your authorized group completion or integration decision.";
-          return submitManagementTurn(d.submit(handle!, { inputId: `${inputId}:supervision:${attempt}`, invocationId,
-            supervision: true, prompt: taskRepairPrompt(absent.filter(item => item !== decision), instruction) }), repairReservation, d.database);
+          return submitManagementTurn(this.submitManagementTurn(handle!, agentId, invocationId, `${inputId}:supervision:${attempt}`,
+            taskRepairPrompt(absent.filter(item => item !== decision), instruction), true), repairReservation, d.database);
         },
         accept: retain,
         record: async (outcome, absent, reason) => {
@@ -1431,6 +1540,13 @@ export class ScopedProjectRuntime {
     const job = this.recoveryTail.catch(() => undefined).then(async () => this.performAcceptedRecoveries());
     this.recoveryTail = job.catch(() => undefined);
     return job;
+  }
+
+  private submitManagementTurn(handle: CollaborationResidentHandle, agentId: string, invocationId: string, inputId: string, prompt: string, supervision?: true) {
+    return this.d.submit(handle, { invocationId, inputId, prompt, supervision }, async result => {
+      if (result.handoff) await this.d.database.recordAgentTurnReply({ projectId: this.d.state.id, agentId,
+        taskId: invocationId, invocationId, inputId, body: result.handoff });
+    });
   }
 
   private async prepareFinalRepair(incidentId: string, envelope: ControlActionEnvelope): Promise<void> {

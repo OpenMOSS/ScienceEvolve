@@ -10,6 +10,8 @@ import { initializeCollaborationStateSchema } from "../../src/core/collaboration
 import { ScopedAgentExecutionRunner, ScopedAgentTurnFailure, type ScopedAgentExecutionGit,
   type ScopedAgentTurnInput, type ScopedAgentTurnInvoker } from "../../src/core/scoped-agent-execution.js";
 import { ResidentScopedAgentTurnInvoker } from "../../src/core/scoped-agent-resident.js";
+import { HarnessRuntimeError, ResidentLaunchPreparationError } from "../../src/core/harness-runtime/errors.js";
+import { rejectResidentOpen } from "../../src/core/resident-lifetime.js";
 import { finalizeOperation, mergedPullSynchronizationOperationId, prepareOperation } from "../../src/core/collaboration-git/operation.js";
 import { ScopedAgentDeliveryIntegrator, type ScopedAgentDeliveryGit } from "../../src/core/scoped-agent-delivery-integrator.js";
 import { deriveProjectRuntimeProjection } from "../../src/core/collaboration-runtime.js";
@@ -144,6 +146,34 @@ describe("scoped native execution and report checkpoint", () => {
       expect(plan.some(row => row.detail.includes("project_events_project_type_seq") && row.detail.includes("event_type=?")))
         .toBe(true);
     } finally { raw.close(); }
+  });
+
+  it("requires durable stop proof for a search tree takeover by a different task", async () => {
+    const f = await fixture(false, { complete: false });
+    const identity = { ...f.input, invocationId: "inv_" + "2".repeat(32) };
+    const actor = { kind: "agent" as const, agentId: "one", invocationId: identity.invocationId,
+      scopeId: "run-G", executionId: f.execution.id, ownershipEpoch: 1 };
+    const stopped = (subject: import("../../src/core/internal/shared/search-tree.js").SearchTreeClaim["actor"]) =>
+      f.database.searchTreeClaimStopped("p", { actor: subject, at: NOW });
+    expect(stopped(actor)).toBe(false);
+    f.database.beginScopedAgentTurn({ ...identity, runtimePath: join(f.root, "runtime", identity.invocationId), baseCommit: BASE });
+    f.database.markScopedAgentTurnOpened({ ...identity, nativeProcessOpened: true });
+    expect(stopped(actor)).toBe(false);
+    f.database.stopScopedAgentTurn({ ...identity, residentStopConfirmed: true });
+    expect(stopped(actor)).toBe(true);
+    expect(stopped({ ...actor, ownershipEpoch: 2 })).toBe(false);
+    expect(stopped({ ...actor, agentId: "two" })).toBe(false);
+    const input = { projectId: "p", groupRunId: "run-G", agentId: "main", invocationId: "inv_" + "3".repeat(32),
+      runtimePath: join(f.root, "runtime", "inv_" + "3".repeat(32)) };
+    const manager = { kind: "agent" as const, role: "leader" as const, agentId: input.agentId,
+      scopeId: input.groupRunId, invocationId: input.invocationId };
+    expect(stopped(manager)).toBe(false);
+    const turn = { ...input, coordinatorEpoch: f.database.claimScopedLeaderTurn(input)!.coordinatorEpoch };
+    f.database.markScopedLeaderOpened(turn);
+    expect(stopped(manager)).toBe(false);
+    f.database.releaseScopedLeaderTurn({ ...turn, residentStopConfirmed: true });
+    expect(stopped(manager)).toBe(true);
+    expect(stopped({ ...manager, coordinatorEpoch: turn.coordinatorEpoch + 1 })).toBe(false);
   });
 
   it("archives ordered native text idempotently without accepting completion or delivery, and survives writer reopen", async () => {
@@ -899,6 +929,61 @@ describe("scoped native execution and report checkpoint", () => {
       expect(f.git.checkpointAndPush).not.toHaveBeenCalled();
     });
 
+  it.each(["confirmed", "ack-lost", "conflict", "no-receipt", "open", "ambiguous", "unfinished"] as const)(
+    "reconciles only a confirmed scoped merge before requesting another Agent turn (%s)", async mode => {
+      const f = await fixture();
+      await f.runner.prepareDelivery(f.input);
+      const pull = { id: "merged-original-pr", providerNumber: 7, owner: repository.owner, repository: repository.name,
+        ownerExecutionId: f.execution.id, head: f.execution.executionBranch!, headSha: HEAD,
+        base: "groups/run-G", status: "merged" as const, mergeCommitSha: "c".repeat(40),
+        htmlUrl: `${repository.htmlUrl}/pull/7`, observedAt: NOW, checks: [] };
+      const store = f.database.operationsForProject("p", true);
+      const operation = await prepareOperation(store, { id: "agent-merge-receipt", kind: mode === "open" ? "pull.create" : "pull.merge",
+        ownerExecutionId: f.execution.id, ownershipEpoch: 1, expectedHead: HEAD, expectedBase: pull.base }, { head: HEAD, base: pull.base });
+      await finalizeOperation(store, operation, mode === "open" ? { ...pull, status: "open", mergeCommitSha: undefined } : pull);
+      if (mode === "ambiguous" || mode === "unfinished") {
+        const other = await prepareOperation(store, { id: "other-pr-on-same-head", kind: "pull.create",
+          ownerExecutionId: f.execution.id, ownershipEpoch: 1, expectedHead: HEAD, expectedBase: pull.base }, { head: HEAD, base: pull.base });
+        if (mode === "ambiguous") await finalizeOperation(store, other, { ...pull, id: "different-pr", status: "open",
+          providerNumber: 8, htmlUrl: `${repository.htmlUrl}/pull/8`, mergeCommitSha: undefined });
+      }
+      const operationId = mergedPullSynchronizationOperationId(f.execution.id, 1, HEAD, pull.base, pull.mergeCommitSha);
+      const synchronization: RemoteMergeSyncFact = { projectId: "p", operationId,
+        targetBranch: pull.base, temporaryRef: `refs/openfars/reconciled/${operationId}`, expectedSourceHead: HEAD,
+        mergeCommitSha: pull.mergeCommitSha, remoteHead: pull.mergeCommitSha, localHeadBefore: BASE,
+        localHeadAfter: pull.mergeCommitSha, status: "synchronized", observedAt: NOW };
+      const synchronized = mode === "confirmed" || mode === "ack-lost";
+      const reconcile = vi.fn(async () => {
+        if (mode === "conflict") throw new Error("Remote merge target diverged from the retained local target");
+        if (synchronized) await store.recordMergedSynchronization({ ...f.input, providerNumber: pull.providerNumber,
+          expectedHead: HEAD, expectedBase: pull.base, expectedMergeCommitSha: pull.mergeCommitSha, synchronization });
+        if (mode === "ack-lost") throw new Error("Response lost after durable synchronization");
+        return { ...pull, localSynchronization: synchronization };
+      });
+      const git = { ...f.git, reconcileMergedPullRequest: reconcile, mergePullRequest: vi.fn(),
+        observeExecutionWorktree: async () => ({ ...await f.git.observeRetainedExecution(
+          { ...f.execution, purpose: "delivery" }, 1), pendingPaths: [] }) };
+      const runner = new ScopedAgentExecutionRunner(f.database, git, f.invoker, () => f.root,
+        { automaticCheckpoint: false, requireAgentGitDeliveryFacts: true });
+      const result = await runner.prepareDelivery(f.input);
+      expect(git.mergePullRequest).not.toHaveBeenCalled();
+      const needsSync = synchronized || mode === "conflict" || mode === "no-receipt";
+      expect(reconcile).toHaveBeenCalledTimes(needsSync ? 1 : 0);
+      if (needsSync) expect(reconcile).toHaveBeenCalledWith(expect.objectContaining({
+        operationId, providerNumber: pull.providerNumber, expectedHead: HEAD, expectedBase: pull.base,
+        expectedMergeCommitSha: pull.mergeCommitSha, ownershipEpoch: 1 }));
+      if (synchronized) {
+        expect(f.database.scopedAgentDeliveryMissingActions("p", f.execution.id, 1, HEAD)).toEqual([]);
+        expect(result.expectedHeadSha).toBe(HEAD);
+        await runner.prepareDelivery(f.input);
+        expect(reconcile).toHaveBeenCalledOnce();
+        expect(f.invoker.invoke).toHaveBeenCalledOnce();
+      } else {
+        expect(f.database.scopedAgentDeliveryMissingActions("p", f.execution.id, 1, HEAD)).toContain("github_merge_pr");
+        expect(result.output).toContain(mode === "conflict" ? "diverged" : mode === "no-receipt" ? "synchronization proof" : "github_merge_pr");
+      }
+    });
+
   it("reclaims an already merged report only after its exact cross-writer native stop proof and released management scope", async () => {
     const f = await fixture();
     await f.runner.prepareDelivery(f.input);
@@ -1447,6 +1532,33 @@ describe("scoped native execution and report checkpoint", () => {
     expect(database.scopedAgentTurn("p", input.executionId, 1)?.status).toBe("opened");
     expect(database.scopedExecution("p", input.executionId)?.status).toBe("running");
   });
+
+  it.each(["prepare", "preflight", "unmarked", "wrong-owner", "cleanup", "opened"] as const)(
+    "settles only an exact, confirmed never-launched reservation (%s)", async mode => {
+      const f = await fixture();
+      const error = new HarnessRuntimeError("CONTEXT_INJECTION_LIMIT_EXCEEDED", "Input too large", {}, { source: "inputs" });
+      const invoker = new ResidentScopedAgentTurnInvoker({ open: async input => {
+        const rejected = new ResidentLaunchPreparationError({ projectId: "p", executionId: f.execution.id, ownershipEpoch: 1,
+          invocationId: mode === "wrong-owner" ? "prior" : input.request.invocationId, runtimePath: input.executionRuntimePath }, error);
+        if (mode === "unmarked") throw error;
+        if (mode === "cleanup") return rejectResidentOpen(rejected, async () => { throw new Error("cleanup unconfirmed"); });
+        if (mode === "opened") await input.onOpened!();
+        throw rejected;
+      } }, { prepare: async turn => {
+        if (mode === "prepare") throw error;
+        return openInput(turn);
+      }, acceptResult: vi.fn() });
+      const runner = new ScopedAgentExecutionRunner(f.database, f.git, invoker, () => f.root);
+      const released = mode === "prepare" || mode === "preflight";
+      await expect(runner.prepareDelivery(f.input)).rejects.toMatchObject({ residentStopConfirmed: released });
+      const turn = f.database.scopedAgentTurn("p", f.execution.id, 1)!;
+      expect(turn.status).toBe(released ? "stopped" : mode === "opened" ? "opened" : "reserved");
+      expect(Boolean(turn.openedAt)).toBe(mode === "opened");
+      expect(Boolean(turn.stoppedAt)).toBe(released);
+      expect(f.database.scopedExecution("p", f.execution.id)?.status).toBe(released ? "failed" : "running");
+      expect(f.database.scopedAgentReport("p", f.execution.id, 1)).toBeUndefined();
+      expect(f.git.checkpointAndPush).not.toHaveBeenCalled();
+    });
 
   it("requires actual native-open and stop proofs; a bare model result is insufficient", async () => {
     const { database, invoker, runner, input } = await fixture();

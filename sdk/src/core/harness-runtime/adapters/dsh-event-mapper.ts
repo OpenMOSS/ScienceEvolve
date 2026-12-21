@@ -124,6 +124,7 @@ export function dshOfficialEventMapper(expectedSessionId: string): OfficialEvent
           toolType: "other",
           status: failed ? "failed" : "completed",
           outputPreview: bounded.text,
+          ...(bounded.outputEstimate !== undefined && { outputEstimate: bounded.outputEstimate }),
           truncated: bounded.truncated,
           ...(failed ? { isError: true } : {})
         }

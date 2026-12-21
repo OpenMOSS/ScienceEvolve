@@ -39,7 +39,7 @@ async function store(fetchImpl: typeof fetch): Promise<GatewayStore> {
     resolveHostname: async () => ["8.8.8.8"],
     // Simulated native adapter; actual CLI processes are covered by native-adapter suites.
     adapterSmokeProbe: {
-      harnessIds: () => ["codex", "pi", "dsh"], nativeProtocol: nativeProtocolForHarness,
+      harnessIds: () => ["codex", "pi", "dsh", "agy"], nativeProtocol: nativeProtocolForHarness,
       cacheKey: async () => smokeIdentity, runSmoke: async () => smokeIdentity
     }
   });
@@ -59,7 +59,7 @@ function probeResponse(body: { stream?: boolean; tool_choice?: unknown }): Respo
 }
 
 describe("gateway matrix probe", () => {
-  it("starts all three Harness rows before waiting for a row to finish", async () => {
+  it("starts every Harness row before waiting for a row to finish", async () => {
     let requests = 0;
     const registry = await store(async (_url, init) => {
       requests += 1;
@@ -69,15 +69,28 @@ describe("gateway matrix probe", () => {
     const controller = new AbortController();
     const started: string[] = [];
     await expect(registry.testMatrix(gateway.id, {
-      harnesses: ["dsh", "pi", "codex"], models: ["model-a"]
+      harnesses: ["dsh", "pi", "codex", "agy"], models: ["model-a"]
     }, controller.signal, (event) => {
       if (event.type !== "combination-start") return;
       started.push(event.harness);
-      if (started.length === 3) controller.abort();
+      if (started.length === 4) controller.abort();
     })).rejects.toBeInstanceOf(GatewayProbeCancelledError);
-    expect(started).toEqual(["dsh", "pi", "codex"]);
+    expect(started).toEqual(["dsh", "pi", "codex", "agy"]);
     expect(requests).toBe(0);
     expect((await registry.get(gateway.id))?.tests).toEqual([]);
+  });
+
+  it("persists the Antigravity Gemini-to-Responses route separately from a direct Codex probe", async () => {
+    const registry = await store(async (_url, init) => probeResponse(JSON.parse(String(init?.body))));
+    const gateway = await registry.create(gatewayInput);
+    const result = await registry.testHarness(gateway.id, "agy", "model-a");
+    expect(result).toMatchObject({
+      status: "passed", harness: "agy", protocol: "responses", nativeProtocol: "gemini",
+      routeMode: "proxy", routeDirection: "gemini->responses"
+    });
+    const saved = await registry.get(gateway.id);
+    expect(gatewayCombinationPassed(saved!, "responses", "model-a", "agy")).toBe(true);
+    expect(gatewayCombinationPassed(saved!, "responses", "model-a", "codex")).toBe(false);
   });
 
   it("reports protocol and adapter stages separately for each selected model", async () => {

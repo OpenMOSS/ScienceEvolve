@@ -148,10 +148,14 @@ try {
   `eventId`、ownership/coordinator epoch、scope 身份和 `data.sourceType` 保留。
   Git-on 结束不能只等旧 `project.completed` 事件：main 使用完成节点事实及终态投影；
   `wait()`/`snapshot().status` 是项目状态接口。
-- `wait()` 在完成、终态取消、paused 或 interrupted 时返回，并不表示每次返回都是成功。
-  AbortSignal 只停止等待/消费事件，不取消任务。`cancel()` 完全沿用 main：
-  Git-on F13 Stop 保留现场，返回 `paused` / `collaboration:user-cancelled`，可显式 resume；
-  Git-off 取消通常为不可恢复的 `cancelled`。`pause()` 是安全点暂停，不等同 Stop。
+- `wait()` 在完成、终态取消、暂停、中断或 Main 正在等用户回答问题时返回。检查返回的状态和阶段再决定下一步。
+  遇到 `retrying`、`user-intervention-required` 且 `userIntervention.status` 为 `pending` 时，跟随事件流也会在读完已有事件后结束。
+  将用户看到的问题 ID 传给 `await run.respond(answer, { expectedInterventionId: userIntervention.id })`，再调用 `run.wait()`。
+  旧的 `respond(answer)` 仍可使用。传入 ID 可防止迟到的答复误用于新问题，相同 ID 和答案可核对原成功回执。
+- `run.snapshot()` 的 `searchTree` 保存初始化计划。调用 `run.searchTree({ operation: "overview" })` 查看当前状态，详见[搜索树参考](search-tree.md)。
+- `AbortSignal` 可以停止等待或读取事件，项目会继续运行。`cancel()` 沿用 main 的处理方式。
+  Workflow v3 的两种 Git 模式都会在确认停止后保留现场，返回 `paused` / `collaboration:user-cancelled`，可显式调用 `resume()`。
+  旧项目的 `cancelled` 仍是终态。`pause()` 会等待安全暂停点。
 - `retryGitInitialization()` 委托 main 幂等重试，不在 SDK 重建仓库或重跑已完成任务。
   `close()` 唤醒等待者。原生 Stop 未确认时，宿主目录锁和数据库物理写锁都保留；显式重试 close 只重新核对清理，不重启业务。普通任务、分组和 Main 路由的原生启动由同一个协调器排空。
 

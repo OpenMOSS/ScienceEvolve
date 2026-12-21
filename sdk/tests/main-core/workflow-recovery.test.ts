@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { beginWorkflowRecovery, canAutomaticallyRecoverWorkflow, checkpointWorkflowRecovery, hasUserWorkflowPause } from "../../src/core/workflow-recovery.js";
+import { beginWorkflowRecovery, canAutomaticallyRecoverWorkflow, checkpointWorkflowRecovery, hasUserWorkflowPause, recordWorkflowFailure } from "../../src/core/workflow-recovery.js";
 import type { ProjectState } from "../../src/core/types.js";
 
 function state(patch: Partial<ProjectState> = {}): ProjectState {
@@ -7,6 +7,32 @@ function state(patch: Partial<ProjectState> = {}): ProjectState {
 }
 
 describe("durable workflow recovery", () => {
+  it.each([["ECONNRESET", 5], ["GIT_COMMAND_FAILED", 2], ["UNCLASSIFIED_RUNTIME_FAILURE", 3]] as const)(
+    "limits actual %s failures across restarts without charging polling or changing invocation IDs", (code, limit) => {
+      let project = state({ activeNodeRunId: "original" });
+      for (let index = 0; index < limit; index++) {
+        project.activeInvocationId = `inv-${index}`;
+        project.eventSeq = index * 10;
+        expect(recordWorkflowFailure(project, code, undefined, index)).toBe(true);
+        for (let n = 0; n < 4; n++) checkpointWorkflowRecovery(project, { now: index });
+        project = JSON.parse(JSON.stringify(project));
+        beginWorkflowRecovery(project);
+      }
+      expect(recordWorkflowFailure(project, code, undefined, 50)).toBe(false);
+      project.activeNodeRunId = "next";
+      expect(recordWorkflowFailure(project, code, undefined, 51)).toBe(true);
+      expect(project.workflowRecovery?.failure?.consecutive).toBe(1);
+      beginWorkflowRecovery(project, { renew: true });
+      expect(project.workflowRecovery?.failure).toBeUndefined();
+    });
+
+  it("permits throttling to recover over time, but bounds a stuck operation even if codes change", () => {
+    const project = state();
+    for (let i = 0; i < 10; i++) expect(recordWorkflowFailure(project, "MODEL_RATE_LIMITED", 429, i * 60_000)).toBe(true);
+    expect(recordWorkflowFailure(project, "MODEL_PROVIDER_FAILED", 503, 600_000)).toBe(false);
+    expect(recordWorkflowFailure(project, "ECONNRESET", undefined, 600_001)).toBe(false);
+  });
+
   it("joins repeated checkpoints and keeps retry time and round across restart", () => {
     const project = state();
     checkpointWorkflowRecovery(project, { now: 1_000 });

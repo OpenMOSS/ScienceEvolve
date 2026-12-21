@@ -19,10 +19,12 @@ import {
 } from "./types.js";
 import {
   AGENT_PROTOCOLS,
+  SOURCE_AGENT_PROTOCOLS,
   DEFAULT_HARNESS_ID,
   MAX_MODEL_CONTEXT_WINDOW,
   nativeProtocolForHarness,
   type AgentProtocol,
+  type GatewayProtocol,
   validateGatewayUrl
 } from "./agent-runtime.js";
 import { HARNESS_ID_PATTERN } from "./harness-runtime/registry.js";
@@ -69,7 +71,11 @@ const GATEWAY_ROUTE_DIRECTIONS = [
   "chat-completions->anthropic-messages",
   "anthropic-messages->responses",
   "anthropic-messages->chat-completions",
-  "anthropic-messages->anthropic-messages"
+  "anthropic-messages->anthropic-messages",
+  "gemini->responses",
+  "gemini->chat-completions",
+  "gemini->anthropic-messages",
+  "gemini->gemini"
 ] as const;
 
 const remoteMcpServerSchema = z.object({
@@ -217,8 +223,8 @@ const gatewaySnapshotSchema = z.object({
   reasoning: resolvedGatewayReasoningSchema.optional(),
   reasoningMigrationWarning: reasoningMigrationWarningSchema.optional(),
   defaultModel: agentModelSchema,
-  protocol: z.enum(AGENT_PROTOCOLS as [typeof AGENT_PROTOCOLS[number], ...Array<typeof AGENT_PROTOCOLS[number]>]),
-  nativeProtocol: z.enum(AGENT_PROTOCOLS as [typeof AGENT_PROTOCOLS[number], ...Array<typeof AGENT_PROTOCOLS[number]>]).optional(),
+  protocol: z.enum(AGENT_PROTOCOLS as [GatewayProtocol, ...GatewayProtocol[]]),
+  nativeProtocol: z.enum(SOURCE_AGENT_PROTOCOLS as [AgentProtocol, ...AgentProtocol[]]).optional(),
   routeMode: z.enum(["direct", "proxy"]).optional(),
   routeDirection: z.enum(GATEWAY_ROUTE_DIRECTIONS).optional(),
   // Persisted runtime snapshots record the capability decision made for this
@@ -872,7 +878,7 @@ export function mergeAgentConfigs(
         // its portable default or the gateway's native format for this project.
         const matchingProtocol = candidateProtocol && candidateProtocol === legacyNativeProtocol ? candidateProtocol : undefined;
         const nativeProtocol: AgentProtocol = nativeProtocolForHarness(candidateHarness, matchingProtocol) ??
-          (AGENT_PROTOCOLS.includes(legacyNativeProtocol as AgentProtocol)
+          (SOURCE_AGENT_PROTOCOLS.includes(legacyNativeProtocol as AgentProtocol)
             ? legacyNativeProtocol as AgentProtocol
             : candidateProtocol ?? "responses");
         const routeMode: "direct" | "proxy" = candidateProtocol && candidateProtocol !== nativeProtocol ? "proxy" : "direct";
@@ -957,7 +963,7 @@ function isLegacyReasoningEffort(value: unknown): value is LegacyReasoningEffort
   return value === "low" || value === "medium" || value === "high" || value === "xhigh";
 }
 
-export const userInterventionResponseSchema = z.object({ message: z.string().trim().min(1).max(100_000) }).strict();
+export const userInterventionResponseSchema = z.object({ interventionId: z.string().min(1).max(512).optional(), message: z.string().trim().min(1).max(100_000) }).strict();
 export const projectUserInputSchema = z.object({
   message: z.string().trim().min(1).max(100_000),
   /** Chat is queued for the project Main. Formal input uses the requested scheduling boundary. */

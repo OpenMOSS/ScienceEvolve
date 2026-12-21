@@ -323,6 +323,71 @@ afterEach(async () => {
 });
 
 describe("LocalCollaborationGitService", () => {
+  async function remoteOnlyGroupHead(runner?: GitCommandRunner) {
+    const { service, store, scratch, main } = await fixture(runner, "agent");
+    const remote = await attachRemote(scratch, service);
+    const group = await service.createGroupBranch("group-1", main.head);
+    const owner = { ...execution(service, store, "exec-hydrate", "researcher"),
+      worktreePath: service.canonicalAgentWorktree("researcher") };
+    const tree = await git(remote, ["rev-parse", "main^{tree}"]);
+    const head = await git(remote, ["-c", "user.name=Provider", "-c", "user.email=provider@localhost",
+      "commit-tree", tree, "-p", main.head, "-m", "Remote-only group merge"]);
+    await git(remote, ["update-ref", `refs/heads/${group.branch}`, head]);
+    return { service, store, main, remote, group, owner, head };
+  }
+
+  it("imports a missing scoped checkout base from its exact group without advancing branches or repeating the fetch", async () => {
+    const { service, main, remote, group, owner, head } = await remoteOnlyGroupHead();
+    const base = { kind: "commit" as const, commitSha: head };
+    await expect(git(service.repositoryPath, ["cat-file", "-e", `${head}^{commit}`])).rejects.toThrow();
+    await expect(service.createDeliveryWorktree(owner, 1, base)).resolves.toMatchObject({ head });
+    expect(await git(owner.worktreePath, ["rev-parse", "HEAD"])).toBe(head);
+    expect(await git(service.repositoryPath, ["rev-parse", group.branch])).toBe(main.head);
+    expect(await git(service.repositoryPath, ["rev-parse", "main"])).toBe(main.head);
+    expect(await git(remote, ["rev-parse", group.branch])).toBe(head);
+    expect(await git(service.repositoryPath, ["for-each-ref", `refs/remotes/origin/${group.branch}`])).toBe("");
+    expect(await git(service.repositoryPath, ["for-each-ref", "refs/openfars/reconciled/"])).toBe("");
+    await fs.rename(remote, remote + ".offline");
+    await expect(service.createDeliveryWorktree(owner, 1, base)).resolves.toMatchObject({ head });
+  });
+
+  it("uses the reserved SHA when the remote group advances before the fetch", async () => {
+    const { service, main, remote, group, owner, head } = await remoteOnlyGroupHead();
+    const tree = await git(remote, ["rev-parse", "main^{tree}"]);
+    const next = await git(remote, ["-c", "user.name=Provider", "-c", "user.email=provider@localhost",
+      "commit-tree", tree, "-p", head, "-m", "Concurrent merge"]);
+    await git(remote, ["update-ref", `refs/heads/${group.branch}`, next, head]);
+    await expect(service.createDeliveryWorktree(owner, 1, { kind: "commit", commitSha: head })).resolves.toMatchObject({ head });
+    expect(await git(owner.worktreePath, ["rev-parse", "HEAD"])).toBe(head);
+    expect(await git(service.repositoryPath, ["rev-parse", group.branch])).toBe(main.head);
+    expect(await git(remote, ["rev-parse", group.branch])).toBe(next);
+  });
+
+  it("rejects a changed group head before creating a checkout and preserves the existing group base", async () => {
+    const { service, main, group, owner } = await remoteOnlyGroupHead();
+    await expect(service.createDeliveryWorktree(owner, 1, { kind: "commit", commitSha: "a".repeat(40) }))
+      .rejects.toThrow(/observed group head/i);
+    expect(await git(service.repositoryPath, ["rev-parse", group.branch])).toBe(main.head);
+    expect(await git(service.repositoryPath, ["for-each-ref", "refs/openfars/reconciled/", "refs/heads/executions/"])).toBe("");
+    await expect(fs.stat(owner.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("rechecks ownership after fetching a scoped base and leaves a stale execution unopened", async () => {
+    const gitRunner = new ExecFileGitCommandRunner();
+    let revoke: () => void;
+    const { service, store, owner, head } = await remoteOnlyGroupHead({
+      async run(command) {
+        const result = await gitRunner.run(command);
+        if (command.args[0] === "fetch") revoke();
+        return result;
+      }
+    });
+    revoke = () => store.authorities.delete(owner.id);
+    await expect(service.createDeliveryWorktree(owner, 1, { kind: "commit", commitSha: head }))
+      .rejects.toBeInstanceOf(GitOwnershipStaleError);
+    await expect(fs.stat(owner.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("cleans only a stopped task's pending Git paths and reuses its Agent directory without creating a commit", async () => {
     const { service, store } = await fixture(undefined, "agent");
     const original = execution(service, store, "exec-clean-original", "one");

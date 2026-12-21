@@ -75,7 +75,7 @@ try {
 }
 ```
 
-`wait()` 在暂停或中断时也会返回。通过 `run.snapshot()`、`pause()`、`resume()`、`addInput()` 和 `respond()` 查看或管理任务。详见 [API 与生命周期参考](skills/scienceevolve-sdk/references/usage.md#esm-api)。
+`wait()` 在暂停、中断或 Main 等待用户答复时也会返回。通过 `run.snapshot()`、`pause()`、`resume()`、`addInput()` 和 `respond()` 查看或管理任务。详见 [API 与生命周期参考](skills/scienceevolve-sdk/references/usage.md#esm-api)和[搜索树参考](docs/search-tree.md)。
 
 ## 按需阅读
 

@@ -40,7 +40,7 @@ export async function createR11GatewayFetch(input: AcceptanceBoundary & {
     execution.projectId === arm.projectId, "R11 lacks its actual execution/native binding");
   const binding = { executionId: execution.id, invocationId: input.invocationId, ownershipEpoch: 1,
     branch: execution.executionBranch, inputId: input.inputId, route };
-  const suffix = { responses: "responses", "chat-completions": "chat/completions", "anthropic-messages": "messages" }[gateway.protocol];
+  const suffix = { responses: "responses", "chat-completions": "chat/completions", "anthropic-messages": "messages", gemini: "models" }[gateway.protocol];
   const endpoint = `${gateway.url.replace(/\/+$/, "")}/${suffix}`;
   const persistent = arm.variant === "gateway-unavailable";
   let initialClaim: Promise<boolean> | undefined;

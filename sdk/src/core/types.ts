@@ -92,8 +92,8 @@ export type WorkflowEdgeMap = Record<WorkflowNodeId, WorkflowEdge[]>;
 
 export interface ScopedRecoveryOption {
   arrivalRequestId: string;
-  allowedOperations: Array<"retry" | "skip" | "escalate" | "close_worktree">;
-  blockedOperations: Partial<Record<"retry" | "skip" | "escalate" | "close_worktree", string>>;
+  allowedOperations: Array<"retry" | "wait" | "skip" | "escalate" | "close_worktree">;
+  blockedOperations: Partial<Record<"retry" | "wait" | "skip" | "escalate" | "close_worktree", string>>;
   repairNodeIds: string[];
 }
 /** Invocation-bound authority for one collaboration role. */
@@ -616,11 +616,11 @@ export interface DisplayItem {
   title: string;
   /**
    * Server-owned immutable publication identity. Control clients select by
-   * Agent/path; Git collaboration binds the accepted selection to these
-   * fields before it is journalled and exposed to readers.
+   * Agent/path. Git publications bind a commit, workspace publications a content digest.
    */
   artifactId?: string;
   commitSha?: string;
+  sha256?: string;
 }
 
 export interface DisplaySelection {
@@ -655,6 +655,8 @@ export interface CollaborationProjectUserInputRequest {
 
 export interface CollaborationUserInterventionResponseRequest {
   message: string;
+  /** When supplied, only the matching pending intervention may consume this reply. */
+  expectedInterventionId?: string;
 }
 
 export interface CollaborationRuntimeUserInteractionLifecycle {
@@ -1093,7 +1095,7 @@ export interface ProjectRuntimeProjection {
   status: ProjectStatus;
   phase: string;
   waiting?: {
-    kind: "recovery" | "management" | "workflow-adjustment" | "configuration" | "authorization" | "user-input" | "backoff" | "service";
+    kind: "recovery" | "management" | "workflow-adjustment" | "configuration" | "authorization" | "user-input" | "backoff" | "service" | "balance" | "rate-limit" | "model-error";
     failedAt?: string;
     errorCode?: string;
     reason: string;
@@ -1113,6 +1115,8 @@ export interface ProjectRuntimeProjection {
   coordinatorEpoch?: number;
   leaseState?: "current" | "recovering";
   executionCount: number;
+  /** Execution has started in the durable scheduler, including between control-plane polls. */
+  workflowStarted?: boolean;
   primaryActivity?: import("./collaboration-state/contracts.js").RuntimeActivity;
   activities: import("./collaboration-state/contracts.js").RuntimeActivity[];
 }
@@ -1264,6 +1268,10 @@ export interface ProjectState {
     startedAt: string;
     phase: string;
     reason: string;
+    /** Count actual faults separately from scheduler wake-ups and user waits. */
+    failure?: import("./workflow-recovery.js").WorkflowFailureBudget;
+    /** Independent operations under the active scoped root. */
+    scopedFailures?: Record<string, import("./workflow-recovery.js").WorkflowFailureBudget>;
   };
   lastError?: string;
   /** Incremented whenever a completed project is reopened by new user input. */
@@ -1480,7 +1488,8 @@ export interface AgentProgress {
 export interface OverallProgress {
   percent: number;
   label: string;
-  /** Furthest reached position estimated from shortest workflow distances. */
+  /** Read-only milestones for the current workflow revision, when durable node history is available. */
+  milestones?: { completed: number; total: number; executions: number; phase?: string };
   estimated: true;
   /** Number of successful calls, including repetitions. */
   successfulCalls: number;
@@ -1496,6 +1505,8 @@ export interface ArchivedWorkflowAgentSessions {
 }
 
 export interface ProjectView extends ProjectState {
+  answerQueued?: boolean;
+  interruptionReason?: import("./internal/shared/project-balance.js").ModelInterruptionCode;
   queuePosition?: number;
   queueDepth: number;
   agentProgress: Record<AgentName, AgentProgress>;
@@ -1665,6 +1676,8 @@ export interface TimelineEvent {
  */
 export interface ArtifactFileVariant {
   id: string;
+  /** Digest recorded by the producer when this file was formally published. */
+  sha256?: string;
   path: string;
   mediaType: string;
   producer: AgentName;
@@ -1901,6 +1914,8 @@ export interface AgentRunRequest {
   onPendingMainAssistance?: (inputId: string, session?: SessionRef) => Promise<string>;
   onWorkflowGateRequest?: (request: unknown, callId: string) => Promise<unknown>;
   /** Server-only state service; no caller-selected identity or project. */
+  /** Runtime ownership check, never exposed as Agent-controlled parameters. */
+  searchClaimStopped?: (claim: import("./internal/shared/search-tree.js").SearchTreeClaim) => Promise<boolean>;
   onProjectStateRequest?: (request: import("./project-state.js").ProjectStateRequest) => Promise<unknown> | unknown;
   /** Server-only supplements to the next already-authorized native input. */
   onPendingControlResults?: (inputId: string, session: SessionRef) => Promise<string> | string;
@@ -1962,7 +1977,7 @@ export type ControlAction =
       mainline?: number; sourceOperationId?: OperationId; offset?: number; maxBytes?: number; expectedVersion?: string }
   | { tool: "git_revert"; mode: "status" | "continue" | "abort"; operationId: OperationId; expectedHead?: string }
   | { tool: "coordinate_group_task"; groupRunId: GroupRunId; coordinatorEpoch: number;
-      arrivalRequestId: string; operation: "retry" | "escalate" | "skip" | "close_worktree"; rationale: string;
+      arrivalRequestId: string; operation: "retry" | "wait" | "escalate" | "skip" | "close_worktree"; rationale: string;
       repairNodeId?: string;
       /** Separate explicit permission for an identified original owner. An
        * ordinary retry never grants completed/bound-report file writes. */
@@ -2053,6 +2068,8 @@ export interface ControlMcpRequest {
   allowWorkflowReconfiguration?: boolean;
   canComplete: boolean;
   allowFinishRoute?: boolean;
+  /** Git Main management turns have no member execution for publishing a merged file. */
+  allowArtifactPublication?: boolean;
   /** Exposes the invocation-bound Git/GitHub tools to a business Agent. */
   allowAgentGitActions?: boolean;
   terminalPushObservation?: TerminalPushObservationScope;

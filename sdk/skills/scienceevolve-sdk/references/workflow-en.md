@@ -11,7 +11,7 @@ agents is keyed by Agent name. orchestration.agents is an array of `{ "name", "t
 | Agent field | Usage |
 | --- | --- |
 | model | Actual available ID; profile defaults do not override it. |
-| harness | codex / pi / dsh. |
+| harness | codex / pi / dsh / agy. Antigravity (agy) requires a gateway binding. |
 | proxy | Deprecated compatibility field removed by main normalization; omit in new files. Configure networking in the host. |
 | gatewayReasoningOption | Model-specific option ID such as high/xhigh, requiring a mapped and tested gateway combination; unused for native OAuth. |
 | instructions | Role responsibilities and executable handoff rules. |

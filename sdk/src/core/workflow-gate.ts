@@ -68,7 +68,7 @@ function nativeCommand(input: unknown): unknown {
   if (Array.isArray(input) && input.length === 3 && ["bash", "/bin/bash", "sh", "/bin/sh"].includes(String(input[0])) && ["-c", "-lc"].includes(String(input[1]))) return input[2];
   if (input && typeof input === "object" && !Array.isArray(input)) {
     const value = input as Record<string, unknown>;
-    return nativeCommand(value.command ?? value.cmd);
+    return nativeCommand(value.command ?? value.cmd ?? value.CommandLine ?? value.commandLine);
   }
   return input;
 }
@@ -154,6 +154,9 @@ export class WorkflowGateSession {
       const id = gateRunId(this.origin, gate.id);
       let run = await this.journal.read(id);
       if (request.operation === "prepare") {
+        // Binding the checker starts the Agent Gate before its first tool call.
+        if (run?.status === "running" && run.gate.verifier.kind === "agent" &&
+          run.executorAgentId === this.current.agentId && run.checkerInvocationId === this.current.invocationId) return run;
         if (run?.status === "running") throw new Error(`Gate ${gate.id} execution outcome is unknown; inspect its retained call, do not rerun it`);
         if (!run || run.status === "prepared") {
           if (gate.verifier.kind === "code" && (this.current.agentId !== this.origin.agentId || run && !this.ownsCodeCheck(run)))
@@ -265,6 +268,20 @@ export class WorkflowGateSession {
   }
 }
 
+/** Keep the configured Agent in charge of choosing, even for a single matching rule. */
+export function gateDecisionRequirement(run: GateRun): string {
+  const id = run.gate.id;
+  if (run.status !== "result" || run.id !== gateRunId(run.origin, id) || run.result === undefined ||
+    !run.evidence?.callId || !run.evidence.invocationId || !run.evidence.eventId ||
+    (run.gate.verifier.kind === "agent" && run.evidence.invocationId !== run.checkerInvocationId) ||
+    run.inputHash !== digest(run.origin.input) || run.configurationHash !== digest({ gate: run.gate, targets: run.targets }))
+    throw new WorkflowGateRepairError(`Gate ${id} lost its original result binding or evidence`);
+  const eligible = gateMatchingTargets(run.gate, run.targets, run.result).join(", ");
+  // Scoped supervision persists at most 256 characters per missing action.
+  const hint = eligible.length <= 64 ? ` (${eligible})` : " from the recorded rules";
+  return `Use workflow_gate "read" for gateId "${id}", then "choose" one eligible target${hint}. Do not rerun or report the check again.`;
+}
+
 export function requireGateChoice(run: GateRun | undefined, origin: Pick<GateOrigin, "projectId" | "sourceRunId" | "scopeId">, gateId: string): GateRun & { selectedTarget: string } {
   if (!run || run.id !== gateRunId(origin, gateId) || !["selected", "delivered"].includes(run.status) || !run.selectedTarget || !run.evidence)
     throw new Error(`Gate ${gateId} has no confirmed result and selected path for this execution${run?.error ? `: ${run.error}` : ""}`);
@@ -272,8 +289,48 @@ export function requireGateChoice(run: GateRun | undefined, origin: Pick<GateOri
     !gateMatchingTargets(run.gate, run.targets, run.result).includes(run.selectedTarget)) throw new Error("Gate execution binding is inconsistent");
   return run as GateRun & { selectedTarget: string };
 }
+export const GATE_INPUT_SOURCE = "workflow-gate-inputs";
+const INLINE_GATE_RESULT_BYTES = 8192;
+
+function verifierFeedback(run: GateRun): string {
+  // Some checkers echo the original input, including the inbox. Only
+  // substitute an exact copy in the display, never in the recorded result.
+  const input = run.origin.input;
+  let echoed = false;
+  const result = JSON.stringify(run.result, (_key, value) => {
+    if (value && typeof value === "object" && isDeepStrictEqual(value, input)) {
+      echoed = true;
+      return { gateInputRef: run.id };
+    }
+    return value;
+  });
+  if (!result || Buffer.byteLength(result) <= INLINE_GATE_RESULT_BYTES)
+    return `Verifier result${echoed ? " (echoed input referenced)" : ""}: ${result}`;
+
+  // Keep complete fields only. A clipped string can reverse a correction.
+  const fields: Record<string, unknown> = {};
+  if (run.result && typeof run.result === "object" && !Array.isArray(run.result)) {
+    const record = JSON.parse(result);
+    for (const key of ["status", "verdict", "reason", "instructions", "feedback", "evidence"]) {
+      if (Object.hasOwn(record, key) && Buffer.byteLength(JSON.stringify({ ...fields, [key]: record[key] })) <= INLINE_GATE_RESULT_BYTES)
+        fields[key] = record[key];
+    }
+  }
+  return `Verifier result exceeds the inline budget. Read the complete result before acting.${
+    Object.keys(fields).length ? ` Selected fields: ${JSON.stringify(fields)}` : ""}`;
+}
+
+/** A successor's inbox becomes the next Gate's frozen input. Never inline
+ * that input again. The journal retains the exact input, result and proof. */
 export function gateFeedback(run: GateRun): string {
-  return `Gate ${run.gate.name} (${run.id})\nOriginal input: ${JSON.stringify(run.origin.input)}\nVerifier result: ${JSON.stringify(run.result)}\nEvidence: ${JSON.stringify(run.evidence)}\nSelected path: ${run.selectedTarget}`;
+  const source = run.selectedTarget ? GATE_INPUT_SOURCE : "workflow-gates";
+  return [
+    `Gate ${run.gate.name} (${run.id})`,
+    `Selected path: ${run.selectedTarget ?? "awaiting decision"}`,
+    verifierFeedback(run),
+    `Evidence: ${JSON.stringify(run.evidence)}`,
+    `Read the original task, full result and evidence on demand from context source "${source}" by Gate run ID.`
+  ].join("\n");
 }
 
 /** A repair of the original code check can return its result to a separate decision Agent. */

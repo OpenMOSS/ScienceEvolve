@@ -76,21 +76,21 @@ describe("durable Workflow adjustment native notifications", () => {
       f.submit(requestId, "准确保留提案全部原始内容。".repeat(1_200) + index);
       f.database.withdrawWorkflowAdjustment({ projectId: "p", requestId, operationId: `withdraw-${index}`, note: `Original user constraint ${index}` });
     }
-    const text = f.notices.prepare("one-lawful-backlog-input");
+    const text = await f.notices.prepare("one-lawful-backlog-input");
     const payload = JSON.parse(text.slice(text.indexOf("\n") + 1));
     expect(payload.total).toBe(count); expect(payload.records).toHaveLength(count);
     for (let i = 0; i < count; i++) expect(payload.records.some(record => record.requestId === `large-backlog-${i}`)).toBe(true);
     expect(text).not.toContain("准确保留提案全部原始内容");
     const originals = f.database.workflowAdjustments("p");
-    const facts = f.notices.details("one-lawful-backlog-input")[0].records as any[];
+    const facts = (await f.notices.details("one-lawful-backlog-input"))[0].records as any[];
     expect(facts).toHaveLength(count);
     for (const fact of facts) {
       const original = originals.find(item => item.requestId === fact.record.requestId)!;
       expect(fact.record.proposal).toEqual(original.proposal); expect(fact.record.changes).toEqual(original.changes);
       expect(fact.transition).toEqual(original.history.at(-1)); expect(fact.record.source).toEqual(original.source);
     }
-    f.observe(text.slice(0, -1)); expect(f.received()).toEqual([]);
-    f.observe(text); f.observe(text); expect(f.received()).toHaveLength(count);
+    await f.observe(text.slice(0, -1)); expect(f.received()).toEqual([]);
+    await f.observe(text); await f.observe(text); expect(f.received()).toHaveLength(count);
     expect(f.database.workflowAdjustments("p")).toEqual(originals);
   }, 60_000);
 
@@ -103,12 +103,12 @@ describe("durable Workflow adjustment native notifications", () => {
       const open = vi.fn(), coordinator = new CollaborationRuntimeCoordinator({ storage: new ProjectStorage(f.root, new EventHub()),
         residentLauncher: { open } });
       const db = vi.spyOn(coordinator, "database").mockReturnValue(f.database);
-      const request = { project: state, agent: "main", invocationId: "decorated-main-input",
+      const request = { project: state, agent: "main", kind: "main", invocationId: "decorated-main-input",
         executionContext: role === "scoped-leader" ? { role: "leader", nodeRunId: "original-node", groupRunId: "original-group", coordinatorEpoch: 2 }
           : { role: "leader", nodeRunId: "original-node", routeScopeId: role, coordinatorEpoch: 2 } } as unknown as AgentRunRequest;
-      const internal = coordinator as unknown as { attachRuntimeCallbacks(state: ProjectState, request: AgentRunRequest): void };
+      const internal = coordinator as unknown as { attachRuntimeCallbacks(state: ProjectState, request: AgentRunRequest): Promise<void> };
       try {
-        internal.attachRuntimeCallbacks(state, request);
+        await internal.attachRuntimeCallbacks(state, request);
         let published: unknown;
         const text = await request.onPendingWorkflowAdjustments!("actual-decorated-input", f.context.session, async sources => {
           published = sources; return "fixture-context-index";
@@ -129,13 +129,13 @@ describe("durable Workflow adjustment native notifications", () => {
     const accepted = f.database.eventsAfter("p", 0, 1000).find(event => event.type === "main.route_action.accepted");
     const draft = join(f.root, "workflow.json"); await writeFile(draft, "Main's unsubmitted draft remains exact");
     f.database.withdrawWorkflowAdjustment({ projectId: "p", requestId: id, operationId: "withdraw-original", note: "Keep my explicit future constraint" });
-    const text = f.notices.prepare("next-input");
+    const text = await f.notices.prepare("next-input");
     expect(text).toContain(id); expect(text).toContain('"status":"withdrawn"');
-    const details = JSON.stringify(f.notices.details("next-input"));
+    const details = JSON.stringify(await f.notices.details("next-input"));
     expect(text).not.toContain("Keep my explicit future constraint"); expect(details).toContain("Keep my explicit future constraint");
     expect(details).toContain("Main's exact public rationale"); expect(details).toContain("Original Main-authored instructions");
     expect(details).toContain('"nativeId":"retained-main-session"'); expect(f.received()).toEqual([]);
-    f.observe(text);
+    await f.observe(text);
     expect(f.received()).toMatchObject([{ payload: { requestId: id, status: "withdrawn", inputId: "next-input", nativeEventId: "actual-native-user-message",
       context: f.context, origin: original.source } }]);
     expect(f.database.workflowAdjustments("p")[0].proposal).toEqual(original.proposal);
@@ -144,45 +144,46 @@ describe("durable Workflow adjustment native notifications", () => {
   });
 
   it.each(["invocation", "harness", "event", "kind", "preview", "session"])("does not treat a wrong %s observation as delivery", async invalid => {
-    const f = await fixture(); f.submit(); f.apply(); const text = f.notices.prepare("input");
-    if (invalid === "session") workflowAdjustmentNotifications(f.database, { ...f.context, session: { ...f.context.session, nativeId: "foreign-session" } }).observe({
+    const f = await fixture(); f.submit(); f.apply(); const text = await f.notices.prepare("input");
+    if (invalid === "session") await workflowAdjustmentNotifications(f.database, { ...f.context, session: { ...f.context.session, nativeId: "foreign-session" } }).observe({
       kind: "user.message", eventId: "wrong-session", invocationId: f.context.invocationId, harnessId: "codex", message: text });
-    else f.observe(text, invalid === "invocation" ? { invocationId: "foreign-turn" } : invalid === "harness" ? { harnessId: "pi" }
+    else await f.observe(text, invalid === "invocation" ? { invocationId: "foreign-turn" } : invalid === "harness" ? { harnessId: "pi" }
       : invalid === "event" ? { eventId: "" } : invalid === "kind" ? { kind: "tool.completed" } : { message: text.slice(0, -1) });
     expect(f.received()).toEqual([]);
   });
 
   it("includes a withdrawal accepted after early assignment construction on the next legal weak-route input even with Main editing disabled", async () => {
-    const f = await fixture("codex", false); expect(f.notices.prepare("early-unused-input")).toBe("");
+    const f = await fixture("codex", false); expect(await f.notices.prepare("early-unused-input")).toBe("");
     f.submit(); f.database.withdrawWorkflowAdjustment({ projectId: "p", requestId: "user-one", operationId: "user-withdraw" });
-    const text = f.notices.prepare("actual-weak-input");
+    const text = await f.notices.prepare("actual-weak-input");
     expect(text).toContain('"status":"withdrawn"'); expect(text).not.toContain('"note":');
-    expect(JSON.stringify(f.notices.details("actual-weak-input"))).toContain('"allowMainReconfiguration":false');
+    expect(JSON.stringify(await f.notices.details("actual-weak-input"))).toContain('"allowMainReconfiguration":false');
     expect(f.database.projectState("p").nodeRuns).toEqual([]); expect(f.database.projectState("p").runtimeActivities).toEqual([]);
-    f.observe(text); expect(f.received()).toHaveLength(1);
+    await f.observe(text); expect(f.received()).toHaveLength(1);
   });
 
   it("keeps facts accepted after this input binding for the next legal input and never changes the bound snapshot", async () => {
-    const f = await fixture(); f.submit(); f.apply(); const first = f.notices.prepare("first-input");
+    const f = await fixture(); f.submit(); f.apply(); const first = await f.notices.prepare("first-input");
     f.submit("later-user"); f.database.withdrawWorkflowAdjustment({ projectId: "p", requestId: "later-user", operationId: "later-withdraw", note: "Later fact" });
-    expect(f.notices.prepare("first-input")).toBe(first); expect(first).not.toContain("later-user");
-    f.observe(first); expect(f.received()).toHaveLength(1);
+    expect(await f.notices.prepare("first-input")).toBe(first); expect(first).not.toContain("later-user");
+    await f.observe(first); expect(f.received()).toHaveLength(1);
     const next = { ...f.context, invocationId: "next-legitimate-turn" }, notices = workflowAdjustmentNotifications(f.database, next);
-    const second = notices.prepare("next-input"); expect(second).toContain("later-user"); expect(second).not.toContain('"requestId":"user-one"');
-    notices.observe({ kind: "user.message", eventId: "next-native-input", harnessId: "codex", invocationId: next.invocationId, message: second });
+    const second = await notices.prepare("next-input"); expect(second).toContain("later-user"); expect(second).not.toContain('"requestId":"user-one"');
+    await notices.observe({ kind: "user.message", eventId: "next-native-input", harnessId: "codex", invocationId: next.invocationId, message: second });
     expect(f.received()).toHaveLength(2);
   });
 
   it.each([false, true])("preserves unconfirmed facts or deduplicates received facts across a new writer and the retained Session (received=%s)", async received => {
-    const f = await fixture(); f.submit(); f.apply(); const text = f.notices.prepare("old-input"); if (received) f.observe(text);
+    const f = await fixture(); f.submit(); f.apply(); const text = await f.notices.prepare("old-input"); if (received) await f.observe(text);
+    f.database.close(); // Release the lifecycle lock before a new owner opens the same database.
     f.clock.now += 2_000;
     const recovered = CollaborationStateDatabase.open({ ...f.options, instanceId: "writer-two" }); stores.push(recovered);
     const context = { ...f.context, invocationId: "recovered-original-task", session: { ...f.context.session, resumedAt: new Date(f.clock.now).toISOString() } };
-    const notices = workflowAdjustmentNotifications(recovered, context), next = notices.prepare("recovered-input");
+    const notices = workflowAdjustmentNotifications(recovered, context), next = await notices.prepare("recovered-input");
     if (received) expect(next).toBe("");
     else {
       expect(next).toContain('"requestId":"user-one"');
-      notices.observe({ kind: "user.message", eventId: "recovered-native-input", harnessId: "codex", invocationId: context.invocationId, message: next });
+      await notices.observe({ kind: "user.message", eventId: "recovered-native-input", harnessId: "codex", invocationId: context.invocationId, message: next });
       expect(recovered.eventsAfter("p", 0, 1000).filter(event => event.type === "workflow.adjustment.notification.received")).toHaveLength(1);
     }
     expect(recovered.workflowAdjustments("p")[0].status).toBe("applied"); expect(recovered.projectState("p").nodeRuns).toEqual([]);
@@ -191,29 +192,29 @@ describe("durable Workflow adjustment native notifications", () => {
   it("notifies the affected Agent of the actual version and exposes a complete large proposal on demand", async () => {
     const f = await fixture(); f.submit("large-proposal", "Exact content ".repeat(1_200)); f.apply("large-proposal");
     const context = { ...f.context, agentId: "idea" }, notices = workflowAdjustmentNotifications(f.database, context);
-    const text = notices.prepare("affected-worker-input"); expect(text.length).toBeLessThan(4_000);
-    const details = notices.details("affected-worker-input")[0].records as any[];
+    const text = await notices.prepare("affected-worker-input"); expect(text.length).toBeLessThan(4_000);
+    const details = (await notices.details("affected-worker-input"))[0].records as any[];
     expect(JSON.stringify(details).length).toBeGreaterThan(40_000);
     expect(text).toContain('"status":"applied"');
     expect(details[0].transition.appliedVersion.revision).toBe(2);
-    notices.observe({ kind: "user.message", eventId: "bounded-preview", harnessId: "codex", invocationId: context.invocationId, message: text.slice(0, -1) });
+    await notices.observe({ kind: "user.message", eventId: "bounded-preview", harnessId: "codex", invocationId: context.invocationId, message: text.slice(0, -1) });
     expect(f.received()).toEqual([]);
-    notices.observe({ kind: "user.message", eventId: "full-native-input", harnessId: "codex", invocationId: context.invocationId, message: text });
+    await notices.observe({ kind: "user.message", eventId: "full-native-input", harnessId: "codex", invocationId: context.invocationId, message: text });
     expect(f.received()).toHaveLength(1);
     const unrelated = workflowAdjustmentNotifications(f.database, { ...f.context, agentId: "review", invocationId: "unrelated-worker" });
-    expect(unrelated.prepare("unrelated-input")).toBe("");
+    expect(await unrelated.prepare("unrelated-input")).toBe("");
   });
 
   it("rolls every receipt back together if persistence fails, retaining the original prepared facts for retry", async () => {
     const f = await fixture(); f.submit(); f.apply(); f.submit("second");
     f.database.withdrawWorkflowAdjustment({ projectId: "p", requestId: "second", operationId: "withdraw-second" });
-    const text = f.notices.prepare("both-facts"), before = f.database.eventsAfter("p", 0, 1000);
+    const text = await f.notices.prepare("both-facts"), before = f.database.eventsAfter("p", 0, 1000);
     const raw = new DatabaseSync(f.options.databasePath);
     try {
       raw.exec("CREATE TRIGGER reject_notification_receipt BEFORE INSERT ON project_events WHEN NEW.event_type = 'workflow.adjustment.notification.received' AND json_extract(NEW.payload_json, '$.requestId') = 'second' BEGIN SELECT RAISE(ABORT, 'receipt fixture rejected'); END");
-      expect(() => f.observe(text)).toThrow(/receipt fixture rejected/); expect(f.received()).toEqual([]);
+      await expect(f.observe(text)).rejects.toThrow(/receipt fixture rejected/); expect(f.received()).toEqual([]);
       expect(f.database.eventsAfter("p", 0, 1000)).toEqual(before);
-      raw.exec("DROP TRIGGER reject_notification_receipt"); f.observe(text); f.observe(text); expect(f.received()).toHaveLength(2);
+      raw.exec("DROP TRIGGER reject_notification_receipt"); await f.observe(text); await f.observe(text); expect(f.received()).toHaveLength(2);
     } finally { raw.close(); }
   });
 });

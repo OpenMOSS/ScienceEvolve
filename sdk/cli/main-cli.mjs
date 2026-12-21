@@ -1,6 +1,9 @@
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
+const importHarnesses = ["codex", "pi", "dsh"];
+const harnesses = [...importHarnesses, "agy"];
+
 export const mainHelp = `ScienceEvolve CLI — default main engine
 
 Usage: scievolve <command> [--engine main] --data-dir <absolute-dedicated-directory>
@@ -12,8 +15,8 @@ Usage: scievolve <command> [--engine main] --data-dir <absolute-dedicated-direct
   gateway list
   gateway add --name N --url U --protocol P --models M1,M2 --default-model M1 --key-env ENV
               [--context-windows-file FILE] [--reasoning-file FILE]
-  gateway import --harness H --model M --source env|profile [--profile-path ABS_PATH] [--name N]
-  gateway test ID --model M --harness codex|pi|dsh|all [--reasoning-option ID]
+  gateway import --harness ${importHarnesses.join("|")} --model M --source env|profile [--profile-path ABS_PATH] [--name N]
+  gateway test ID --model M --harness ${harnesses.join("|")}|all [--reasoning-option ID]
   start WORKFLOW_JSON REQUIREMENT_TXT     Alias of run start
   run start WORKFLOW_JSON REQUIREMENT_TXT [--title T] [--preset-id ID]
             (--gateway ID | --gateway-bindings FILE | --native-codex-profile ID) [--model M --harness H]
@@ -27,7 +30,7 @@ Usage: scievolve <command> [--engine main] --data-dir <absolute-dedicated-direct
   run export ID --output <absolute-new-directory>
   run sync-workspace ID
   run input ID TEXT_FILE [--mode wait|interrupt] [--request-id ID]
-  run respond ID TEXT_FILE
+  run respond ID TEXT_FILE [--expected-intervention-id ID]
   btw ID [QUESTION] --model-url LOCAL_CHAT_COMPLETIONS_URL --model MODEL
          [--session ID] [--request-id ID]     Independent experimental chat; stdin accepts one question per line.
 
@@ -55,6 +58,9 @@ profile alias via --native-codex-profile; Codex owns auth.json and token renewal
 gateway import reads API-key env/profile configuration once into the main gateway
 library, without changing native profiles or running a probe. OAuth-only profiles
 and credential shell helpers are rejected; no silent env/profile fallback occurs.
+Antigravity (agy) requires a local agy executable and an explicit Gateway binding.
+Gemini is the adapter's inbound protocol. Use responses, chat-completions or
+anthropic-messages for the upstream gateway.
 --source-workspace seeds a Git-enabled run from a read-only snapshot, not in-place execution.
 Git sources default to tracked working-tree files (including selected dirty contents).
 Non-Git sources require --source-files; credentials, management paths, dependencies,
@@ -81,9 +87,9 @@ already owned by another process. Different engines/revisions refuse shared data
 Git-enabled runs can CREATE/PUSH real GitHub repositories and PRs; model runs/probes
 may incur charges. Review workflow Git repository settings before starting.
 
-Git-on cancel / Ctrl+C / SIGTERM uses main's resumable Stop (paused after confirmed
-native Stop), NOT terminal cancellation. Git-off cancel is terminal; signals request
-a safe-point pause. Explicit pause waits for the current turn's safe point.
+run cancel requests a resumable Stop for Git-on and Git-off workflows. Once the
+native Stop is confirmed, the run is paused. Ctrl+C / SIGTERM requests Stop for
+Git-on and a safe-point pause for Git-off. Explicit pause waits for a safe point.
 Repeated signals do not force-kill. Resume instructions are printed only after close
 confirms Stop and releases the data lock. The pinned core includes declared shared
 fixes for Git authorization checkpoints and source MCP; see docs/main-runtime-migration-zh.md.`;
@@ -101,7 +107,6 @@ export async function runMainCli(positionals, options, services = {}) {
   let exitCode = 0;
   const line = (value) => stdout.write(`${JSON.stringify(value)}\n`);
   const guidance = (value) => stderr.write(`${value}\n`);
-  const harnesses = ["codex", "pi", "dsh"];
   function only(names, count, args) {
     const allowed = new Set(["engine", "data-dir", "runtime-config", ...names]);
     for (const name of options.keys()) if (!allowed.has(name)) throw new Error(`Unknown main-engine option --${name}`);
@@ -156,6 +161,12 @@ export async function runMainCli(positionals, options, services = {}) {
       finally { signals.off("SIGINT", interrupt); signals.off("SIGTERM", interrupt); }
     }
     if (result?.resumeRunId) resumeGuidance(result.resumeRunId, dataDir);
+    if (result?.interventionId) {
+      const args = ["scievolve", "run", "respond", result.runId, "ANSWER.txt", "--data-dir", dataDir,
+        "--expected-intervention-id", result.interventionId];
+      if (options.has("runtime-config")) args.push("--runtime-config", path.resolve(required("runtime-config")));
+      guidance(`Main 正在等待回复。请把答复写入 ANSWER.txt，然后运行\n${args.map(shellArgument).join(" ")}`);
+    }
   }
   async function foreground(run, afterSeq, lifecycle) {
     let requested = false;
@@ -185,6 +196,9 @@ export async function runMainCli(positionals, options, services = {}) {
       line({ type: "run.result", engine: "main", runId: run.id, result });
       exitCode = result.status === "completed" ? 0 : requested && result.status === "paused" ? 130 : 2;
       if (result.status === "paused") return { resumeRunId: run.id };
+      if (result.status === "retrying" && result.phase === "user-intervention-required" && result.userIntervention?.status === "pending") {
+        return { runId: run.id, interventionId: result.userIntervention.id };
+      }
     } finally {
       unregister();
     }
@@ -232,7 +246,10 @@ export async function runMainCli(positionals, options, services = {}) {
       }
     } else if (action === "import") {
       only(["harness", "model", "source", "profile-path", "name"], 0, args);
-      const selected = harness(required("harness")), model = required("model"), source = required("source");
+      const selected = required("harness"), model = required("model"), source = required("source");
+      if (!importHarnesses.includes(selected)) {
+        throw new Error(`--harness must be one of: ${importHarnesses.join(", ")}. For agy use gateway add and --gateway.`);
+      }
       if (!["env", "profile"].includes(source)) throw new Error("--source must be env or profile");
       if (options.has("profile-path") && (source !== "profile" || !path.isAbsolute(required("profile-path")))) {
         throw new Error("--profile-path requires --source profile and an absolute path");
@@ -371,7 +388,7 @@ export async function runMainCli(positionals, options, services = {}) {
           await (action === "cancel" ? run.cancel() : run.pause());
           const result = await run.wait();
           line({ type: "run.result", engine: "main", runId: run.id, result });
-          const resumableStop = result.git?.enabled && result.status === "paused" && result.phase === "collaboration:user-cancelled";
+          const resumableStop = result.status === "paused" && result.phase === "collaboration:user-cancelled";
           if (!(action === "pause" ? result.status === "paused" : result.status === "cancelled" || resumableStop)) exitCode = 2;
           if (result.status === "paused") return { resumeRunId: run.id };
         } else {
@@ -381,7 +398,8 @@ export async function runMainCli(positionals, options, services = {}) {
         }
       });
     } else if (action === "input" || action === "respond") {
-      only(action === "input" ? ["mode", "request-id"] : [], 2, args);
+      only(action === "input" ? ["mode", "request-id"] : ["expected-intervention-id"], 2, args);
+      const expectedInterventionId = options.has("expected-intervention-id") ? required("expected-intervention-id") : undefined;
       const mode = options.get("mode") ?? "wait";
       if (!["wait", "interrupt"].includes(mode)) throw new Error("--mode must be wait or interrupt");
       const message = await readFile(path.resolve(args[1]), "utf8");
@@ -389,7 +407,8 @@ export async function runMainCli(positionals, options, services = {}) {
       await withSdk(async (sdk, lifecycle) => {
         const run = await sdk.getRun(args[0]);
         const before = await run.snapshot();
-        if (action === "respond") await run.respond(message);
+        if (expectedInterventionId) await run.respond(message, { expectedInterventionId });
+        else if (action === "respond") await run.respond(message);
         else await run.addInput(message, { mode, requestId: options.get("request-id") });
         line({ type: action === "respond" ? "run.responded" : "run.input.queued", engine: "main", runId: run.id });
         return foreground(run, before.eventSeq, lifecycle);

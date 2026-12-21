@@ -426,6 +426,10 @@ async function fakeCodexExplainerExecutable(root: string): Promise<{
 import fs from "node:fs";
 ${codexAppServerFixture}
 const args = process.argv.slice(2);
+if (args[0] === "debug" && args[1] === "models") {
+  console.log(JSON.stringify({ models: [{ slug: "fixture", use_responses_lite: false }] }));
+  process.exit(0);
+}
 const prompt = await openCodexTurn("thread_codex_explainer");
 fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ args, prompt }));
 await completeCodexTurn([{ id: "answer", type: "agentMessage", text: "The evidence is from the worker inbox." }]);

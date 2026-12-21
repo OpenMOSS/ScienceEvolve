@@ -32,6 +32,19 @@ describe("explicit main API-key env/profile import, without network or native wr
     expect(await sdk.gateways.list()).toEqual([]);
     expect(fetch).not.toHaveBeenCalled();
   });
+  it("keeps Antigravity on explicit bindings and rejects Gemini as an upstream protocol", async () => {
+    const { sdk, fetch } = await fixture();
+    const url = "https://93.184.216.34/v1";
+    await expect(sdk.gateways.importHarness({ harness: "agy", source: "profile", model: "fixture" } as never))
+      .rejects.toThrow(/harness/);
+    await expect(sdk.gateways.importHarness({ harness: "codex", source: "env", model: "fixture",
+      environment: { SDK_CODEX_API_KEY: "fixture-key", SDK_CODEX_BASE_URL: url, SDK_CODEX_PROTOCOL: "gemini" }
+    })).rejects.toThrow(/gateway protocol/);
+    await expect(sdk.gateways.add({ name: "invalid", protocol: "gemini", url, apiKey: "fixture-key",
+      models: ["fixture"], defaultModel: "fixture" } as never)).rejects.toThrow(/协议|protocol/);
+    expect(await sdk.gateways.list()).toEqual([]);
+    expect(fetch).not.toHaveBeenCalled();
+  });
   it.each(cases)("imports $harness env keys and context without probing", async ({ harness, prefix, protocol }) => {
     const { sdk, fetch } = await fixture();
     const key = "opaque+/=imported-key";

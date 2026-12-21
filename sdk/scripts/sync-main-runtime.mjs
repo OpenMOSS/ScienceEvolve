@@ -118,19 +118,10 @@ const portableRegressionFixes = {
     }]
   },
   "orchestration-control-mcp.test.ts": {
-    description: "SDK MCP entrypoint, Windows test pipe and explicit file-symlink privilege skip",
+    description: "SDK MCP entrypoint (portable socket and link handling are shared upstream)",
     replacements: [{
       before: '  "../src/orchestration-control-mcp.ts"',
       after: '  "../../src/core/orchestration-control-mcp.ts"'
-    }, {
-      before: '    const bridgePath = path.join(root, "control.sock");',
-      after: '    const bridgePath = process.platform === "win32" ? ["", "", ".", "pipe", path.basename(root)].join(String.fromCharCode(92)) : path.join(root, "control.sock");'
-    }, {
-      before: 'it.each(["outside", "symlink", "hardlink"] as const)("rejects a %s proposal before staging on a repair invocation", async mode => {',
-      after: 'it.for(["outside", "symlink", "hardlink"] as const)("rejects a %s proposal before staging on a repair invocation", async (mode, testContext) => {'
-    }, {
-      before: '    if (mode === "symlink") await fs.symlink(source, proposal);',
-      after: '    if (mode === "symlink") {\n      try { await fs.symlink(source, proposal); } catch (error) {\n        if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") { testContext.skip(); return; }\n        throw error;\n      }\n    }'
     }]
   },
   "resident-initialization-quiet.test.ts": {

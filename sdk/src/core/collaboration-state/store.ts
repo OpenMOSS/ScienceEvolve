@@ -1,8 +1,10 @@
 import { projectScheduler } from "../internal/shared/project-runtime-status.js";
+import { gateReviewId, gateReviewReason, scopedGateHistory, GATE_WAIT_MS } from "../gate-review.js";
 import { assistanceDeliveryText, assistanceReceiptChange, sameAssistanceTask, assistancePrompt, assistanceUpdate, assertAssistanceImmutable,
   conversationId, conversationPrompt, conversationView, conversationWorkflowRequestId, isUserConversation, nativeMainMessageText, type MainConversationRecord, type MainInboxRecord,
   type MainAssistanceRecord, type MainAssistanceOrigin } from "../main-assistance.js";
 import { assertAgentGateConfigurationUnchanged, requireGateChoice, gateFeedback, gateRunId, prepareGateRun, codeGateRepairTaskId, codeGateRepairRequirement, WorkflowGateRepairError, type GateRun, type GateShellOutput } from "../workflow-gate.js";
+import { reviewedGateFeedback } from "../standalone-gate-review.js";
 import { failureAttemptHistory, failureAttemptKey, summarizeFailureAttempts } from "../internal/shared/failure-attempt-history.js";
 import { createHash, randomUUID } from "node:crypto";
 import { MAX_TASK_REPAIR_WAKEUPS } from "../task-supervision.js";
@@ -207,7 +209,7 @@ import { projectStateCanWrite, projectStateDigest, projectStateError, projectSta
 import {
   containsCredentialMaterial,
   isSensitiveCredentialKey,
-  redactTrace
+  redactTrace, redactConversationText
 } from "../utils.js";
 import {
   assertResidentRecoveryProof,
@@ -219,6 +221,18 @@ import {
 // scattering unsafe casts through every prepared-statement call.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Row = Record<string, any>;
+
+/** A selected destination rejected its source before any graph writes.
+ * Storage, ownership and cancellation errors must propagate unchanged. */
+class ScopedArrivalInputError extends Error {}
+
+interface SkippedContinuationRejection {
+  targetNodeId: string;
+  invocationId: string;
+  reason: string;
+  attempt: number;
+  exhausted: boolean;
+}
 
 interface ScopedCompletionParent {
   group: Row;
@@ -1765,7 +1779,11 @@ export class CollaborationStateDatabase {
         workflowRevision,
         ts: timestamp,
         type: "collaboration.project.created",
-        payload: { workerCapacity, managementCapacity }
+        payload: { workerCapacity, managementCapacity, ...(input.formalState ? {
+          requirement: redactConversationText(input.formalState.checkpoint.requirement),
+          entryAgentId: input.formalState.checkpoint.orchestration.agents.find(agent =>
+            agent.name === input.formalState!.checkpoint.orchestration.input.target)?.name ?? null
+        } : {}) }
       });
       this.database.prepare(`
         UPDATE project_heads SET revision = 1, updated_at = ?
@@ -1844,7 +1862,9 @@ export class CollaborationStateDatabase {
         const definition = graph.gates?.find(entry => entry.id === target.gateId && entry.groupId === group.groupId);
         const predecessor = this.scopedArrivals(groupRunId).find(entry => entry.requestId === sourceRunId);
         const precedingGate = predecessor?.gateRunId ? this.workflowGate(group.projectId, predecessor.gateRunId) : undefined;
-        if (!definition || predecessor && !precedingGate || definition.verifier.kind !== "agent")
+        if (definition && predecessor && !precedingGate)
+          throw new ScopedArrivalInputError(`Gate ${target.gateId} has no original checking input from ${sourceRunId}`);
+        if (!definition || definition.verifier.kind !== "agent")
           throw new Error(`Gate ${target.gateId} has no original checking input from ${sourceRunId}`);
         if (precedingGate) {
           const chosen = requireGateChoice(precedingGate, precedingGate.origin, precedingGate.gate.id);
@@ -1874,6 +1894,11 @@ export class CollaborationStateDatabase {
       requestId, groupRunId, sourceRunId, target.nodeId, target.kind,
       target.kind === "agent" ? target.agentId : gate ? (gate.status === "result" ? gate.decisionAgentId : gate.executorAgentId) : null,
       target.kind === "collaboration" ? target.groupId : null, gate?.id ?? null, timestamp, timestamp);
+    // Input fan-out is recorded by scoped.group.activated in this transaction.
+    if (sourceRunId !== `input:${groupRunId}`) this.insertEvent(head, {
+      projectId: String(head.project_id), eventId: `evt_${randomUUID()}`, ts: timestamp,
+      type: "scoped.arrival.queued", payload: { arrivalRequestId: requestId }
+    });
   }
 
   completeScopedCodeGate(projectId: string, arrivalRequestId: string): void {
@@ -2768,8 +2793,7 @@ export class CollaborationStateDatabase {
         throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Scoped mechanism repair requires its exact live native owner");
       }
 
-      this.currentScopedGitOwner({ projectId: input.projectId, executionId: execution.id,
-        ownershipEpoch: input.ownershipEpoch, expectedBranch: requiredString(execution.executionBranch, "executionBranch"), operation: "provider.mutate" });
+      this.assertScopedBusinessOwner(execution, "provider.mutate");
       const count = this.scopedAgentMechanismRepairCount(input.projectId, execution.id);
       if (count >= MAX_TASK_REPAIR_WAKEUPS) return { changed: false, value: undefined };
       const attempt = count + 1;
@@ -3890,8 +3914,23 @@ export class CollaborationStateDatabase {
           }
         }
       }
-      if (!grants.length) return { changed: false, value: undefined };
       let changed = false;
+      // Only an explicit Resume with the stop proofs above renews a skipped
+      // source's exhausted decision budget. A timer or a new worker cannot.
+      if (!input.automaticRecovery) for (const groupRunId of scopes) {
+        if (!this.scopedGroupHierarchyActive(input.projectId, groupRunId, head)) continue;
+        for (const arrival of this.scopedArrivals(groupRunId)) {
+          if (arrival.status !== "skipped") continue;
+          const last = this.scopedSkippedContinuationRejection(input.projectId, arrival.requestId);
+          if (!last?.exhausted) continue;
+          changed = this.insertEvent(head, {
+            projectId: input.projectId, eventId: `evt_${randomUUID()}`,
+            requestId: `scoped-skip-resume:${arrival.requestId}:${last.invocationId}`,
+            workflowRevision: head.workflow_revision, ts: this.isoNow(), type: "scoped.skipped.continuation.resumed",
+            payload: { groupRunId, arrivalRequestId: arrival.requestId, invocationId: last.invocationId }
+          }).inserted || changed;
+        }
+      }
       for (const grant of grants) changed = this.insertEvent(head, {
         projectId: input.projectId, eventId: `evt_${randomUUID()}`,
         requestId: `scoped-management-resume:${grant.repairScopeKey}:${grant.managerInvocationId}:${input.automaticRecovery === true ? "automatic" : "user"}`,
@@ -4877,7 +4916,7 @@ export class CollaborationStateDatabase {
     } else if (action.tool === "coordinate_group_task") {
       const candidate = this.scopedRecoveryCandidates(input.projectId, input.groupRunId, input.globalMain, input.invocationId).find((item) => item.arrivalRequestId === action.arrivalRequestId);
       if (action.groupRunId !== input.groupRunId || action.coordinatorEpoch !== input.coordinatorEpoch || !candidate ||
-        !(input.globalMain ? ["retry", "skip"] : ["retry", "escalate", "close_worktree"]).includes(action.operation)) {
+        !(input.globalMain ? ["retry", "wait", "skip"] : ["retry", "wait", "escalate", "close_worktree"]).includes(action.operation)) {
         throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Leader may coordinate direct failures only; skipping remains Main-only");
       }
       if (this.scopedApplicationRecoveryExhausted(input.projectId, input.groupRunId, candidate, input.globalMain === true))
@@ -4888,6 +4927,8 @@ export class CollaborationStateDatabase {
         throw new CollaborationStateError("INVALID_STATE_TRANSITION",
           option.blockedOperations[action.operation] ?? "This operation is unavailable for the exact current retained failure; inspect its allowedOperations and choose an action.",
           { invalidField: "operation", recoveryOptions: [option] });
+      if (candidate.kind === "gate-review" && (!action.rationale.trim() || candidate.pendingOperation))
+        throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Gate review requires a new strategy or explicit blocker and no pending instruction");
       if (action.operation === "close_worktree") this.scopedClosingAuthorization(input, candidate);
       else if (action.closing || candidate.kind === "worktree-closing" && action.operation !== "escalate") {
         throw new CollaborationStateError("INVALID_STATE_TRANSITION", "A closing issue requires separate direct-Leader closing authorization or escalation; ordinary retry grants no file writes");
@@ -6418,7 +6459,21 @@ export class CollaborationStateDatabase {
       .get(projectId, arrivalRequestId) as Row | undefined;
     if (!row) return undefined;
     const envelope = rowToEvent(row).payload.envelope as ControlActionEnvelope;
+    // Never fall back to an earlier choice when the latest receipt failed.
+    if (this.eventByRequestId(projectId, `scoped-skip-rejected:${arrivalRequestId}:${envelope.invocationId}`)) return undefined;
     return envelope.action.tool === "route_to_agent" ? { targetNodeId: envelope.action.target, invocationId: envelope.invocationId } : undefined;
+  }
+
+  scopedSkippedContinuationRejection(projectId: string, arrivalRequestId: string): SkippedContinuationRejection | undefined {
+    if (this.eventByRequestId(projectId, `scoped-skip-continuation:${arrivalRequestId}`)) return undefined;
+    const row = this.database.prepare(`SELECT payload_json FROM project_events
+      WHERE project_id = ? AND event_type = 'scoped.skipped.continuation.rejected'
+        AND json_extract(payload_json, '$.arrivalRequestId') = ? ORDER BY seq DESC LIMIT 1`)
+      .get(projectId, arrivalRequestId) as Row | undefined;
+    if (!row) return undefined;
+    const last = JSON.parse(row.payload_json) as SkippedContinuationRejection;
+    return last.exhausted && this.eventByRequestId(projectId, `scoped-skip-resume:${arrivalRequestId}:${last.invocationId}`)
+      ? { ...last, attempt: 0, exhausted: false } : last;
   }
 
   scopedRootRouteDecision(projectId: string, sourceOuterNodeRunId: string): { targetNodeId: string; invocationId: string; decisionRequestId: string } | undefined {
@@ -6444,7 +6499,13 @@ export class CollaborationStateDatabase {
     return candidates.map(candidate => {
       const option: import("../types.js").ScopedRecoveryOption = { arrivalRequestId: candidate.arrivalRequestId,
         allowedOperations: [], blockedOperations: {}, repairNodeIds: [] };
-      if (candidate.kind === "worktree-closing") {
+      if (candidate.kind === "gate-review") {
+        if (!candidate.pendingOperation) {
+          option.allowedOperations.push("retry", "wait");
+          if (!globalMain) option.allowedOperations.push("escalate");
+        }
+        option.blockedOperations.skip = "Gate review cannot bypass the selected path or lower the standard.";
+      } else if (candidate.kind === "worktree-closing") {
         if (globalMain) option.blockedOperations.close_worktree = "Only the original direct Leader can authorize exact original-owner closing; global Main cannot retry or skip this closing issue.";
         else {
           option.allowedOperations.push("escalate");
@@ -6510,7 +6571,7 @@ export class CollaborationStateDatabase {
       let root = origin;
       while (root.parentGroupRunId) root = this.scopedGroupRun(projectId, root.parentGroupRunId)!;
       let manager: string | undefined = failure.groupRunId;
-      let pendingOperation: "retry" | "skip" | "close_worktree" | undefined;
+      let pendingOperation: ScopedRecoveryCandidate["pendingOperation"];
       let mainStateRequest: ScopedRecoveryCandidate["mainStateRequest"];
       for (const [index, decision] of decisions.entries()) {
         const payload = decision.payload;
@@ -6559,14 +6620,14 @@ export class CollaborationStateDatabase {
         }
         const action = (payload.envelope as ControlActionEnvelope | undefined)?.action;
         if (payload.globalMain === true) {
-          if (!manager && payload.groupRunId === root.id && action?.tool === "coordinate_group_task" && ["retry", "skip"].includes(action.operation)) pendingOperation = action.operation as "retry" | "skip";
+          if (!manager && payload.groupRunId === root.id && action?.tool === "coordinate_group_task" && ["retry", "wait", "skip"].includes(action.operation)) pendingOperation = action.operation as "retry" | "wait" | "skip";
           continue;
         }
         if (payload.groupRunId !== manager) continue;
         if (decision.type === "scoped.management.escalated" || action?.tool === "coordinate_group_task" && action.operation === "escalate") {
           manager = manager ? this.scopedGroupRun(projectId, manager)?.parentGroupRunId : undefined;
           pendingOperation = undefined;
-        } else if (action?.tool === "coordinate_group_task" && ["retry", "close_worktree"].includes(action.operation)) pendingOperation = action.operation as "retry" | "close_worktree";
+        } else if (action?.tool === "coordinate_group_task" && action.operation !== "escalate") pendingOperation = action.operation;
       }
       if (globalMain ? manager !== undefined || root.id !== managerGroupRunId : manager !== managerGroupRunId) continue;
       let arrivalRequestId = failure.arrivalRequestId;
@@ -6692,7 +6753,7 @@ export class CollaborationStateDatabase {
 
   scopedManageableRecoveryCandidates(projectId: string, groupRunId: string, globalMain = false) {
     return this.scopedRecoveryCandidates(projectId, groupRunId, globalMain)
-      .filter(candidate => !this.scopedApplicationRecoveryExhausted(projectId, groupRunId, candidate, globalMain));
+      .filter(candidate => candidate.pendingOperation !== "wait" && !this.scopedApplicationRecoveryExhausted(projectId, groupRunId, candidate, globalMain));
   }
 
   scopedApplicationRecoveryBlocker(projectId: string, rootGroupRunId: string) {
@@ -6733,7 +6794,7 @@ export class CollaborationStateDatabase {
           application.invocationId !== input.invocationId || application.stateVersion !== input.coordinatorEpoch ||
           accepted.payload.groupRunId !== input.groupRunId || Boolean(accepted.payload.globalMain) !== globalMain ||
           !isDeepStrictEqual(accepted.payload.envelope, application) || action.tool !== "coordinate_group_task" ||
-          !["retry", "skip"].includes(action.operation)) {
+          !["retry", "wait", "skip"].includes(action.operation)) {
           throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Recovery application failure requires its exact accepted, released coordination decision");
         }
         const requestId = `scoped-recovery-application-failed:${application.invocationId}:${application.callId}`;
@@ -6841,6 +6902,16 @@ export class CollaborationStateDatabase {
           ? { interruptedOperationIds: event.payload.interruptedOperationIds as string[] } : {}),
         ...(typeof event.payload.finalOwnershipEpoch === "number" ? { finalOwnershipEpoch: event.payload.finalOwnershipEpoch } : {}) });
     }
+    for (const issue of open.values()) {
+      if (issue.kind !== "gate-review") continue;
+      const decision = this.database.prepare(`SELECT occurred_at, json_extract(payload_json,'$.envelope.action.operation') AS operation
+        FROM project_events WHERE project_id=? AND event_type='scoped.leader.action.accepted'
+          AND json_extract(payload_json,'$.incidentId')=? ORDER BY seq DESC LIMIT 1`).get(projectId, issue.id) as Row | undefined;
+      if (decision?.operation === "wait") {
+        issue.retryAt = new Date(Date.parse(String(decision.occurred_at)) + GATE_WAIT_MS).toISOString();
+        issue.reason = "Gate 复核后正在等待外部资料，等待结束后将按原路径重试一次。";
+      }
+    }
     return [...open.values()].filter((issue) => { const group = this.scopedGroupRun(projectId, issue.groupRunId);
       return group && (!["completed", "cancelled", "failed"].includes(group.status) ||
         group.status === "completed" && issue.kind === "worktree-closing" &&
@@ -6854,6 +6925,7 @@ export class CollaborationStateDatabase {
   }
 
   recordScopedGroupIssue(input: { projectId: string; groupRunId: string; kind: ScopedGroupIssue["kind"]; reason: string; arrivalRequestId?: string; operationId?: string }): ScopedGroupIssue {
+    if (input.kind === "gate-review") throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Gate review requires the retained chain of delivered checks");
     if (input.kind === "mechanism" || input.kind === "terminal-push" || input.kind === "worktree-closing") throw new CollaborationStateError("INVALID_STATE_TRANSITION",
       "An Agent mechanism or closing issue requires its exact native stop and trusted unresolved evidence");
     const result = this.mutateProject(input.projectId, undefined, (head) => {
@@ -6966,6 +7038,7 @@ export class CollaborationStateDatabase {
       const issue = this.scopedGroupIssues(projectId).find((entry) => entry.groupRunId === groupRunId && entry.kind === kind &&
         (!arrivalRequestId || entry.arrivalRequestId === arrivalRequestId));
       if (!issue) return { changed: false, value: undefined };
+      if (issue.kind === "gate-review") throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Gate review requires a released manager's decision");
       if (issue.kind === "worktree-closing") throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Original worktree closing requires its exact A/B/directory settlement");
       this.resolveScopedGroupIssue(head, issue, reason);
       return { changed: true, value: undefined };
@@ -6982,13 +7055,28 @@ export class CollaborationStateDatabase {
     const issue = this.scopedGroupIssues(projectId).find((entry) => entry.id === incidentId); if (!issue) return false;
     const accepted = this.eventByRequestId(projectId, `scoped-leader-action:${envelope.invocationId}:${envelope.callId}`);
     if (!accepted || accepted.payload.incidentId !== incidentId || !isDeepStrictEqual(accepted.payload.envelope, envelope) ||
-      envelope.action.tool !== "coordinate_group_task" || envelope.action.operation !== "retry") throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Group incident retry needs its exact formal native receipt");
+      envelope.action.tool !== "coordinate_group_task" || (envelope.action.operation !== "retry" &&
+        !(issue.kind === "gate-review" && envelope.action.operation === "wait"))) throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Group incident retry needs its exact formal native receipt");
     if (issue.kind === "final" || issue.kind === "mechanism" || issue.kind === "terminal-push") return false;
+    const action = envelope.action;
+    if (issue.kind === "gate-review") {
+      const manager = this.scopedLeaderTurns(projectId).find(turn => turn.invocationId === envelope.invocationId);
+      if (manager?.status !== "released" || this.scopedAcceptedLeaderActions(projectId, action.groupRunId)
+        .filter(item => item.incidentId === incidentId && item.envelope.invocationId === envelope.invocationId).at(-1)?.envelope.callId !== envelope.callId)
+        throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Gate review requires the manager's last released decision");
+      if (action.operation === "wait" && this.options.now() < Date.parse(accepted.ts) + GATE_WAIT_MS) return false;
+    }
     this.mutateProject(projectId, undefined, (head) => {
       this.assertNotFrozen(head);
       if (!this.scopedGroupHierarchyActive(projectId, issue.groupRunId, head) || !this.scopedGroupIssues(projectId).some((entry) => entry.id === issue.id))
         throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Group incident retry no longer owns a live issue");
-      this.resolveScopedGroupIssue(head, issue, "formal retry retains existing graph, session and completed paths");
+      if (issue.kind === "gate-review") {
+        this.insertEvent(head, { projectId, eventId: `evt_${randomUUID()}`, requestId: `scoped-issue-resolved:${issue.id}`,
+          workflowRevision: head.workflow_revision, ts: this.isoNow(), type: "scoped.group.issue.resolved",
+          agentId: envelope.agent, invocationId: envelope.invocationId,
+          payload: { incidentId, groupRunId: issue.groupRunId, arrivalRequestId: issue.arrivalRequestId,
+            reason: action.rationale, operation: action.operation, callId: envelope.callId } });
+      } else this.resolveScopedGroupIssue(head, issue, "formal retry retains existing graph, session and completed paths");
       return { changed: true, value: undefined };
     });
     return true;
@@ -7255,14 +7343,17 @@ export class CollaborationStateDatabase {
     });
   }
 
-  continueScopedSkippedArrival(projectId: string, groupRunId: string, arrivalRequestId: string): void {
-    this.mutateProject(projectId, undefined, (head) => {
+  continueScopedSkippedArrival(projectId: string, groupRunId: string, arrivalRequestId: string): SkippedContinuationRejection | undefined {
+    return this.mutateProject<SkippedContinuationRejection | undefined>(projectId, undefined, (head) => {
       const requestId = `scoped-skip-continuation:${arrivalRequestId}`;
       if (this.eventByRequestId(projectId, requestId)) return { changed: false, value: undefined };
       const group = this.scopedGroupRun(projectId, groupRunId); const arrival = this.scopedArrivals(groupRunId).find((entry) => entry.requestId === arrivalRequestId);
       const decision = this.scopedArrivalRouteDecision(projectId, arrivalRequestId);
-      if (!group || arrival?.status !== "skipped" || !decision || !this.eventByRequestId(projectId, `scoped-skip:${arrivalRequestId}`) || !this.scopedGroupHierarchyActive(projectId, groupRunId, head))
+      const previous = this.scopedSkippedContinuationRejection(projectId, arrivalRequestId);
+      if (!group || arrival?.status !== "skipped" || !this.eventByRequestId(projectId, `scoped-skip:${arrivalRequestId}`) || !this.scopedGroupHierarchyActive(projectId, groupRunId, head))
         throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Skipped continuation requires Main approval and this group's formal explicit Leader plan");
+      if (previous && (!decision || previous.exhausted)) return { changed: false, value: previous };
+      if (!decision) throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Skipped continuation requires an explicit Leader plan");
 
       const workflow = this.scopedGroupWorkflow(projectId, groupRunId);
       const route = planScopedSuccessor({ ...workflow, routes: { ...workflow.routes, [arrival.targetNodeId]: [{ kind: "weak", target: decision.targetNodeId }] } },
@@ -7271,14 +7362,25 @@ export class CollaborationStateDatabase {
       if (route.kind === "finish") this.database.prepare("INSERT INTO scoped_finish_tokens(request_id, group_run_id, source_arrival_request_id, created_at) VALUES (?, ?, ?, ?)").run(route.requestId, groupRunId, arrivalRequestId, timestamp);
       else {
         const target = workflow.nodes.find((node) => node.nodeId === route.activation.targetNodeId)!;
-        this.insertScopedArrival(head, groupRunId, arrivalRequestId, route.activation.requestId, target, timestamp);
+        try {
+          this.insertScopedArrival(head, groupRunId, arrivalRequestId, route.activation.requestId, target, timestamp);
+        } catch (error) {
+          if (!(error instanceof ScopedArrivalInputError)) throw error;
+          const attempt = (previous?.attempt ?? 0) + 1;
+          const rejection = { ...decision, reason: redactTrace(error.message), attempt, exhausted: attempt >= MAX_TASK_REPAIR_WAKEUPS };
+          this.insertEvent(head, { projectId, eventId: `evt_${randomUUID()}`,
+            requestId: `scoped-skip-rejected:${arrivalRequestId}:${decision.invocationId}`,
+            workflowRevision: group.workflowRevision, ts: timestamp, type: "scoped.skipped.continuation.rejected",
+            payload: { groupRunId, arrivalRequestId, ...rejection } });
+          return { changed: true, value: rejection };
+        }
         if (arrival.pathContext) this.persistScopedPath(route.activation.requestId, scopedPathAtEntry(workflow, target.nodeId, arrival.pathContext));
         else if (workflow.loops?.length) throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Skipped legacy Loop requires counter reconciliation before continuing");
       }
       this.insertEvent(head, { projectId, eventId: `evt_${randomUUID()}`, requestId, workflowRevision: group.workflowRevision, ts: timestamp,
         type: "scoped.skipped.continuation.accepted", payload: { groupRunId, arrivalRequestId, route, invocationId: decision.invocationId } });
       return { changed: true, value: undefined };
-    });
+    }).value;
   }
 
   private assertScopedWorkflowLocks(projectId: string, current: AgentOrchestrationTemplate, proposed: AgentOrchestrationTemplate, checkLoopBindings = false): void {
@@ -7469,6 +7571,21 @@ export class CollaborationStateDatabase {
     return { ...result.value, revision: result.revision };
   }
 
+  /** The chosen successor stays queued with its original FIFO identity. There
+   * is no worker lease, new verdict or synthetic launch failure to clean up. */
+  private holdGateReview(head: HeadRow, group: ScopedGroupRunRecord, arrivalId: string, arrivals: ScopedArrivalRecord[]) {
+    const incidentId = gateReviewId(arrivalId);
+    if (this.eventByRequestId(head.project_id, incidentId)) {
+      return this.eventByRequestId(head.project_id, `scoped-issue-resolved:${incidentId}`) ? "released" : "held";
+    }
+    const reason = gateReviewReason(scopedGateHistory(arrivalId, arrivals, id => this.workflowGate(head.project_id, id)));
+    if (!reason) return;
+    this.insertEvent(head, { projectId: head.project_id, eventId: `evt_${randomUUID()}`, requestId: incidentId, ts: this.isoNow(),
+      workflowRevision: group.workflowRevision, type: "scoped.group.issue.recorded",
+      payload: { incidentId, groupRunId: group.id, kind: "gate-review", arrivalRequestId: arrivalId, reason } });
+    return "created";
+  }
+
   /** Claim only the oldest ready arrival for this Agent across all scoped
    * groups in the project. An unresolved earlier failure or active invocation
    * holds the Agent's slot; another Agent can continue independently. */
@@ -7514,9 +7631,10 @@ export class CollaborationStateDatabase {
       `).get(projectId, arrivalRequestId, agentId) as Row | undefined;
       if (!candidate) return { changed: false, value: undefined };
       const group = this.scopedGroupRun(projectId, String(candidate.group_run_id))!;
+      const arrivals = this.scopedArrivals(group.id);
       if (this.workflowAdjustmentAdmission(projectId, { agentId, groupRunId: group.id,
         scopedNode: { groupId: group.groupId, nodeId: String(candidate.target_node_id),
-          activeLoopIds: Object.keys(this.scopedArrivals(group.id).find(arrival => arrival.requestId === arrivalRequestId)?.pathContext?.loops ?? {}) } }))
+          activeLoopIds: Object.keys(arrivals.find(arrival => arrival.requestId === arrivalRequestId)?.pathContext?.loops ?? {}) } }))
         return { changed: false, value: undefined };
 
       if (!this.scopedGroupHierarchyActive(projectId, String(candidate.group_run_id), head)) {
@@ -7563,6 +7681,10 @@ export class CollaborationStateDatabase {
       }
       if (this.scopedFinalNativeTurns(projectId).some(turn => turn.agentId === agentId && turn.status !== "stopped"))
         return { changed: false, value: undefined };
+      if (arrivals.some(item => item.requestId === candidate.source_run_id && item.gateRunId)) {
+        const review = this.holdGateReview(head, group, arrivalRequestId, arrivals);
+        if (review === "held" || review === "created") return { changed: review === "created", value: undefined };
+      }
       const workerSlot = this.firstAvailableLaneSlot(projectId, "worker");
       if (workerSlot === undefined) return { changed: false, value: undefined };
       const timestamp = this.isoNow();
@@ -8582,7 +8704,16 @@ export class CollaborationStateDatabase {
       const arrival = this.scopedArrivals(parent.id).find(arrival => arrival.requestId === input.parentArrivalRequestId);
       if (arrival?.status !== "queued" || arrival.targetKind !== "collaboration" || arrival.childGroupId !== input.groupId)
         throw new CollaborationStateError("INVALID_STATE_TRANSITION", "Scoped child preparation requires its queued direct parent arrival");
-
+      // Mirror claimScopedLeaderTurn at admission. Only a new child Git reservation
+      // competes with management; existing reservations keep their original owner.
+      if (!original) {
+        const managers = this.database.prepare(
+          "SELECT group_run_id FROM scoped_leader_turns WHERE project_id = ? AND status = 'active'"
+        ).all(input.projectId) as Row[];
+        if (managers.some(turn => this.scopedGroupScopesOverlap(input.projectId, parent.id, String(turn.group_run_id))))
+          throw new CollaborationStateError("ACTIVE_NODE_CONFLICT", "Scoped activation is queued behind overlapping management",
+            { reason: "management-occupancy" });
+      }
     } else {
       this.assertRootActivationPreparation(input.projectId, input);
       if (head.active_node_run_id || !input.outer || !graph.agents.some(agent => agent.name === input.outer!.activatedByAgentId) ||
@@ -9750,6 +9881,8 @@ export class CollaborationStateDatabase {
       this.insertEvent(head, { projectId: input.projectId, eventId: `evt_${randomUUID()}`,
         requestId, workflowRevision: head.workflow_revision, ...this.executionScope(execution),
         invocationId: input.invocationId, ts: timestamp, type: "execution.git_stage.persisted", payload });
+      this.recordTurnReply(head, { projectId: input.projectId, taskId: String(execution.node_run_id),
+        agentId: input.agentId, invocationId: input.invocationId, inputId: input.inputId, body: input.output });
       return { changed: true, value: { replay: false } };
     });
     return { ...result.value, revision: result.revision };
@@ -10691,7 +10824,7 @@ export class CollaborationStateDatabase {
 
   /** A code check has already run under its predecessor's live Harness.
    * Publishing its chosen edge creates no additional business execution. */
-  completeCodeGateNode(projectId: string, nodeRunId: string): { replay: boolean; outbox: RouteOutboxRecord } {
+  completeCodeGateNode(projectId: string, nodeRunId: string, reviewAssignment?: string): { replay: boolean; outbox: RouteOutboxRecord } {
     return this.mutateProject(projectId, undefined, head => {
       const node = this.requiredNode(nodeRunId, projectId);
       const run = node.gate_run_id && this.workflowGate(projectId, String(node.gate_run_id));
@@ -10714,7 +10847,7 @@ export class CollaborationStateDatabase {
         decisionKind,chosen.selectedTarget, decisionKind === "weak" ? chosen.decisionAgentId : null,
         decisionKind === "weak" ? chosen.id : null,timestamp);
       const payload = { routeEmissionId, sourceNodeRunId: nodeRunId, gateRunId: run.id, targetNodeId: chosen.selectedTarget,
-        decisionKind, output: gateFeedback(chosen) };
+        decisionKind, output: reviewedGateFeedback(chosen, reviewAssignment) };
       assertCredentialFree(payload);
       this.database.prepare(`INSERT INTO route_outbox(route_emission_id,project_id,source_node_run_id,target_node_id,
         decision_kind,decision_id,payload_json,status,created_at) VALUES (?,?,?,?,?,?,?,'pending',?)`).run(
@@ -16485,6 +16618,19 @@ export class CollaborationStateDatabase {
     return this.mainInbox(projectId, "main.assistance.updated") as MainAssistanceRecord[];
   }
 
+  private recordTurnReply(head: HeadRow, input: { projectId: string; taskId: string; agentId: string;
+    invocationId: string; inputId: string; body: string }): boolean {
+    if (!input.body.trim()) return false;
+    const { projectId, taskId, agentId, invocationId, inputId } = input;
+    return this.insertEvent(head, { projectId, agentId, invocationId, ts: this.isoNow(), eventId: `evt_${randomUUID()}`,
+      requestId: `turn-reply:${payloadHash([invocationId, inputId])}`, type: "agent.turn.replied",
+      payload: { taskId, inputId, body: redactConversationText(input.body) } }).inserted;
+  }
+
+  recordAgentTurnReply(input: { projectId: string; taskId: string; agentId: string; invocationId: string; inputId: string; body: string }): void {
+    this.mutateProject(input.projectId, undefined, head => ({ changed: this.recordTurnReply(head, input), value: undefined }));
+  }
+
   mainConversation(projectId: string): MainConversationRecord[] {
     return this.mainInbox(projectId, "main.conversation.updated") as MainConversationRecord[];
   }
@@ -16836,6 +16982,13 @@ export class CollaborationStateDatabase {
     }
     requireGateChoice(run, run.origin, run.gate.id);
     this.insertGateEvent(head, { ...run, version: run.version + 1, status: "delivered", deliveredTo, updatedAt: this.isoNow() });
+    // Child groups and code checks can be activated without a worker claim.
+    if (run.origin.scopeId && deliveredTo.arrivalRequestId) {
+      const group = this.scopedGroupRun(head.project_id, run.origin.scopeId)!;
+      const arrivals = this.scopedArrivals(group.id);
+      if (arrivals.find(item => item.requestId === deliveredTo.arrivalRequestId)?.targetKind !== "agent")
+        this.holdGateReview(head, group, deliveredTo.arrivalRequestId, arrivals);
+    }
   }
 
   private insertGateEvent(head: HeadRow, run: GateRun): void {
@@ -18255,6 +18408,59 @@ export class CollaborationStateDatabase {
         .get(projectId, `main-assistance:${record.main.invocationId}`))
       projectStateError("STATE_SCOPE_DENIED", "User message has no active Main authority");
     this.assertNotFrozen(this.head(projectId));
+  }
+
+  /** Losing a lease, leaving the active set or reporting failure does not prove process exit. */
+  searchTreeClaimStopped(projectId: string, { actor }: import("../internal/shared/search-tree.js").SearchTreeClaim): boolean {
+    if (!this.projectSchedulingState(projectId)) return false;
+    const { invocationId, agentId, executionId, ownershipEpoch, scopeId, coordinatorEpoch } = actor;
+    // Include reservations and recovering writers, even when their authority has expired.
+    if (this.openRuntimeActivities(projectId, false).some(a => a.invocationId === invocationId ||
+        (executionId && a.executionId === executionId))) return false;
+    if (executionId && ownershipEpoch !== undefined) {
+      const scoped = this.scopedExecution(projectId, executionId);
+      if (scoped) {
+        if (scoped.agentId !== agentId || scopeId && scoped.groupRunId !== scopeId) return false;
+        const turn = this.scopedAgentTurn(projectId, executionId, ownershipEpoch);
+        return turn?.invocationId === invocationId && turn.status === "stopped" && !!turn.stoppedAt;
+      }
+      const integration = this.scopedFinalNativeTurns(projectId).find(turn => turn.invocationId === invocationId);
+      if (integration) return integration.executionId === executionId && integration.agentId === agentId &&
+        integration.ownershipEpoch === ownershipEpoch && integration.status === "stopped";
+      const execution = this.database.prepare(`SELECT 1 FROM member_executions WHERE project_id = ? AND execution_id = ?
+        AND agent_id = ? AND ownership_epoch = ? AND process_stop_confirmed = 1`).get(projectId, executionId, agentId, ownershipEpoch);
+      return !!execution;
+    }
+    if (executionId) return false;
+    const leader = this.scopedLeaderTurns(projectId).find(turn => turn.invocationId === invocationId);
+    if (leader) return leader.agentId === agentId && leader.status === "released" &&
+      (!scopeId || leader.groupRunId === scopeId) && (coordinatorEpoch === undefined || coordinatorEpoch === leader.coordinatorEpoch) &&
+      this.scopedLeaderReleaseProvesStop(projectId, invocationId);
+    const terminal = this.terminalPushCoordinatorTurns(projectId).find(turn => turn.invocationId === invocationId);
+    if (terminal) return terminal.agentId === agentId && terminal.status === "stopped";
+    if (agentId === "main") {
+      if (this.mainInbox(projectId).some(item => item.main?.invocationId === invocationId && item.main.stoppedAt)) return true;
+      // Outside a group a route has a coordinator epoch, but no group-run ID.
+      // Only the resident's close (not a completed model turn) proves exit.
+      if (!scopeId && coordinatorEpoch !== undefined) {
+        const attempt = this.database.prepare(`SELECT node_run_id, seq FROM project_events WHERE project_id = ?
+          AND agent_id = 'main' AND invocation_id = ? AND coordinator_epoch = ? AND event_type = 'main.route.attempt'
+          ORDER BY seq DESC LIMIT 1`).get(projectId, invocationId, coordinatorEpoch) as Row | undefined;
+        if (!attempt) return false;
+        return !!this.database.prepare(`SELECT 1 FROM project_events WHERE project_id = ? AND seq > ? AND (
+          (node_run_id = ? AND coordinator_epoch = ? AND (
+            event_type = 'main.route.recovered' OR
+            (event_type = 'runtime.activity.closed' AND agent_id = 'main' AND invocation_id = ?
+              AND json_extract(payload_json, '$.kind') = 'resident'
+              AND json_extract(payload_json, '$.outcome') IN ('stopped', 'completed'))))
+          OR (event_type = 'project.cancellation.stop_confirmed' AND
+              json_extract(payload_json, '$.requestedEventSeq') > ? AND
+              request_id = 'project-stop-confirmed:' || project_id || ':' || json_extract(payload_json, '$.requestedEventSeq')))
+          LIMIT 1`).get(projectId, attempt.seq, attempt.node_run_id, coordinatorEpoch, invocationId, attempt.seq);
+      }
+    }
+    return !!scopeId && coordinatorEpoch !== undefined &&
+      this.coordinatorStopProof(projectId, scopeId, coordinatorEpoch)?.agentId === agentId;
   }
 
   private projectStateAuthority(principal: ProjectStatePrincipal, p: CredentialFreeProjectStateProjection): ProjectStateAuthority {
@@ -19750,6 +19956,27 @@ export class CollaborationStateDatabase {
       WHERE project_id = ? AND agent_id = ? AND event_type = 'agent.native_binding.opened'`)
       .get(projectId, agentId) as Row;
     return Number(row.count);
+  }
+
+  /** A failed thread/resume may have advanced ownership several times without
+   * ever opening a second native session. Require Stop for every prior owner. */
+  stoppedFirstCodexBinding(projectId: string, executionId: string, epoch: number, agentId: string,
+    invocationId: string): AgentNativeSessionBinding | undefined {
+    this.assertOpen();
+    const execution = rowToExecution(this.requiredExecution(executionId, projectId));
+    if (epoch < 2 || execution.ownershipEpoch !== epoch || execution.agentId !== agentId ||
+      execution.invocationId !== invocationId || execution.status !== "working" || execution.groupRunId ||
+      execution.purpose !== "delivery" || this.agentNativeInvocationCount(projectId, agentId) !== 1) return;
+    const binding = this.latestExecutionNativeBinding(projectId, executionId, agentId);
+    if (!binding || binding.executionContext.role !== "delivery" ||
+      binding.executionContext.ownershipEpoch !== 1 || binding.session.harnessId !== "codex") return;
+    const stops = this.database.prepare(`SELECT count(DISTINCT ownership_epoch) AS n FROM project_events
+      WHERE project_id=? AND execution_id=? AND ownership_epoch BETWEEN 1 AND ?
+        AND event_type='execution.stop_confirmed'`).get(projectId, executionId, epoch - 1) as Row;
+    if (Number(stops.n) !== epoch - 1 || this.database.prepare(`SELECT 1 FROM project_events
+      WHERE project_id=? AND agent_id=? AND event_type IN ('agent.turn.replied','control.result.native_call','control.result.recorded')
+      LIMIT 1`).get(projectId, agentId)) return;
+    return binding;
   }
 
   latestExecutionNativeBinding(projectId: string, executionId: string, agentId: string): AgentNativeSessionBinding | undefined {

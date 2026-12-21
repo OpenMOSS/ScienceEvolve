@@ -47,11 +47,16 @@ import { discoverGatewayReasoning, gatewayReasoningDiscoveryFingerprint } from "
 
 export { validateGatewayUrl } from "./gateway-security.js";
 
-/** Protocols understood by the local Agent gateway adapter. */
-export type AgentProtocol =
+/** Wire protocols supported by configured upstream Gateways. */
+export type GatewayProtocol =
   | "responses"
   | "chat-completions"
   | "anthropic-messages";
+
+/** Protocols understood by the local Agent gateway adapter (including Harness-native inbound protocols). */
+export type AgentProtocol =
+  | GatewayProtocol
+  | "gemini";
 
 /** Harness IDs are Registry-backed safe strings, including historical IDs. */
 export type AgentHarness = HarnessId;
@@ -86,10 +91,17 @@ export interface CollaborationHarnessRunner {
   ): Promise<ResidentStartupReconcileResult>;
 }
 
-export const AGENT_PROTOCOLS: readonly AgentProtocol[] = [
+export const AGENT_PROTOCOLS: readonly GatewayProtocol[] = [
   "responses",
   "chat-completions",
   "anthropic-messages"
+] as const;
+
+export const SOURCE_AGENT_PROTOCOLS: readonly AgentProtocol[] = [
+  "responses",
+  "chat-completions",
+  "anthropic-messages",
+  "gemini"
 ] as const;
 
 export const AGENT_HARNESSES: readonly AgentHarness[] =
@@ -102,7 +114,8 @@ export { DEFAULT_MODEL_CONTEXT_WINDOW, MAX_MODEL_CONTEXT_WINDOW } from "./model-
 export const AGENT_PROTOCOL_LABELS: Record<AgentProtocol, string> = {
   responses: "OpenAI Responses",
   "chat-completions": "OpenAI Chat Completions",
-  "anthropic-messages": "Anthropic Messages"
+  "anthropic-messages": "Anthropic Messages",
+  gemini: "Google Gemini"
 };
 
 export { DEFAULT_HARNESS_ID };
@@ -136,7 +149,7 @@ export interface GatewayTestState {
   error?: string;
   durationMs?: number;
   stageResults?: GatewayProbeStageResult[];
-  protocol?: AgentProtocol;
+  protocol?: GatewayProtocol;
   model?: string;
   /** Optional harness-specific route verification metadata. */
   harness?: AgentHarness;
@@ -178,7 +191,7 @@ export interface GatewayRecord {
   reasoningDiscovery?: Record<string, "queued" | "checking">;
   defaultModel: string;
   /** The single wire protocol enabled for this gateway. */
-  protocol: AgentProtocol;
+  protocol: GatewayProtocol;
   /** Changes only when credentialed gateway configuration changes, not on probes. */
   revision: number;
   builtin?: boolean;
@@ -204,7 +217,7 @@ export interface GatewayInput {
   modelReasoning?: GatewayModelReasoningConfigs;
   autoReasoning?: boolean;
   defaultModel: string;
-  protocol: AgentProtocol;
+  protocol: GatewayProtocol;
 }
 
 const DEFAULT_SYSTEM_GATEWAY_URL = "https://aigw.sotatts.online/v1";
@@ -238,7 +251,7 @@ export function systemGatewayInputFromEnvironment(
 
 export interface GatewayTestResult {
   status: "passed" | "failed";
-  protocol: AgentProtocol;
+  protocol: GatewayProtocol;
   model: string;
   testedAt: string;
   error?: string;
@@ -1461,7 +1474,7 @@ export class GatewayStore {
             modelReasoning: item.modelReasoning,
             autoReasoning: item.autoReasoning,
             defaultModel: item.defaultModel,
-            protocol: item.protocol as AgentProtocol
+            protocol: item.protocol as GatewayProtocol
           });
           return [{
             ...item,
@@ -1550,13 +1563,13 @@ function normalizeGatewayTestState(value: unknown): GatewayTestState {
   const status = record.status === "passed" || record.status === "failed"
     ? record.status
     : "untested";
-  const protocol = AGENT_PROTOCOLS.includes(record.protocol as AgentProtocol)
-    ? record.protocol as AgentProtocol
+  const protocol = AGENT_PROTOCOLS.includes(record.protocol as GatewayProtocol)
+    ? record.protocol as GatewayProtocol
     : undefined;
   const harness = typeof record.harness === "string" && HARNESS_ID_PATTERN.test(record.harness)
     ? record.harness
     : undefined;
-  const nativeProtocol = AGENT_PROTOCOLS.includes(record.nativeProtocol as AgentProtocol)
+  const nativeProtocol = SOURCE_AGENT_PROTOCOLS.includes(record.nativeProtocol as AgentProtocol)
     ? record.nativeProtocol as AgentProtocol
     : undefined;
   const routeMode = record.routeMode === "direct" || record.routeMode === "proxy"
@@ -1615,14 +1628,14 @@ function normalizeGatewayTestState(value: unknown): GatewayTestState {
 
 function validRouteDirection(value: string): value is `${AgentProtocol}->${AgentProtocol}` {
   const [source, target] = value.split("->");
-  return AGENT_PROTOCOLS.includes(source as AgentProtocol) &&
-    AGENT_PROTOCOLS.includes(target as AgentProtocol) &&
+  return SOURCE_AGENT_PROTOCOLS.includes(source as AgentProtocol) &&
+    AGENT_PROTOCOLS.includes(target as GatewayProtocol) &&
     source !== target;
 }
 
 async function probeGateway(
   gateway: GatewayRecord,
-  protocol: AgentProtocol,
+  protocol: GatewayProtocol,
   model: string,
   fetchImpl: typeof globalThis.fetch,
   timeoutMs: number,
@@ -1694,7 +1707,7 @@ function bufferedCompatibilityStage(
 
 async function probeGatewayRequest(
   gateway: GatewayRecord,
-  protocol: AgentProtocol,
+  protocol: GatewayProtocol,
   model: string,
   definition: typeof GATEWAY_PROBE_STAGES[number],
   fetchImpl: typeof globalThis.fetch,
@@ -1870,6 +1883,17 @@ function gatewayProbeBody(
     } : {}),
     stream,
     max_tokens: 512
+  };
+  if (protocol === "gemini") return {
+    model,
+    stream,
+    systemInstruction: { parts: [{ text: `OpenFARS compatibility probe system instruction. ${instruction}` }] },
+    contents: [{ role: "user", parts: [{ text: instruction }] }],
+    ...(toolProbe ? {
+      tools: [{ functionDeclarations: [{ name: tool.name, description: tool.description, parametersJsonSchema: tool.parameters }] }],
+      toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: [tool.name] } }
+    } : {}),
+    generationConfig: { maxOutputTokens: 512 }
   };
   return {
     model,

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { validateProjectDirectoryAliases } from "./project-directory-aliases.js";
 import {
@@ -123,8 +123,23 @@ export async function resolveExplainerSandboxConfiguration(
   };
 }
 
+function canonicalWindowsPath(target: string): string {
+  if (process.platform !== "win32" || !/^[a-zA-Z]:[\\/]/.test(target)) return target;
+  const resolved = path.resolve(target);
+  try {
+    return realpathSync.native(resolved);
+  } catch {
+    return /^[a-z]:[\\/]/.test(resolved)
+      ? `${resolved[0]!.toUpperCase()}${resolved.slice(1)}`
+      : resolved;
+  }
+}
+
 export function loadConfig(cwd = process.cwd()): AppConfig {
-  const projectRoot = path.basename(cwd) === "server" ? path.dirname(cwd) : cwd;
+  const normalizedCwd = canonicalWindowsPath(cwd);
+  const projectRoot = path.basename(normalizedCwd) === "server"
+    ? path.dirname(normalizedCwd)
+    : normalizedCwd;
   const defaultHarness = BUILTIN_HARNESS_DESCRIPTORS.find((item) => item.id === DEFAULT_HARNESS_ID)!;
   const embeddedCodexBin = path.join(
     projectRoot,
@@ -138,10 +153,10 @@ export function loadConfig(cwd = process.cwd()): AppConfig {
   const useEmbeddedCodex = existsSync(embeddedCodexBin) &&
     (!configuredCodexBin || isRejectedHarnessExecutable(defaultHarness, configuredCodexBin));
   const builtinSkillRoot = path.resolve(projectRoot, ".agents", "skills");
-  const dataDir = path.resolve(
+  const dataDir = canonicalWindowsPath(path.resolve(
     projectRoot,
     setting("DATA_DIR") || "data"
-  );
+  ));
   const directoryAliases = setting("PROJECT_DIRECTORY_ALIASES")?.trim();
   let projectDirectoryAliases: AppConfig["projectDirectoryAliases"];
   if (directoryAliases) {

@@ -3,6 +3,7 @@ import type { ProjectSchedulingProjection, RuntimeActivity } from "./collaborati
 import type { ProjectRuntimeProjection, ProjectState } from "./types.js";
 import { scopedProjectWaiting } from "./project-runtime-waiting.js";
 import { githubAuthorizationWaiting } from "./internal/shared/project-runtime-status.js";
+import { currentProjectModelFailure } from "./internal/shared/project-balance.js";
 
 function runtimeActivityPriority(activity: RuntimeActivity): number {
   return (activity.leaseState === "current" ? 4 : 0) +
@@ -61,14 +62,20 @@ export function deriveProjectRuntimeProjection(
             .includes(execution.status)
         )
       : undefined;
-  // A failed restart stop proof leaves the writer fenced and the project
-  // waiting for another automatic observation. Preserve the Agent's work
-  // without displaying a technical recovery as user cancellation.
-  const standaloneRecoveryPaused = !activeGroup &&
-    activeExecution?.status === "stop_requested" && (fallback?.status === "retrying" ||
-    fallback?.status === "paused" && fallback.phase === "collaboration:resident-stopped");
+  // requestExecutionStop persists its reason on the exact execution epoch.
+  // Recovery fences that owner even when the project has exhausted retries.
+  // Only rely on the checkpoint for legacy standalone rows without a reason.
+  const recoveryStop = activeExecution?.status === "stop_requested" && (
+    activeExecution.failureReason === "service_restart_reconcile" ||
+    activeExecution.failureReason === "native_turn_recovery" ||
+    !activeExecution.failureReason && !activeGroup && (
+      fallback?.status === "retrying" ||
+      fallback?.status === "paused" && fallback.phase === "collaboration:resident-stopped" ||
+      fallback?.status === "interrupted" && fallback.phase === "collaboration:repair-required"
+    )
+  );
   const stopping = activeGroup?.cancellationRequested === true ||
-    activeExecution?.status === "stop_requested" && !standaloneRecoveryPaused;
+    activeExecution?.status === "stop_requested" && !recoveryStop;
   const paused = projection.frozen || activeGroup?.status === "paused" ||
     activeNode?.status === "paused";
   const latestNode = projection.nodeRuns.at(-1);
@@ -118,6 +125,9 @@ export function deriveProjectRuntimeProjection(
   ].includes(fallback.status)) {
     status = fallback.status;
     phase = fallback.phase;
+  } else if (recoveryStop) {
+    status = "retrying";
+    phase = "collaboration:recovering";
   } else if (primaryActivity) {
     status = "running";
     phase = primaryActivity.leaseState === "recovering"
@@ -164,9 +174,22 @@ export function deriveProjectRuntimeProjection(
     lastError: fallback?.lastError, failureSummary: projection.failureSummary ?? fallback?.failureSummary,
     failureAttempts: projection.failureAttempts ?? fallback?.failureAttempts,
     runtime: { status, activities } });
+  const modelFailure = currentProjectModelFailure({ status, phase, lastError: fallback?.lastError,
+    failureSummary: projection.failureSummary ?? fallback?.failureSummary,
+    failureAttempts: projection.failureAttempts ?? fallback?.failureAttempts });
+  const backoff = status === "retrying" && fallback?.workflowRecovery?.pending
+    ? { kind: "backoff" as const, reason: fallback.workflowRecovery.reason,
+      ...(fallback.workflowRecovery.failure ? { errorCode: fallback.workflowRecovery.failure.code } : {}),
+      ...(activeExecution ? { agentId: activeExecution.agentId, executionId: activeExecution.id } : {}) }
+    : undefined;
   const waiting = phase === "user-intervention-required" ? { kind: "user-input" as const, reason: "等待用户输入后继续原任务" }
+    : modelFailure ? { kind: modelFailure.kind, errorCode: modelFailure.code, reason: modelFailure.reason }
     : authorizationWaiting ? authorizationWaiting
-    : phase === "collaboration:repair-required" ? { kind: repairKind, reason: recentFailure?.redactedMessage ?? fallback?.lastError ?? "执行条件需要修复；修复后可恢复原任务" }
+    : phase === "collaboration:repair-required" ? { kind: repairKind,
+      ...(repairCode ? { errorCode: repairCode } : {}),
+      reason: recentFailure?.redactedMessage ?? fallback?.lastError ?? "执行条件需要修复，修复后可恢复原任务" }
+    : backoff?.errorCode && (phase === "collaboration:harness-recovery" || phase === "collaboration:recovering")
+      ? backoff
     : !primaryActivity && activeScopedGroup && (
     status === "queued" || status === "retrying"
   ) ? phase === "collaboration:workflow-adjustment-waiting"
@@ -175,10 +198,7 @@ export function deriveProjectRuntimeProjection(
         !projection.scopedArrivals?.some(arrival => arrival.groupRunId === activeScopedGroup.id && arrival.status === "queued")
         ? { kind: "management" as const, reason: `等待协调：协作组 ${activeScopedGroup.groupId} 的后续流程尚未确认`, groupRunId: activeScopedGroup.id }
         : undefined)
-    : status === "retrying" && fallback?.workflowRecovery
-      ? { kind: "backoff" as const, reason: fallback.workflowRecovery.reason,
-        ...(activeExecution ? { agentId: activeExecution.agentId, executionId: activeExecution.id } : {}) }
-      : undefined;
+    : backoff;
   if (status === "queued" && waiting?.kind === "recovery") phase = "collaboration:scoped-recovery-waiting";
   if (status === "queued" && waiting?.kind === "management") phase = "collaboration:scoped-management-waiting";
   const candidateAgent = primaryActivity?.agentId ?? activeExecution?.agentId ??
@@ -232,6 +252,7 @@ export function deriveProjectRuntimeProjection(
         : {}),
     ...(primaryActivity ? { leaseState: primaryActivity.leaseState } : {}),
     executionCount,
+    ...((projection.scopedExecutions?.length || projection.executions.some(execution => execution.startedAt)) ? { workflowStarted: true } : {}),
     ...(primaryActivity ? { primaryActivity } : {}),
     activities
   };

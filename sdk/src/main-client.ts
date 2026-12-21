@@ -12,6 +12,7 @@ import { harnessCatalogRegistry, resolveHarnessExecutable } from "./core/harness
 import type { PublicHarnessDescriptor } from "./core/harness-runtime/contracts.js";
 import type { AgentHarness, GatewayInput, PublicGatewayRecord, GatewayTestResult, GatewayProbeStageResult } from "./core/agent-runtime.js";
 import type { ProjectView, TimelineEvent } from "./core/types.js";
+import { userInterventionResponseSchema } from "./core/validation.js";
 import { validateMainResearchSdkOptions, validateMainGatewayBindings, type MainGatewayBindings, type MainResearchSdkOptions } from "./main-options.js";
 import { exportMainWorkspace, type MainWorkspaceExportOptions, type MainWorkspaceExportResult } from "./main-workspace.js";
 import type { MainSourceWorkspaceOptions } from "./main-source-workspace.js";
@@ -39,13 +40,15 @@ export type MainRunSnapshot = Pick<ProjectView, typeof snapshotKeys[number]> & {
 export interface MainEventOptions { afterSeq?: number; signal?: AbortSignal; follow?: boolean }
 export interface MainResearchRun {
   readonly id: string;
+  /** Runs as the user. Only an executing Agent may claim a node or record its experiment. */
   searchTree(request: import("./core/search-tree.js").SearchTreeRequest): Promise<unknown>;
   snapshot(): Promise<MainRunSnapshot>;
+  /** Also returns when Main is blocked on a pending intervention. Call respond() and wait again. */
   wait(options?: { signal?: AbortSignal }): Promise<MainRunSnapshot>;
   events(options?: MainEventOptions): AsyncIterable<TimelineEvent>;
   pause(): Promise<MainRunSnapshot>;
   resume(): Promise<MainRunSnapshot>;
-  /** main Git-on F13 Stop preserves resumable work (paused); Git-off cancellation is terminal. */
+  /** A confirmed Workflow v3 Stop preserves work for resume() in either Git mode. */
   cancel(): Promise<MainRunSnapshot>;
   retryGitInitialization(): Promise<MainRunSnapshot>;
   /** Export the pinned integrated main tree of a completed Git run to a new, external directory. */
@@ -53,7 +56,8 @@ export interface MainResearchRun {
   /** Retry a blocked final delivery after resolving original-workspace conflicts; never force-overwrites. */
   syncWorkspace(): Promise<MainWorkspaceDelivery | undefined>;
   addInput(message: string, options?: { mode?: "chat" | "wait" | "interrupt"; requestId?: string }): Promise<MainRunSnapshot>;
-  respond(message: string): Promise<MainRunSnapshot>;
+  /** Pass the pending snapshot's userIntervention.id to guard against responding to a newer question. */
+  respond(message: string, options?: { expectedInterventionId?: string }): Promise<MainRunSnapshot>;
 }
 export interface MainResearchSdk {
   readonly sourceCommit: string;
@@ -87,7 +91,9 @@ export interface MainResearchSdk {
   /** Waiters stop immediately; the directory lock is released only after main and all residents stop. Retryable on Stop failure. */
   close(): Promise<void>;
 }
-const settled = (state: MainRunSnapshot) => ["completed", "cancelled", "paused", "interrupted"].includes(state.status);
+// The kernel parks Main's question under retrying. Other retries can still progress on their own.
+const settled = (state: MainRunSnapshot) => ["completed", "cancelled", "paused", "interrupted"].includes(state.status) ||
+  (state.status === "retrying" && state.phase === "user-intervention-required" && state.userIntervention?.status === "pending");
 
 /** Main kernel public entry; also exported as the root createResearchSdk default. */
 export async function createMainResearchSdk(options: MainResearchSdkOptions): Promise<MainResearchSdk> {
@@ -243,7 +249,10 @@ export async function createMainSdkClient(runtime: MainApplicationRuntime, redac
         await runtime.gitWorkspaces.synchronize(next);
         return snapshot(next);
       }),
-      respond: (message) => operation(async () => snapshot(await runtime.orchestrator.respondToUserIntervention(id, message)))
+      respond: (message, options = {}) => operation(async () => {
+        const input = userInterventionResponseSchema.parse({ message, interventionId: options.expectedInterventionId });
+        return snapshot(await runtime.orchestrator.respondToUserIntervention(id, input.message, input.interventionId));
+      })
     };
   }
   return {

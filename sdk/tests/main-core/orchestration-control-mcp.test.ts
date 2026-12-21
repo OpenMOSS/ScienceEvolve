@@ -1,5 +1,4 @@
-import { pathToFileURL as sdkFixtureFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -7,11 +6,11 @@ import net from "node:net";
 import { promises as fs, openSync, closeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { vi } from "vitest";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { ControlActionService, startControlActionBridge } from "../../src/core/orchestration-control-bridge.js";
 import { HarnessRuntimeFacade } from "../../src/core/harness-runtime/runtime.js";
-import { vi } from "vitest";
+import { serializeInvocationControlContext } from "../../src/core/harness-runtime/runtime-support.js";
+import { visibleToolNamesForPrompt } from "../../src/core/orchestration-control-mcp.js";
 import { GitInputError } from "../../src/core/collaboration-git/errors.js";
 import { CollaborationStateError } from "../../src/core/collaboration-state/errors.js";
 import type { AgentRunRequest, ControlAction, ControlActionEnvelope } from "../../src/core/types.js";
@@ -21,7 +20,7 @@ const source = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../../src/core/orchestration-control-mcp.ts"
 );
-const tsxLoader = sdkFixtureFileURL(createRequire(import.meta.url).resolve("tsx")).href;
+const tsxLoader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true })));
@@ -87,6 +86,36 @@ function expectRecoverableToolError(
 }
 
 describe("orchestration control MCP", () => {
+  it.each([
+    { role: "Git Main", agent: "main", kind: "main", canPublish: false },
+    { role: "Git-off Main", agent: "main", kind: "main", canPublish: true },
+    { role: "Git member", agent: "writer", kind: "worker", canPublish: true }
+  ] as const)("matches $role publication guidance, discovery and live calls", async ({ agent, kind, canPublish }) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-publication-scope-"));
+    roots.push(root);
+    const control = { stagingPath: path.join(root, "actions.json"), capability: "capability-test-secret",
+      stateVersion: 4, candidates: ["writer"], allowUserIntervention: false, decisionBy: "main" as const,
+      canComplete: kind === "main", ...(canPublish ? {} : { allowArtifactPublication: false }),
+      ...(kind === "worker" ? { allowAgentGitActions: true } : {}) };
+    const identity = { projectId: "project", projectPath: root, agent, kind, invocationId: "turn", workspacePath: root };
+    const settings = JSON.parse(serializeInvocationControlContext(control, identity));
+    await fs.writeFile(path.join(root, "report.md"), "Final result");
+    const [list, call] = await runMcp(settings, [{ id: 1, method: "tools/list" },
+      { id: 2, method: "tools/call", params: { name: "publish_artifact", arguments: {
+        callId: "report", path: "report.md", title: "Report", kind: "document", description: "Final result" } } }]);
+    const names = (list.result as { tools: { name: string }[] }).tools.map(tool => tool.name);
+    expect(names).toEqual(visibleToolNamesForPrompt(control, kind));
+    expect(names.includes("publish_artifact")).toBe(canPublish);
+    if (kind === "main") expect(names).toEqual(expect.arrayContaining(["route_to_agent", "select_display", "complete_project", "finish_task"]));
+    if (canPublish) {
+      expect(call.result).not.toHaveProperty("isError", true);
+      expect(JSON.parse(await fs.readFile(control.stagingPath, "utf8"))).toMatchObject([{ action: { tool: "publish_artifact" } }]);
+    } else {
+      expectRecoverableToolError(call, "requires a member execution");
+      await expect(fs.stat(control.stagingPath)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  });
+
   it.each([false, true])("grants apply_workflow to an authorized user conversation and returns its publication status (%s)", async allowed => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-conversation-proposal-")); roots.push(root);
     const projectId = String(context(root).projectId), projectPath = path.join(root, projectId);
@@ -194,7 +223,7 @@ describe("orchestration control MCP", () => {
       requestedAt: "2026-11-04T05:40:51.164Z", status: "requested", memoryPath: path.join(root, "agent-memory/branch/Memory.md") };
     const service = new ControlActionService({ projectId: String(settings.projectId), agent: "branch", invocationId: String(settings.invocationId),
       stateVersion: Number(settings.stateVersion), capability: "capability-test-secret", stagingPath: String(settings.stagingPath),
-      revalidate: async () => saved ? facts : undefined });
+      revalidate: async () => saved ? facts : undefined, onResult: async () => "f".repeat(64) });
     const bridge = await startControlActionBridge(service, root);
     try {
       const [response] = await runMcp({ ...settings, bridgePath: bridge.endpoint.path, bridgeHost: bridge.endpoint.host, bridgePort: bridge.endpoint.port }, [
@@ -202,6 +231,11 @@ describe("orchestration control MCP", () => {
       ]);
       expect(response.result.isError).not.toBe(true);
       expect(response.result.structuredContent).toMatchObject({ status: saved ? "recorded" : "staged", result: saved ? facts : null });
+      const structured = response.result.structuredContent;
+      expect(structured.receipt).toBe(`[OpenFARS result ${"f".repeat(64)}]`);
+      expect(structured.nextAction).toContain(saved ? "Do not repeat finish_task" : "Persistence is unconfirmed");
+      expect(structured.nextAction).toContain("Return your final handoff");
+      expect(response.result.content[0].text).toContain(structured.nextAction);
       expect(response.result.content[0].text).toContain(saved ? "Existing completion record reused" : "persistence is unconfirmed");
       if (saved) expect(response.result.content[0].text).toContain(facts.memoryPath);
     } finally { await bridge.close(); }
@@ -380,6 +414,43 @@ describe("orchestration control MCP", () => {
     expectRecoverableToolError(responses[0], "invocation authoring authority");
     await expect(fs.access(settings.stagingPath as string)).rejects.toThrow();
   });
+  it("normalizes an absolute deliverable only inside the bound workspace before staging", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "publication-workspace-mcp-"));
+    roots.push(root);
+    const dir = path.join(root, "workspaces");
+    await fs.mkdir(path.join(dir, "results"), { recursive: true });
+    const report = path.join(dir, "results", "report.md");
+    const adjacent = path.join(root, "workspaces-other");
+    await fs.mkdir(adjacent);
+    const external = path.join(adjacent, "report.md");
+    for (const file of [report, external, path.join(dir, "Memory.md")]) await fs.writeFile(file, "fixture");
+    await fs.symlink(external, path.join(dir, "linked.md"));
+    await fs.symlink(path.join(dir, "Memory.md"), path.join(dir, "alias.md"));
+    const paths = [report, path.join(await fs.realpath(dir), "results", "report.md"), external,
+      path.join(dir, "linked.md"), path.join(dir, "Memory.md"), dir + "/../workspaces/results/report.md", path.join(dir, "alias.md")];
+    const responses = await runMcp(context(root, { workspacePath: dir }), paths.map((item, i) => ({
+      id: i + 1, method: "tools/call", params: { name: "publish_artifact", arguments: {
+        callId: "publish-" + i, path: item, title: "Report", kind: "document", description: "Final result"
+      } }
+    })));
+    const byId = new Map(responses.map(entry => [entry.id, entry]));
+    for (const id of [3, 4, 5, 6, 7]) expectRecoverableToolError(byId.get(id));
+    const actions = JSON.parse(await fs.readFile(path.join(root, "actions.json"), "utf8")) as ControlActionEnvelope[];
+    expect(actions.map(({ action }) => action)).toEqual([0, 1].map(() => expect.objectContaining({
+      tool: "publish_artifact", path: "results/report.md"
+    })));
+    const stagingPath = path.join(root, "display.json");
+    const shown = await runMcp(context(root, { workspacePath: dir, kind: "main", agent: "main", stagingPath }), [
+      { id: 1, method: "tools/call", params: { name: "select_display", arguments: {
+        callId: "display", primary: { agent: "branch", path: report, title: "Report" },
+        items: [{ agent: "branch", path: "results/report.md", title: "Report" }]
+      } } }
+    ]);
+    expect(shown[0].result).not.toMatchObject({ isError: true });
+    const selected = JSON.parse(await fs.readFile(stagingPath, "utf8"));
+    expect(selected[0].action).toMatchObject({ primary: { path: "results/report.md" }, items: [{ path: "results/report.md" }] });
+  });
+
   it("rejects internal memory and carries an explicit Git publication correction through real MCP", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "publication-correction-mcp-")); roots.push(root);
     await fs.mkdir(path.join(root, "agent-memory", "branch"), { recursive: true });
@@ -603,6 +674,26 @@ describe("orchestration control MCP", () => {
     expect(actions[0]!.callId).toBe("retry");
     expect(actions[0]!.action).toEqual({ tool: "coordinate_group_task", groupRunId: "run-G", coordinatorEpoch: 7,
       arrivalRequestId: "failed", operation: "retry", rationale: args.rationale });
+  });
+
+  it("permits a delayed attempt only for the Gate arrival explicitly assigned to this manager", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "scoped-gate-delay-")); roots.push(root);
+    const runContext = context(root, { agent: "main", kind: "main", collaboration: {
+      role: "scoped-main", nodeRunId: "node-G", groupRunId: "run-G", coordinatorEpoch: 7, memberNodeIds: [], routeCandidates: [],
+      failedArrivalRequestIds: ["review", "ordinary"], allowReconfiguration: false,
+      recoveryOptions: [
+        { arrivalRequestId: "review", allowedOperations: ["retry", "wait"], blockedOperations: {}, repairNodeIds: [] },
+        { arrivalRequestId: "ordinary", allowedOperations: ["retry"], blockedOperations: {}, repairNodeIds: [] }
+      ] } });
+    const call = (id: number, arrivalRequestId: string) => ({ id, method: "tools/call", params: { name: "coordinate_group_task",
+      arguments: { callId: `wait-${id}`, groupRunId: "run-G", coordinatorEpoch: 7, arrivalRequestId,
+        operation: "wait", rationale: "The archive is temporarily unavailable. Check for the source again later." } } });
+    const results = await runMcp(runContext, [{ id: 0, method: "tools/list" }, call(1, "ordinary"), call(2, "review")]);
+    const tool = (results[0].result as any).tools.find((item: any) => item.name === "coordinate_group_task");
+    expect(tool.inputSchema.properties.operation.enum).toEqual(["retry", "wait"]);
+    expect((results[1].result as any).structuredContent.error.invalidField).toBe("operation");
+    expect(JSON.parse(await fs.readFile(String(runContext.stagingPath), "utf8")))
+      .toMatchObject([{ action: { arrivalRequestId: "review", operation: "wait" } }]);
   });
 
   it("advertises exact per-failure recovery choices and rejects unavailable actions with actionable facts", async () => {
@@ -1277,7 +1368,11 @@ describe("orchestration control MCP", () => {
       expect(response?.result).not.toMatchObject({ isError: true });
       expect(response?.result).toMatchObject({ structuredContent: staged });
       const content = (response!.result as { content: Array<{ type: string; text: string }> }).content;
-      expect(JSON.parse(content[0]!.text)).toEqual(staged);
+      const route = JSON.parse(content[0]!.text);
+      expect(route).toMatchObject({ ...staged, target: id === 5 ? "review" : "writing" });
+      expect(route.nextAction).toContain("Commit happens after you return this turn");
+      expect(route.nextAction).toContain("only if required and still missing");
+      expect((response!.result as { structuredContent: unknown }).structuredContent).toEqual(route);
       expect(content.map(item => item.text).join("\n")).toContain("staged for atomic invocation commit");
     }
     expectRecoverableToolError(byId.get(6), "request_user is not allowed");
@@ -1345,7 +1440,7 @@ describe("orchestration control MCP", () => {
       ?.inputSchema as {
         properties?: { assignment?: { maxLength?: number; description?: string } };
       };
-    expect(routeSchema.properties?.assignment).toMatchObject({ maxLength: 20_000 });
+    expect(routeSchema.properties?.assignment).toMatchObject({ maxLength: 100_000 });
     expect(routeSchema.properties?.assignment?.description).toContain(
       "never restate or alter them"
     );
@@ -1406,7 +1501,44 @@ describe("orchestration control MCP", () => {
     ]);
   });
 
-  it("uses the captured weak-branch snapshot for schema and action validation", async () => {
+  it("retains one discovered route definition across workflow nodes, roles and scoped routes", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-stable-route-"));
+    roots.push(root);
+    const group = { nodeRunId: "node-G", groupRunId: "run-G", coordinatorEpoch: 7,
+      memberNodeIds: [], routeCandidates: ["writer"], sourceArrivalRequestId: "arrival",
+      failedArrivalRequestIds: [], allowReconfiguration: false };
+    const cases = [
+      { agent: "main", kind: "main", candidates: ["writer", "modeler"] },
+      { agent: "main", kind: "main", candidates: ["curator", "modeler", "auditor", "writer"] },
+      { agent: "branch", kind: "worker", candidates: ["writer", "review"] },
+      { agent: "leader", kind: "worker", collaboration: { ...group, role: "scoped-leader" } },
+      { agent: "main", kind: "main", collaboration: { ...group, role: "scoped-main" } }
+    ];
+    const definitions = await Promise.all(cases.map(async settings => {
+      const call = (id: number, args: Record<string, unknown>) => ({
+        id, method: "tools/call", params: { name: "route_to_agent", arguments: { callId: `route-${id}`, ...args } }
+      });
+      const responses = await runMcp(context(root, settings), [
+        { id: 1, method: "tools/list" },
+        call(2, { target: "unavailable", assignment: "Check results", rationale: "Review results" }),
+        call(3, { target: "writer" }),
+        ...(settings.collaboration ? [call(4, { target: "writer", rationale: "Review results", context: "unsupported" })] : [])
+      ]);
+      const tools = (responses[0]!.result as { tools: { name: string }[] }).tools;
+      const advertised = tools.filter(tool => tool.name === "route_to_agent");
+      expect(advertised).toHaveLength(1);
+      expectRecoverableToolError(responses[1], settings.collaboration ? "outside the current scoped graph" : "current route candidate");
+      expectRecoverableToolError(responses[2], settings.kind === "main" && !settings.collaboration ? "assignment" : "rationale");
+      if (settings.collaboration) expectRecoverableToolError(responses[3], "unexpected argument: context");
+      return advertised[0];
+    }));
+    expect(definitions[0]).toMatchObject({ inputSchema: {
+      required: ["callId", "target"], properties: { target: { type: "string" } }
+    } });
+    for (const definition of definitions.slice(1)) expect(definition).toEqual(definitions[0]);
+  });
+
+  it("checks routes against the captured weak-branch snapshot when the action is called", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-orch-mcp-weak-"));
     roots.push(root);
     const responses = await runMcp(context(root, {
@@ -1433,10 +1565,10 @@ describe("orchestration control MCP", () => {
       { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "route_to_agent", arguments: { callId: "inside", target: "finish", assignment: "Schedule autonomous termination review." } } }
     ]);
     const byId = new Map(responses.filter((message) => typeof message.id === "number").map((message) => [message.id as number, message]));
-    const tools = (byId.get(1)?.result as { tools: Array<{ name: string; inputSchema: { properties?: { target?: { enum?: string[] } } } }> }).tools;
+    const tools = (byId.get(1)?.result as { tools: Array<{ name: string; inputSchema: { properties?: { target?: { type: string } } } }> }).tools;
     expect(tools.map(({ name }) => name)).toEqual(["finish_task", "route_to_agent", "publish_artifact", "select_display"]);
-    expect(tools.find(({ name }) => name === "route_to_agent")?.inputSchema.properties?.target?.enum)
-      .toEqual(["writing", "finish"]);
+    expect(tools.find(({ name }) => name === "route_to_agent")?.inputSchema.properties?.target)
+      .toEqual({ type: "string" });
     for (const id of [2, 3, 4]) expectRecoverableToolError(byId.get(id));
     expect(byId.get(5)?.error).toBeUndefined();
     expect(JSON.parse(await fs.readFile(path.join(root, "actions.json"), "utf8")))

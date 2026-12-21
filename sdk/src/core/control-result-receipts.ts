@@ -111,6 +111,9 @@ export function controlResultDisplayText(envelope: ControlActionEnvelope, result
   if (envelope.action.tool === "route_to_agent") {
     return `${controlResultText(envelope, result, receiptId)} Return this turn after any remaining required actions. The workflow state reports downstream execution separately.`;
   }
+  if (envelope.action.tool === "coordinate_group_task" || envelope.action.tool === "assign_group_tasks") {
+    return `${controlResultText(envelope, result, receiptId)} The workflow scheduler can dispatch members only after you return this turn. Do not wait, sleep, poll, duplicate the action or spawn substitutes. Stage any other independent actions for this round, call finish_task once if still needed, then return.`;
+  }
   if (envelope.action.tool === "request_group_integration" && result && typeof result === "object" && "status" in result) {
     return `${receiptId ? `${controlResultMarker(receiptId)}\n` : ""}Integration dispatch result: ${JSON.stringify(result)}. Queued is a durable execution request, not proof that the Agent started or that Git succeeded. The execution timeline and subsequent coordination results report actual start, return or failure.`;
   }

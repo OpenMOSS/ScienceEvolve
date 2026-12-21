@@ -4,8 +4,10 @@ import path from "node:path";
 import { getModels, getProviders } from "@earendil-works/pi-ai";
 import { parse as parseToml } from "smol-toml";
 import { parse as parseYaml } from "yaml";
-import { AGENT_PROTOCOLS, normalizeGatewayInput, type AgentHarness, type AgentProtocol, type GatewayInput } from "../core/agent-runtime.js";
-const HARNESS_NATIVE_PROTOCOL: Record<AgentHarness, AgentProtocol> = { codex: "responses", pi: "chat-completions", dsh: "chat-completions" };
+import { AGENT_PROTOCOLS, normalizeGatewayInput, type AgentHarness, type GatewayProtocol, type GatewayInput } from "../core/agent-runtime.js";
+
+// Native API-key importers only. Antigravity uses an explicitly bound upstream gateway.
+const HARNESS_NATIVE_PROTOCOL: Record<AgentHarness, GatewayProtocol> = { codex: "responses", pi: "chat-completions", dsh: "chat-completions" };
 
 type Obj = Record<string, unknown>;
 const obj = (value: unknown): Obj => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Obj : {};
@@ -29,11 +31,12 @@ async function read(file: string, optional = false): Promise<unknown> {
     return JSON.parse(source);
   } catch { throw new Error(`Invalid native profile file: ${path.basename(file)}`); }
 }
-function protocol(value: unknown, fallback: AgentProtocol): AgentProtocol {
+function protocol(value: unknown, fallback: GatewayProtocol): GatewayProtocol {
   if (value === undefined) return fallback;
   const mapped = value === "openai-responses" ? "responses" : value === "openai-completions" ? "chat-completions" : value;
-  if (!AGENT_PROTOCOLS.includes(mapped as AgentProtocol)) throw new Error("Unsupported native gateway protocol");
-  return mapped as AgentProtocol;
+  const upstream = AGENT_PROTOCOLS.find((candidate) => candidate === mapped);
+  if (!upstream) throw new Error("Unsupported native gateway protocol");
+  return upstream;
 }
 function selectProvider(providers: Obj, selected: unknown): [string, Obj] {
   const id = str(selected) ?? (Object.keys(providers).length === 1 ? Object.keys(providers)[0] : undefined);

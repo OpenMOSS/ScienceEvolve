@@ -1487,6 +1487,27 @@ describe("Resumable project Stop receipts", () => {
     expect(next.eventsAfter("project-1", 0).filter((event) => event.type === "runtime.activity.started")).toHaveLength(5);
   });
 
+  it("uses closure of the actual Main resident to authorize search tree takeover", async () => {
+    const { database } = await stateFixture();
+    createProject(database);
+    const projectId = "project-1", nodeRunId = "main-exploration";
+    database.activateNode({ projectId, nodeRunId, node: { kind: "agent", nodeId: "main", agentId: "main" },
+      activationRequestId: "activate-main", inputSnapshotRef: "original-context", activatedByAgentId: "main", workflowRevision: 1 });
+    const scope = { projectId, nodeRunId, agentId: "main", coordinatorEpoch: 1, invocationId: "exploring-main" };
+    const actor = { kind: "agent" as const, agentId: "main", invocationId: scope.invocationId, role: "main" as const, coordinatorEpoch: 1 };
+    const stopped = (subject = actor) => database.searchTreeClaimStopped(projectId, { actor: subject, at: new Date().toISOString() });
+    database.appendEvent({ ...scope, type: "main.route.attempt", payload: { attempt: 1 } });
+    expect(stopped()).toBe(false);
+    database.startRuntimeActivity({ ...scope, kind: "resident", phase: "resident:starting" });
+    database.startRuntimeActivity({ ...scope, kind: "turn", phase: "model:running" });
+    database.closeRuntimeActivity({ ...scope, kind: "turn", outcome: "completed" });
+    expect(stopped()).toBe(false);
+    database.closeRuntimeActivity({ ...scope, kind: "resident", outcome: "completed" });
+    expect(stopped()).toBe(true);
+    expect(stopped({ ...actor, invocationId: "unknown" })).toBe(false);
+    expect(stopped({ ...actor, coordinatorEpoch: 2 })).toBe(false);
+  });
+
   it("applies the trusted project stop receipt to old independent Main activity across Resume and later calls", async () => {
     const { database } = await stateFixture(); createProject(database);
     const projectId = "project-1", nodeRunId = "stopped-independent-main";

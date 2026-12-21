@@ -63,6 +63,10 @@ export async function scanWorkspace(root: string): Promise<{ files: WorkspaceFil
   return { files: files.sort((a, b) => a.path.localeCompare(b.path)), incomplete };
 }
 
+export function unchangedWorkspaceFile(before: WorkspaceFileStamp | undefined, file: WorkspaceFileStamp): boolean {
+  return before?.size === file.size && before.modifiedAt === file.modifiedAt;
+}
+
 /** An immutable metadata manifest, not a claim that workspace bytes are frozen. */
 export async function buildWorkspaceManifest(
   root: string,
@@ -76,7 +80,7 @@ export async function buildWorkspaceManifest(
   let incomplete = scanned.incomplete;
   for (const file of scanned.files) {
     const before = previous.get(file.path);
-    if (before?.size === file.size && before.modifiedAt === file.modifiedAt) continue;
+    if (unchangedWorkspaceFile(before, file)) continue;
     if (file.size > remainingBytes) {
       files.push({ ...file, error: "hash_budget_exceeded" });
       incomplete = true;

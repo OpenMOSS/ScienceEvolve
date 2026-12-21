@@ -94,6 +94,7 @@ export function serializeInvocationControlContext(
     allowAgentOrchestrationReconfiguration:
       control.allowAgentOrchestrationReconfiguration === true,
     allowWorkflowReconfiguration: control.allowWorkflowReconfiguration === true,
+    ...(control.allowArtifactPublication === false ? { allowArtifactPublication: false } : {}),
     allowAgentGitActions: control.allowAgentGitActions === true,
     ...(control.terminalPushObservation ? { terminalPushObservation: control.terminalPushObservation } : {}),
     ...(control.terminalPushCoordination ? { terminalPushCoordination: control.terminalPushCoordination } : {}),
@@ -191,6 +192,10 @@ export function agentEnvironment(
       environment.ANTHROPIC_BASE_URL = gatewaySnapshot.url;
       environment.ANTHROPIC_AUTH_TOKEN = gatewaySnapshot.apiKey;
       delete environment.ANTHROPIC_API_KEY;
+    } else if (protocol === "gemini") {
+      environment.GOOGLE_GEMINI_BASE_URL = gatewaySnapshot.url;
+      environment.GEMINI_API_KEY = gatewaySnapshot.apiKey;
+      delete environment.GOOGLE_API_KEY;
     } else {
       environment.OPENAI_BASE_URL = gatewaySnapshot.url;
       environment.OPENAI_API_KEY = gatewaySnapshot.apiKey;
@@ -368,6 +373,7 @@ function scrubProviderEnvironment(
   for (const key of new Set([
     "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID",
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+    "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL",
     "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_ENDPOINT",
     "DEEPSEEK_API_KEY", "SII_API_KEY", "AIGW_API_KEY", "AIGW_BASE_URL",
     "SCIENCEEVOLVE_GATEWAY_API_KEY", "SCIENCEEVOLVE_GATEWAY_ID",

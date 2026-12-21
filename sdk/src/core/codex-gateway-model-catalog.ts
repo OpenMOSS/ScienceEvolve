@@ -28,7 +28,8 @@ export function selectCodexGatewayModelTemplate(
 export async function prepareCodexGatewayModelCatalog(
   executable: string,
   model: string,
-  runtimePath: string
+  runtimePath: string,
+  { inlineTools = false }: { inlineTools?: boolean } = {}
 ): Promise<string | undefined> {
   const script = /\.(?:[cm]?js)$/i.test(executable);
   const command = script ? process.execPath : executable;
@@ -52,15 +53,27 @@ export async function prepareCodexGatewayModelCatalog(
   if (!Array.isArray(models)) throw new Error("Installed Codex model catalog requires a models array");
   const template = selectCodexGatewayModelTemplate(models, model);
   const known = template.slug === model ? template : undefined;
-  if (known && known.use_responses_lite !== true && known.tool_mode !== "code_mode_only") return undefined;
-  const selected = known ?? { ...template, slug: model, display_name: model,
+  if (!inlineTools && known && known.use_responses_lite !== true && known.tool_mode !== "code_mode_only") return undefined;
+  // The template supplies Codex's instructions and shell, not evidence that an
+  // external Responses bridge accepts GPT's grammar tools or deferred MCP lookup.
+  // Keep file operations via exec_command and expose MCP functions directly.
+  const selected = known ?? {
+    ...template,
+    slug: model, display_name: model,
     supported_reasoning_levels: [], default_reasoning_level: null,
-    supports_reasoning_summary_parameter: false, input_modalities: ["text"] };
+    supports_reasoning_summary_parameter: false, input_modalities: ["text"],
+    support_verbosity: false, default_verbosity: null,
+    supports_image_detail_original: false, web_search_tool_type: "text",
+    apply_patch_tool_type: null, experimental_supported_tools: [],
+    supports_search_tool: false
+  };
   const outputPath = path.join(runtimePath, "codex-gateway-model-catalog.json");
   await fs.writeFile(outputPath, JSON.stringify({ models: [{
     ...selected,
     use_responses_lite: false,
-    tool_mode: null
+    tool_mode: null,
+    // Inline the assistant's small MCP tool set. Native web_search is independent.
+    ...(inlineTools ? { supports_search_tool: false } : {})
   }] }), { encoding: "utf8", mode: 0o600 });
   return outputPath;
 }

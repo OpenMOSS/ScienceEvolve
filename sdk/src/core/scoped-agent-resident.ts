@@ -1,4 +1,5 @@
 import type { AgentRunResult } from "./types.js";
+import { ResidentLaunchPreparationError } from "./harness-runtime/errors.js";
 import { redactTrace } from "./utils.js";
 import { superviseTask, supervisionError, supervisionHandoff, taskRepairPrompt, type TaskSupervisionInput } from "./task-supervision.js";
 import type { CollaborationResidentLauncher, CollaborationResidentOpenInput } from "./collaboration-runtime.js";
@@ -43,22 +44,24 @@ export class ResidentScopedAgentTurnInvoker implements ScopedAgentTurnInvoker {
       if (typeof open.initialTask !== "string")
         throw new Error("Scoped task is missing its exact source-authored messages");
     } catch (error) {
-      const diagnostic = nativeFailureDiagnostic(error);
-      throw new ScopedAgentTurnFailure(`Scoped resident preparation failed before launch: ${diagnostic.reason}`, true, { cause: error }, {
-        phase: "prepare", executionId: input.execution.id, agentId: input.execution.agentId,
-        ownershipEpoch: input.execution.ownershipEpoch, invocationId: input.invocationId, ...diagnostic
-      });
+      throw preparationFailure(input, error);
     }
     let opened = false;
     const priorOpened = open.onOpened;
     let handle: Awaited<ReturnType<CollaborationResidentLauncher["open"]>>;
     try {
       handle = await this.launcher.open({ ...open, onOpened: async () => {
-        await priorOpened?.();
-        input.onOpened();
         opened = true;
+        await priorOpened?.();
+        await input.onOpened();
       } });
     } catch (error) {
+      if (!opened && error instanceof ResidentLaunchPreparationError && error.matches({
+        projectId: input.execution.projectId, executionId: input.execution.id, ownershipEpoch: input.execution.ownershipEpoch,
+        invocationId: input.invocationId, runtimePath: input.runtimePath
+      })) {
+        throw preparationFailure(input, error.cause);
+      }
       // An open rejection alone is not a process-stop proof. The supervisor
       // may have started native children before a later setup step failed.
       const diagnostic = nativeFailureDiagnostic(error);
@@ -152,6 +155,14 @@ export class ResidentScopedAgentTurnInvoker implements ScopedAgentTurnInvoker {
       throw new Error("Scoped native request changed its fixed Agent/session, invocation or local control authority");
     }
   }
+}
+
+function preparationFailure(input: ScopedAgentTurnInput, cause: unknown): ScopedAgentTurnFailure {
+  const diagnostic = nativeFailureDiagnostic(cause);
+  return new ScopedAgentTurnFailure(`Scoped resident preparation failed before launch: ${diagnostic.reason}`, true, { cause }, {
+    phase: "prepare", executionId: input.execution.id, agentId: input.execution.agentId,
+    ownershipEpoch: input.execution.ownershipEpoch, invocationId: input.invocationId, stopProof: "not-started", ...diagnostic
+  });
 }
 
 /** The original Agent/Leader needs the actual technical cause, not only the

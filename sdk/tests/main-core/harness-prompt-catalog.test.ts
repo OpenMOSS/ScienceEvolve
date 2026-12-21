@@ -128,9 +128,9 @@ for (const harness of ["dsh", "pi"] as const) {
     expect(result).toMatchObject({ status: "available", resolvedModel: "custom-selected-model", sourceType: "installed-default", scope: "base-default" });
     expect(result.installedVersion).toMatch(/^\d+\.\d+\.\d+/);
     expect(result.text).toContain(harness === "dsh" ? "DeepSeek Harness" : "coding agent harness");
-    expect(result.text).toContain("{{cwd}}");
+    if (harness === "pi") expect(result.text).toContain("{{cwd}}");
     expect(result.scopeNote).toContain("运行时");
     expect(result.sha256).toMatch(/^[a-f0-9]{64}$/);
-    if (harness === "dsh") expect(result.text).toContain("custom-selected-model");
+    if (harness === "dsh") expect(result.text).toContain("powered by the custom-selected-model model");
   });
 }

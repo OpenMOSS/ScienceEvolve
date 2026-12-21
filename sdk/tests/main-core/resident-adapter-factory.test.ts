@@ -11,6 +11,8 @@ import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse as parseToml } from "smol-toml";
 import { NATIVE_PROCESS_SUPPORT_ENV } from "../../src/core/harness-runtime/native-processes.js";
+import { SearchTreeStore } from "../../src/core/search-tree.js";
+import { participationSummary } from "../../src/core/search-tree-participation.js";
 import { AgentContextSources, publishAgentContextIndex } from "../../src/core/agent-context-index.js";
 import type { AgentPermission, AgentRunRequest, AuthoritativeWorkflowFiles } from "../../src/core/types.js";
 import { cloneAgentOrchestrationTemplate } from "../../src/core/agent-orchestration.js";
@@ -47,6 +49,7 @@ import type {
   ResidentTurn
 } from "../../src/core/harness-runtime/resident-lease.js";
 import { HarnessRuntimeFacade } from "../../src/core/harness-runtime/runtime.js";
+import { HarnessRuntimeError, ResidentOutputTruncatedError, ResidentTurnRetryableError, transientHarnessFailure } from "../../src/core/harness-runtime/errors.js";
 import { createProductionCollaborationResidentLauncher } from "../../src/core/collaboration-resident-launcher.js";
 import { ResidentScopedAgentTurnInvoker } from "../../src/core/scoped-agent-resident.js";
 import type { ScopedAgentTurnInput } from "../../src/core/scoped-agent-execution.js";
@@ -303,11 +306,17 @@ describe.runIf(process.platform === "linux")("openBuiltinResidentAdapter", () =>
       expect(messages.join("\n")).not.toContain("项目入口：");
     } finally { await handle.close(); }
   }, 30_000);
-  it.each(["codex", "pi", "dsh"])("automatically continues the same %s task after a terminal gateway failure", async harnessId => {
+  it.each([
+    ["codex", "MODEL_RATE_LIMITED"],
+    ["codex", "PROTOCOL_TOOL_ARGUMENTS_INVALID"],
+    ["pi", "PROTOCOL_TOOL_ARGUMENTS_INVALID"],
+    ["dsh", "PROTOCOL_TOOL_ARGUMENTS_INVALID"]
+  ] as const)("automatically continues the same %s task after %s", async (harnessId, errorCode) => {
     const native = harnessId === "codex" ? new CodexAdapter() : harnessId === "pi" ? new PiAdapter() : new DshAdapter();
     const fixture = await createFixture(harnessId, native);
+    const nativeError = errorCode === "MODEL_RATE_LIMITED" ? "unexpected status 429 Too Many Requests" : "temporary gateway failure";
     const source = fakeSource(harnessId)
-      .replace("status:'completed',items:", "status:n===1?'failed':'completed',error:{message:'temporary gateway failure'},items:")
+      .replace("status:'completed',items:", `status:n===1?'failed':'completed',error:{message:${JSON.stringify(nativeError)}},items:`)
       .replace("is_error:false", "is_error:n===1")
       .replace("type:'agent_end',sessionId:sid", "type:'agent_end',sessionId:sid,messages:[{role:'assistant',stopReason:n===1?'error':'stop',errorMessage:'temporary gateway failure',content:[]}]")
       .replace("reason:{kind:'completed'}", "reason:{kind:n===1?'error':'completed'}");
@@ -315,7 +324,7 @@ describe.runIf(process.platform === "linux")("openBuiltinResidentAdapter", () =>
     const configured = configuredAdapter(harnessId, fixture.launch.executable);
     const facade = new HarnessRuntimeFacade({ adapters: harnessId === "codex" ? [configured] : [new CodexAdapter(), configured] });
     const prepared = await highLevelInput(fixture, async () => undefined);
-    const recovery: Array<{ phase: string; attempt: number }> = [], waits: boolean[] = [], inputs: string[] = [];
+    const recovery: Array<{ phase: string; attempt: number; errorCode: string }> = [], waits: boolean[] = [], inputs: string[] = [];
     const boundaries: Array<[string, boolean]> = [];
     prepared.request.onResidentTurnActivity = activity => { boundaries.push([activity.inputId, activity.active]); };
     prepared.request.onHarnessRecovery = async event => { recovery.push(event); };
@@ -324,7 +333,7 @@ describe.runIf(process.platform === "linux")("openBuiltinResidentAdapter", () =>
     const adapter = new HarnessRuntimeResidentAdapter({ runtime: facade, recoveryDelayMs: () => 0,
       routeFactory: async () => {
         const route = await openTestInvocationRoute(configured.descriptor.nativeProtocol, `recovery-route-${routes.length}`);
-        if (!routes.length) route.getFailure = () => ({ code: "PROTOCOL_TOOL_ARGUMENTS_INVALID",
+        if (!routes.length && errorCode === "PROTOCOL_TOOL_ARGUMENTS_INVALID") route.getFailure = () => ({ code: "PROTOCOL_TOOL_ARGUMENTS_INVALID",
           message: "Gateway returned malformed JSON", sourceProtocol: configured.descriptor.nativeProtocol,
           targetProtocol: "chat-completions", model: "neutral-test-model" });
         routes.push(route);
@@ -339,7 +348,7 @@ describe.runIf(process.platform === "linux")("openBuiltinResidentAdapter", () =>
       const result = await handle.submit({ inputId: "original-input", invocationId: prepared.request.invocationId, prompt: "Finish the original task" });
       expect(result.handoff).toContain("-2");
       expect(inputs).toEqual(["original-input", "original-input:gateway-recovery:1"]);
-      expect(recovery.map(event => [event.phase, event.attempt])).toEqual([["waiting", 1], ["recovered", 1]]);
+      expect(recovery.map(event => [event.phase, event.attempt, event.errorCode])).toEqual([["waiting", 1, errorCode], ["recovered", 1, errorCode]]);
       expect(waits).toEqual([true, false]);
       expect(boundaries).toEqual([["original-input", true], ["original-input", false],
         ["original-input:gateway-recovery:1", true], ["original-input:gateway-recovery:1", false]]);
@@ -1596,7 +1605,7 @@ describe.runIf(process.platform === "linux")("openBuiltinResidentAdapter", () =>
   )(
     "recovers an actual never-input Pi reservation through production I/H (restart=$restart, cancellation=$cancelBeforeClose)", async ({ restart, cancelBeforeClose }) => {
       const fixture = await createFixture("pi", new PiAdapter(), "delivery", "workspace", true);
-      const executable = path.resolve("../harness/pi/node_modules/@mariozechner/pi-coding-agent/dist/cli.js");
+      const executable = path.resolve("../harness/pi/node_modules/.bin/pi");
       let published: SessionRef | undefined;
       const prepared = await highLevelInput(fixture, async session => { published = session; });
       const makeRuntime = () => {
@@ -1948,7 +1957,7 @@ describe.runIf(process.platform === "linux")("openBuiltinResidentAdapter", () =>
     });
   }, 30_000);
 
-  it.runIf(process.env.OPENFARS_NATIVE_CODEX_TESTS === "1")("opens a context list and one selected detail through the actual Codex filesystem MCP", async () => {
+  it.runIf(process.env.OPENFARS_NATIVE_CODEX_TESTS === "1")("opens a context list and one selected detail through the actual Codex native shell", async () => {
     const fixture = await createFixture("codex", new CodexAdapter());
     const sources = new AgentContextSources();
     sources.list("selected-evidence", "Available evidence records", [
@@ -1957,7 +1966,8 @@ describe.runIf(process.platform === "linux")("openBuiltinResidentAdapter", () =>
       { id: "chosen", status: "ready", output: "ON_DEMAND_SELECTED_CONTENT" }
     ]);
     const index = (await publishAgentContextIndex(fixture.launch.spec.inputs.inboxPath, sources.sources))!;
-    const rootId = "read-fixture0000000";
+    fixture.launch.spec.model = "gpt-6.3-astra";
+    fixture.launch.request.project.agents.writer.model = "gpt-6.3-astra";
     const indexRelative = path.relative(fixture.root, index.indexPath).split(path.sep).join("/");
     const directory = path.relative(fixture.root, path.dirname(fixture.launch.spec.inputs.inboxPath)).split(path.sep).join("/");
     const requests: Array<Record<string, any>> = [];
@@ -1986,10 +1996,10 @@ describe.runIf(process.platform === "linux")("openBuiltinResidentAdapter", () =>
           if (Array.from({ length: 64 }, (_, index) => `unused-${index}`).every(id => input.includes(id))) throw new Error("Initial input repeated the entire historical index");
           if (!input.includes('chosen')) throw new Error("Initial native index hid the chosen entry");
         }
-        const namespace = body.tools.find((tool: any) => tool.type === "namespace" && tool.name === "mcp__openfars_filesystem_authority");
-        const name = namespace?.tools.find((tool: any) => tool.name === "read_file")?.name
-          ?? body.tools.find((tool: any) => tool.name?.endsWith("read_file"))?.name;
-        if (!name) throw new Error("Native filesystem read_file tool missing");
+        // Delivery exposes native file access. The platform MCP only owns Git.
+        const name = body.tools.find((tool: any) => tool.type === "function" && tool.name === "exec_command")?.name;
+        if (!name) throw new Error("Native shell missing");
+        expect(body.tools).toContainEqual(expect.objectContaining({ type: "custom", name: "apply_patch" }));
         let selectedPath = indexRelative;
         if (n === 2 || n === 3) {
           const returned = [...body.input].reverse().find((item: any) => item.type === "function_call_output");
@@ -2008,11 +2018,12 @@ describe.runIf(process.platform === "linux")("openBuiltinResidentAdapter", () =>
         response.writeHead(200, { "content-type": "text/event-stream" });
         const send = (event: Record<string, unknown>) => response.write(`data: ${JSON.stringify(event)}\n\n`);
         const id = `resp_context_${n}`;
-        const args = JSON.stringify({ rootId, path: selectedPath, maxBytes: 65536 });
+        const filename = path.resolve(fixture.root, selectedPath);
+        if (!filename.startsWith(fixture.root + path.sep) || filename.includes("'")) throw new Error("Unexpected fixture path");
+        const args = JSON.stringify({ cmd: `cat -- '${filename}'`, max_output_tokens: 30000 });
         const item = final
           ? { id: "msg_context", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "selected evidence received", annotations: [] }] }
-          : { id: `fc_context_${n}`, type: "function_call", call_id: `call_context_${n}`, name,
-              ...(namespace ? { namespace: namespace.name } : {}), arguments: args, status: "completed" };
+          : { id: `fc_context_${n}`, type: "function_call", call_id: `call_context_${n}`, name, arguments: args, status: "completed" };
         send({ type: "response.created", response: { id, object: "response", status: "in_progress", output: [] } });
         send({ type: "response.output_item.added", output_index: 0, item: final ? { ...item, content: [] } : { ...item, arguments: "" } });
         if (final) send({ type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: item.id, delta: "selected evidence received" });
@@ -2969,8 +2980,12 @@ describe.runIf(process.platform === "linux")("openBuiltinResidentAdapter", () =>
     for (const [, current] of submittedTurns.mock.calls) {
       expect(current.prompt.startsWith(`Original result notification for ${current.invocationId}`)).toBe(true);
     }
+    const mandate = "Standing resident mandate sentinel";
+    expect(submittedTurns.mock.calls[0][1].prompt.split(mandate)).toHaveLength(2);
+    expect(submittedTurns.mock.calls[1][1].prompt).not.toContain(mandate);
     for (const [, turn] of submittedTurns.mock.calls) {
-      expect(turn.prompt).toContain("Standing resident mandate sentinel");
+      expect(turn.prompt).toContain("本轮 worker writer");
+      expect(turn.prompt).toContain("ScienceEvolve permission mode: " + prepared.request.permission);
       expect(turn.prompt).not.toContain("resident fixture inbox");
       expect(turn.prompt).toContain("项目入口：");
       expect(turn.prompt).not.toContain("Current task Inbox:");

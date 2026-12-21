@@ -1,5 +1,33 @@
 import { expect, it, vi } from "vitest";
 import { startProtocolProxy, type AgentProtocol } from "../../src/core/protocol-router.js";
+import { proxyFailureError } from "../../src/core/harness-runtime/errors.js";
+
+it.each([
+  [402, "insufficient project reservation", "MODEL_INSUFFICIENT_BALANCE"],
+  [403, "insufficient_user_quota", "MODEL_INSUFFICIENT_BALANCE"],
+  [429, "current request in progress", "MODEL_RATE_LIMITED"],
+  [429, "insufficient_quota", "MODEL_INSUFFICIENT_BALANCE"],
+  [400, "Custom tool grammar formats are not supported", "MODEL_TOOL_FORMAT_UNSUPPORTED"],
+  [403, "IP is outside the allowlist", "MODEL_AUTHENTICATION_FAILED"]
+] as const)("classifies a provider %s with '%s' at the request boundary", async (status, message, code) => {
+  const proxy = await startProtocolProxy({
+    sourceProtocol: "responses", targetProtocol: "responses", force: true, gatewayUrl: "https://gateway.invalid/v1",
+    validateGatewayTarget: async () => {}, modelFetch: async () => Response.json({ error: { message } }, { status })
+  });
+  try {
+    const response = await fetch(proxy.baseUrl + "/responses", {
+      method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + proxy.token },
+      body: JSON.stringify({ model: "fixture", input: "test", stream: false })
+    });
+    expect(response.status).toBe(status);
+    const failure = proxy.getFailure()!;
+    expect(proxyFailureError(failure, "codex")).toMatchObject({ code, retryable: code === "MODEL_RATE_LIMITED" });
+    if (code === "MODEL_INSUFFICIENT_BALANCE") {
+      expect(await response.text()).not.toContain(message);
+      expect(failure.message).toBe("模型调用余额不足。");
+    }
+  } finally { await proxy.close(); }
+});
 
 const cases = [
   { source: "chat-completions", path: "/chat/completions", afterHeartbeat: true },

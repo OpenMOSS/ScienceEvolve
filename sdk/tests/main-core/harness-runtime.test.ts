@@ -20,6 +20,8 @@ import { HarnessRuntimeFacade } from "../../src/core/harness-runtime/runtime.js"
 import type { ProtocolProxyOptions } from "../../src/core/protocol-router.js";
 import { SiiExperimentService, siiControlReminders } from "../../src/core/sii-experiments.js";
 import { readCodexNativeNotification } from "../../src/core/harness-runtime/adapters/codex-native-input-history.js";
+import { SearchTreeStore } from "../../src/core/search-tree.js";
+import { cloneAgentOrchestrationTemplate } from "../../src/core/agent-orchestration.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import {
@@ -776,6 +778,44 @@ function runtime(
 }
 
 describe("HarnessRuntimeFacade", () => {
+  it("delivers the actual Workflow and tree through the adapter once, then restores both after native replacement", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "scienceevolve-delivered-")); roots.push(root);
+    const adapter = new FixtureAdapter();
+    const { facade } = runtime(adapter);
+    const current = await request(root);
+    current.project.requirement = "business goal with early acceptance criteria ".repeat(120);
+    current.project.orchestration = cloneAgentOrchestrationTemplate();
+    current.project.orchestration.termination.condition = "verify every latency claim";
+    current.project.searchTree = { root: { name: "latency" }, nodes: [{ id: "audit", name: "latency audit", parentId: "root" }] };
+    await new SearchTreeStore(current.project.id, current.projectPath, false).initialize(current.project.searchTree, current.projectPath);
+    await fs.writeFile(current.inboxPath, "来源：user\n内容：" + current.project.requirement);
+    const run = () => facade.run(current, () => undefined, new AbortController().signal);
+    await run();
+    const first = adapter.contexts[0].spec;
+    expect(first.prompt).toContain("latency audit");
+    expect(first.prompt).toContain("verify every latency claim");
+    expect(first.prompt.split(current.project.requirement)).toHaveLength(2);
+    expect(first.prompt).not.toContain("upstream-secret");
+    current.project.agentSessions = { main: first.session! };
+    await run();
+    expect(adapter.contexts[1].spec.prompt).not.toMatch(/latency audit|verify every latency claim|business goal/);
+    adapter.failNextResume = true;
+    await run();
+    // A retry that retains the original durable session also retains its receipt.
+    expect(adapter.contexts.at(-1)!.spec.prompt).not.toContain("latency audit");
+    current.project.agentSessions = { main: { ...first.session!, generation: 3, nativeId: "fixture-native-replacement" } };
+    await run();
+    const replaced = adapter.contexts.at(-1)!.spec;
+    expect(replaced.prompt).toContain("latency audit");
+    expect(replaced.prompt).toContain(current.project.requirement);
+    expect(replaced.prompt).toContain("verify every latency claim");
+    await run();
+    expect(adapter.contexts.at(-1)!.spec.prompt).not.toContain("latency audit");
+    await adapter.contexts.at(-1)!.onContextCompacted!();
+    await run();
+    expect(adapter.contexts.at(-1)!.spec.prompt).toContain("latency audit");
+  });
+
   it.each([true, false, "history", "history-no-hook", "full", "periodic"] as const)("honors an explicit SII wait and records actual notification receipt without blocking task return (receipt: %s)", async nativeReceipt => {
     const nativeHistory = nativeReceipt === "history" || nativeReceipt === "history-no-hook";
     const hasReceipt = nativeReceipt !== false && nativeReceipt !== "history-no-hook";
@@ -833,6 +873,13 @@ describe("HarnessRuntimeFacade", () => {
         return { threadId: context.spec.session!.nativeId, handoff: "Task pending experiment; continue when notified." +
           (nativeReceipt === "full" ? "retained-scientific-handoff-".repeat(1800) : "") };
       }
+      if (nativeReceipt === "full" && invocations.length === 2) {
+        // Repair the oversized handoff in place before entering the SII wait.
+        expect(context.spec.prompt).toContain("10000");
+        expect(context.spec.session!.nativeId).toBe(invocations[0]!.spec.session!.nativeId);
+        expect(context.spec.session!.generation).toBe(invocations[0]!.spec.session!.generation);
+        return { threadId: context.spec.session!.nativeId, handoff: "Task pending experiment; continue when notified." };
+      }
       expect(context.spec.prompt).not.toContain("Read metrics and validate the result.");
       expect(context.spec.prompt).toContain("sii_get_task_context");
       const notesClient = new Client({ name: "native-agent", version: "1" });
@@ -887,8 +934,9 @@ describe("HarnessRuntimeFacade", () => {
     void running.catch(() => undefined);
     try {
       await Promise.race([vi.waitFor(() => expect(onExperimentWait).toHaveBeenCalledWith(true)), running.then(() => { throw new Error("Task returned before experiment wait"); })]);
-      expect(taskFinished).toBe(false); expect(invocations).toHaveLength(1);
-      await service.refreshNow(); expect(invocations).toHaveLength(1);
+      const beforeWait = nativeReceipt === "full" ? 2 : 1;
+      expect(taskFinished).toBe(false); expect(invocations).toHaveLength(beforeWait);
+      await service.refreshNow(); expect(invocations).toHaveLength(beforeWait);
       if (nativeReceipt === "periodic") {
         await service.mutate(projectPath, doc => { doc.experiments[0]!.nextAgentCheckAt = Date.now() - 1; });
         await vi.waitFor(() => expect(onExperimentWait.mock.calls.map(args => args[0])).toEqual([true, false, true]));
@@ -903,8 +951,8 @@ describe("HarnessRuntimeFacade", () => {
       status = "job_succeeded";
       await service.mutate(projectPath, doc => { doc.experiments[0]!.nextCheckAt = 0; }); await service.refreshNow();
       expect((await running).handoff).toBe("Measured results validated; task complete.");
-      expect(invocations).toHaveLength(nativeReceipt === "periodic" ? 3 : 2); expect(adapter.createdGenerations).toEqual([0]);
-      expect(officialIds).toHaveLength(nativeReceipt === "periodic" ? 5 : nativeReceipt === true || nativeReceipt === "full" ? 3 : 2); expect(new Set(officialIds).size).toBe(officialIds.length);
+      expect(invocations).toHaveLength(nativeReceipt === "periodic" ? 3 : beforeWait + 1); expect(adapter.createdGenerations).toEqual([0]);
+      expect(officialIds).toHaveLength(nativeReceipt === "periodic" ? 5 : nativeReceipt === "full" ? 4 : nativeReceipt === true ? 3 : 2); expect(new Set(officialIds).size).toBe(officialIds.length);
       expect(onExperimentWait.mock.calls.map(args => args[0])).toEqual(nativeReceipt === "periodic" ? [true, false, true, false] : [true, false]);
       const doc = await service.document(projectPath);
       expect(doc.waits).toEqual([]);
@@ -2580,7 +2628,7 @@ describe("HarnessRuntimeFacade", () => {
       "dsh",
       "pi",
       "codex",
-      "dsh",
+      "agy",
       "fixture-five"
     ]);
     expect(facade.nativeProtocol("fixture-five")).toBe("chat-completions");

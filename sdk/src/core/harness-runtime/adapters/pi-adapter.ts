@@ -40,6 +40,26 @@ import { mapPiOfficialEvent } from "./pi-event-mapper.js";
 
 const descriptor = BUILTIN_HARNESS_DESCRIPTORS.find((item) => item.id === "pi")!;
 
+async function piPackageProfile(executable?: string): Promise<"legacy" | "bundled" | undefined> {
+  if (!executable || path.basename(executable) !== "cli.js") return undefined;
+  // Pi 1.x ships its npm binary under dist/bundle, with the SDK still in dist.
+  const entryDir = path.dirname(executable);
+  const bundled = path.basename(entryDir) === "bundle";
+  const dist = bundled ? path.dirname(entryDir) : entryDir;
+  if (path.basename(dist) !== "dist") return undefined;
+  const manifest = path.resolve(dist, "..", "package.json");
+  const raw = await fs.readFile(manifest, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!raw) return undefined;
+  const { name, version } = JSON.parse(raw);
+  if (name === "@earendil-works/pi-coding-agent" && version === "1.10.0") return "bundled";
+  if (!bundled && ((name === "@mariozechner/pi-coding-agent" && version === "0.73.1") ||
+    (name === "@earendil-works/pi-coding-agent" && version === "0.74.2"))) return "legacy";
+  return undefined;
+}
+
 export class PiAdapter extends AdapterBase implements HarnessAdapter {
   readonly resident = {
     protocol: "pi-rpc",
@@ -52,22 +72,10 @@ export class PiAdapter extends AdapterBase implements HarnessAdapter {
   }
 
   async modelProtocols(executable: string | undefined): Promise<readonly HarnessProtocol[]> {
-    // A host may supply a standalone binary or wrapper in place of the packaged Pi.
-    if (executable && path.basename(executable) === "cli.js" && path.basename(path.dirname(executable)) === "dist") {
-      const manifest = path.resolve(path.dirname(executable), "..", "package.json");
-      const raw = await fs.readFile(manifest, "utf8").catch((error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return undefined;
-        throw error;
-      });
-      if (raw) {
-        const { name, version } = JSON.parse(raw);
-        if ((name === "@mariozechner/pi-coding-agent" && version === "0.73.1") ||
-          (name === "@earendil-works/pi-coding-agent" && version === "0.74.2")) {
-          return this.descriptor.supportedProtocols!;
-        }
-      }
-    }
-    return [this.descriptor.nativeProtocol];
+    // Opaque binaries and wrappers must continue to use the portable protocol.
+    return await piPackageProfile(executable)
+      ? this.descriptor.supportedProtocols!
+      : [this.descriptor.nativeProtocol];
   }
 
   createSession(
@@ -121,6 +129,7 @@ export class PiAdapter extends AdapterBase implements HarnessAdapter {
     }
     const { request, spec } = context;
     const runtime = await prepareAdapterRuntime(context, this.descriptor, this.options, {
+      PI_OFFLINE: "1",
       PI_CODING_AGENT_SESSION_DIR: path.join(
         request.projectPath,
         "runtime",
@@ -144,7 +153,8 @@ export class PiAdapter extends AdapterBase implements HarnessAdapter {
       context.route.baseUrl,
       spec.model,
       gatewayModelContextWindow(request, spec.model),
-      route.sourceProtocol
+      route.sourceProtocol,
+      executable
     );
     const sessionRoot = path.join(runtime.home, "sessions");
     const resumedIdentity = spec.session?.durable && spec.session.resumedAt
@@ -220,6 +230,9 @@ export class PiAdapter extends AdapterBase implements HarnessAdapter {
               : undefined;
           }
         }
+        if (frame.type === "agent_settled" && frame.aborted === true) {
+          nativeFailure ??= "Pi turn was aborted";
+        }
         const mapped = mapPiOfficialEvent(frame, route.sourceProtocol);
         if (mapped.length > 0 && !officialSessionId) {
           throw sessionIdentityError(
@@ -231,6 +244,7 @@ export class PiAdapter extends AdapterBase implements HarnessAdapter {
         return mapped;
       },
       onActivity: request.onModelActivity,
+      onContextCompacted: context.onContextCompacted,
       onNativeUserInput: context.onNativeUserInput,
       onEvent: async (event) => {
         await context.onEvent(event);
@@ -248,6 +262,7 @@ export class PiAdapter extends AdapterBase implements HarnessAdapter {
         session: spec.session!,
         rawLogLimitBytes: DEFAULT_RAW_LOG_LIMIT_BYTES,
         adapterEnvironmentKeys: [
+          "PI_OFFLINE",
           "PI_CODING_AGENT_SESSION_DIR",
           "PI_CODING_AGENT_DIR",
           "SCIENCEEVOLVE_WEB_SEARCH_ENABLED",
@@ -525,10 +540,11 @@ export async function preparePiSettings(
   baseUrl: string,
   model: string,
   contextWindow: number,
-  protocol: HarnessProtocol
+  protocol: HarnessProtocol,
+  executable?: string
 ): Promise<void> {
   const budgets = piContextBudgets(contextWindow);
-  await writePiModels(home, baseUrl, model, contextWindow, budgets.maxTokens, protocol);
+  await writePiModels(home, baseUrl, model, contextWindow, budgets.maxTokens, protocol, executable);
   const settingsPath = path.join(home, "settings.json");
   const previous = await fs.readFile(settingsPath, "utf8").then((raw) => JSON.parse(raw) as unknown).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return {};
@@ -553,15 +569,23 @@ export async function preparePiSettings(
 }
 
 export async function writePiModels(
-  home: string, baseUrl: string, model: string, contextWindow: number, maxTokens: number, protocol: HarnessProtocol
+  home: string, baseUrl: string, model: string, contextWindow: number, maxTokens: number, protocol: HarnessProtocol,
+  executable?: string
 ): Promise<void> {
   await fs.mkdir(path.join(home, "sessions"), { recursive: true, mode: 0o700 });
   const document = {
     providers: {
       openfars: {
         baseUrl: protocol === "anthropic-messages" ? baseUrl.replace(/\/v1\/?$/, "") : baseUrl,
-        api: { "chat-completions": "openai-completions", responses: "openai-responses", "anthropic-messages": "anthropic-messages" }[protocol],
-        apiKey: "SCIENCEEVOLVE_GATEWAY_API_KEY",
+        api: protocol === "responses"
+          ? "openai-responses"
+          : protocol === "anthropic-messages"
+            ? "anthropic-messages"
+            : "openai-completions",
+        // Since Pi 0.77 a bare environment name is sent as a literal API key.
+        // Store only the reference, never the invocation token.
+        apiKey: await piPackageProfile(executable) === "legacy"
+          ? "SCIENCEEVOLVE_GATEWAY_API_KEY" : "$SCIENCEEVOLVE_GATEWAY_API_KEY",
         authHeader: true,
         compat: piCompat(protocol),
         models: [{

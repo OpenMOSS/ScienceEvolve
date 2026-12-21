@@ -5,6 +5,7 @@ export interface FailureAttemptEvidence {
   scope: "git" | "resident" | "tool" | "control" | "usage" | "scheduler";
   operation: string;
   status: "failed" | "succeeded";
+  errorCode?: string | null;
   agentId?: string;
   groupRunId?: string;
   nodeRunId?: string;
@@ -20,6 +21,13 @@ export interface FailureAttemptEvidence {
 
 /** A shared tool name is not proof that two calls concern the same work. */
 export function failureAttemptKey(attempt: Pick<FailureAttemptEvidence, "attemptId" | "projectId" | "scope" | "operation" | "metadata"> & Partial<FailureAttemptEvidence>): string {
+  // Older workspace faults only attached the execution to metadata. Never
+  // let a generic scheduler success or another fault in the same invocation
+  // clear one without an explicit reference to the original failure.
+  if (attempt.scope === "scheduler" && attempt.operation === "project.run" &&
+    attempt.errorCode === "WORKSPACE_TASK_REPAIR_REQUIRED") {
+    return JSON.stringify([attempt.projectId, "workspace-repair", attempt.attemptId]);
+  }
   const owner = attempt.executionId ? ["execution", attempt.executionId, attempt.ownershipEpoch ?? null]
     : attempt.taskId ? ["task", attempt.taskId]
     : attempt.nodeRunId ? ["node", attempt.nodeRunId, attempt.coordinatorEpoch ?? null]

@@ -27,6 +27,8 @@ import {
 import type { AdapterMcpRow } from "./adapter-utils.js";
 import { harnessExecutableLaunch, gatewayModelContextWindow, safeName, sleepMcpRow } from "./adapter-utils.js";
 import { assertDshSessionArtifact, dshSelectedSkillsPatch, dshMcpPatch, dshNativeSdkPatch, dshSessionArtifactPath, resolveDshSessionArtifactPath, prepareDshSettings } from "./dsh-adapter.js";
+import { agyAcpArgs, agySystemPromptAppend, prepareAgyHome } from "./agy-adapter.js";
+import { agyAcpCodec } from "./agy-acp-codec.js";
 import { writePiModels, piMcpConfig, readResumedPiSession } from "./pi-adapter.js";
 import { CONTROL_PROXY_TIMEOUT_MS } from "../../control-request-lifetime.js";
 import type {
@@ -116,6 +118,7 @@ async function buildLaunch(input: ResidentAdapterLaunchRequest): Promise<Residen
   if ("nativeCodexProfileHome" in input.launchRoute) throw launchError("Native Codex profile cannot launch another Harness");
   if (harnessId === "pi") return buildPiLaunch(input);
   if (harnessId === "dsh") return buildDshLaunch(input);
+  if (harnessId === "agy") return buildAgyLaunch(input);
   if (input.adapter.resident?.buildLaunch) return input.adapter.resident.buildLaunch(input);
   throw launchError(`No trusted resident launch mapping exists for ${harnessId}`);
 }
@@ -162,7 +165,8 @@ async function buildCodexLaunch(input: ResidentAdapterLaunchRequest) {
       } } : {}),
       yolo
     }),
-    ...(spec.policy.webSearch ? ["--search"] : []),
+    // The CLI may otherwise default to cached search even while the switch is off.
+    ...(spec.policy.webSearch ? ["--search"] : ["-c", 'web_search="disabled"']),
     "-m", spec.model,
     "app-server", "--listen", "stdio://"
   ];
@@ -225,7 +229,7 @@ async function buildPiLaunch(input: ResidentAdapterLaunchRequest) {
   }
   const route = gatewayLaunchRoute(input);
   const contextWindow = gatewayModelContextWindow(request, spec.model);
-  await writePiModels(home, route.baseUrl, spec.model, contextWindow, Math.min(32_000, contextWindow), route.sourceProtocol);
+  await writePiModels(home, route.baseUrl, spec.model, contextWindow, Math.min(32_000, contextWindow), route.sourceProtocol, input.executable);
   await fs.writeFile(path.join(home, "auth.json"), "{}\n", { encoding: "utf8", mode: 0o600 });
   const extension = await resolvePiResidentExtension();
   const yolo = request.permission === "yolo";
@@ -317,6 +321,35 @@ async function buildDshLaunch(input: ResidentAdapterLaunchRequest) {
   };
 }
 
+async function buildAgyLaunch(input: ResidentAdapterLaunchRequest) {
+  const { spec } = input;
+  const home = residentHarnessHome(input, "agy-home");
+  await prepareAgyHome(home);
+  const rows = await residentMcpRows(input);
+  const args = agyAcpArgs(false);
+  const launch = harnessExecutableLaunch(input.executable, args);
+  const environment = residentEnvironment(input, {
+    HOME: home,
+    USERPROFILE: home,
+    SCIENCEEVOLVE_WEB_SEARCH_ENABLED: spec.policy.webSearch ? "1" : "0"
+  });
+  return {
+    plan: launchPlan(input, launch.command, launch.args, environment, [
+      "SCIENCEEVOLVE_WEB_SEARCH_ENABLED"
+    ]),
+    codec: agyAcpCodec({
+      cwd: spec.inputs.workspacePath,
+      home,
+      mcpRows: rows,
+      systemPromptAppend: agySystemPromptAppend([
+        ...spec.policy.skillPaths,
+        ...spec.policy.autoSkillPaths
+      ]),
+      preferredThoughtLevel: spec.policy.reasoningEffort === "low" ? "low" : "high"
+    })
+  };
+}
+
 function residentHarnessHome(input: ResidentAdapterLaunchRequest, directory: string): string {
   return usesFixedAgentWorkspace(input)
     ? path.join(input.spec.inputs.projectPath, "runtime", "harness-agents", safeName(input.request.agent), directory)
@@ -344,11 +377,17 @@ export function residentEnvironment(
         ANTHROPIC_BASE_URL: gateway.baseUrl.replace(/\/v1\/?$/, ""),
         ANTHROPIC_AUTH_TOKEN: gateway.token
       }
-    : {
-        SCIENCEEVOLVE_GATEWAY_API_KEY: gateway.token,
-        OPENAI_BASE_URL: gateway.baseUrl,
-        OPENAI_API_KEY: gateway.token
-      };
+    : gateway.sourceProtocol === "gemini"
+      ? {
+          SCIENCEEVOLVE_GATEWAY_API_KEY: gateway.token,
+          GOOGLE_GEMINI_BASE_URL: gateway.baseUrl.replace(/\/v1\/?$/, ""),
+          GEMINI_API_KEY: gateway.token
+        }
+      : {
+          SCIENCEEVOLVE_GATEWAY_API_KEY: gateway.token,
+          OPENAI_BASE_URL: gateway.baseUrl,
+          OPENAI_API_KEY: gateway.token
+        };
   return buildInvocationEnvironment({
     common: { ...(input.processBinding.commonEnvironment ?? {}) },
     adapter,

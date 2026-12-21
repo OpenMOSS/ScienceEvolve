@@ -257,6 +257,7 @@ export interface ControlActionServiceOptions {
   mainAssistance?: (value: unknown, callId: string) => Promise<unknown>;
   workflowGate?: (value: unknown, callId: string) => Promise<unknown>;
   searchTree?: (request: unknown) => Promise<unknown>;
+  searchTreeReminder?: (action: ControlActionEnvelope["action"]) => Promise<string | undefined>;
   nativeJobScope?: NativeJobScope;
   projectId: string;
   agent: AgentName;
@@ -564,6 +565,8 @@ export class ControlActionService {
     } catch (error) {
       reminders = [`Experiment status reminder unavailable: ${redactTrace(error instanceof Error ? error.message : String(error))}. The action result above remains unchanged.`];
     }
+    const missing = await this.options.searchTreeReminder?.(envelope.action).catch(() => undefined);
+    if (missing) reminders.push(missing);
     return { envelope, ...(result === undefined ? {} : { result }), ...(receiptId ? { receiptId } : {}),
       ...(reminders.length ? { reminders } : {}) };
   }

@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ScopedProjectRuntime, type ScopedProjectRuntimeDependencies } from "../../src/core/scoped-project-runtime.js";
+import { prepareGateRun, projectGateJournal, WorkflowGateSession } from "../../src/core/workflow-gate.js";
 import { ScopedManagementDeferredError } from "../../src/core/scoped-workflow-runtime.js";
 import { ScopedRuntimeGit } from "./helpers/scoped-runtime-git.js";
 import { CollaborationStateDatabase } from "../../src/core/collaboration-state/store.js";
@@ -24,6 +25,7 @@ import { mergedPullSynchronizationOperationId } from "../../src/core/collaborati
 import { prepareOperation, transitionOperation } from "../../src/core/collaboration-git/operation.js";
 import { ControlActionService, publishAuthoritativeWorkflowFiles, readStagedControlActions } from "../../src/core/orchestration-control-bridge.js";
 import { HarnessRuntimeFacade } from "../../src/core/harness-runtime/runtime.js";
+import { compileInvocationPolicy, compileWorkflowPrompt } from "../../src/core/harness-runtime/invocation-policy.js";
 import { openInvocationGatewayRoute } from "../../src/core/harness-runtime/gateway-route.js";
 import type { HarnessDescriptor } from "../../src/core/harness-runtime/contracts.js";
 import { prepareFilesystemAuthorityMcp } from "../../src/core/harness-runtime/filesystem-authority.js";
@@ -54,8 +56,9 @@ async function fixture(mainRouting = false, scenario: { nested?: boolean; allowU
   failLeaderGroup?: string; failLeaderTimes?: number; failGlobalMainTimes?: number; failPlanGroup?: string; rootLeader?: string;
   transientLeaderFailures?: number; allowMainReconfiguration?: boolean;
   agentWeakRouting?: boolean; completionReadsPublishedFacts?: boolean; userWorkflowAdjustment?: boolean;
-  directMainStateCoordination?: boolean; singleNecessaryArrival?: boolean;
-  uncertainPushAfterMerge?: boolean; gitEnabled?: boolean;
+  directMainStateCoordination?: boolean; singleNecessaryArrival?: boolean; gateReview?: boolean; waitForGate?: boolean; now?: () => number;
+  uncertainPushAfterMerge?: boolean; gitEnabled?: boolean; skippedChoices?: string[];
+  interruptedLocalSync?: boolean;
   workflowAdjustment?: "apply" | "withdraw" | "changed-draft" | "validation-race" | "late-session" | "stale-version" | "missing-version" | "validation-cycle" } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "openfars-scoped-production-")); roots.push(root);
   const storage = new ProjectStorage(root, new EventHub()); await storage.initialize();
@@ -99,6 +102,16 @@ async function fixture(mainRouting = false, scenario: { nested?: boolean; allowU
     }
   }
   if (scenario.rootLeader) workflow.scopedWorkflow.groups[0].leaderAgentId = scenario.rootLeader;
+  if (scenario.gateReview || scenario.skippedChoices) {
+    const direct = workflow.scopedWorkflow.groups[0].workflow;
+    direct.nodes.push({ kind: "gate", nodeId: "quality", gateId: "quality" });
+    direct.input.edges = [{ kind: "parallel", target: "G_idea" }];
+    direct.routes.G_idea = [{ kind: "strong", target: "quality" }];
+    direct.routes.quality = [{ kind: "weak", target: "G_idea" }, { kind: "weak", target: "G_execution" }];
+    direct.routes.G_execution = [{ kind: "strong", target: "finish" }];
+    workflow.gates = [{ id: "quality", groupId: "G", name: "Quality", verifier: { kind: "agent", agentId: "review",
+      instructions: "Verify the source." } }];
+  }
   if (scenario.singleNecessaryArrival) {
     const direct = workflow.scopedWorkflow.groups[0].workflow;
     direct.nodes = direct.nodes.filter(node => node.nodeId === "G_idea");
@@ -128,10 +141,16 @@ async function fixture(mainRouting = false, scenario: { nested?: boolean; allowU
       defaultBranch: "main", htmlUrl: repository.htmlUrl, localPath: path.join(storage.projectDir(id), "repository") } } };
   await storage.createProject(state);
   const options = { databasePath: path.join(root, "state.sqlite"), serviceId: "test", hostId: "test",
-    topology: "single-host" as const, instanceId: "one", now: () => 1_000_000 };
+    topology: "single-host" as const, instanceId: "one", now: scenario.now ?? (() => 1_000_000) };
   const database = CollaborationStateDatabase.open(options); stores.push(database);
   database.createProject({ projectId: id, workflowRevision: 1, workflowSnapshot: workflow, workerCapacity: 2, git: state.git });
-  const git = new ScopedRuntimeGit(database, id);
+  const git = Object.assign(new ScopedRuntimeGit(database, id), {
+    prepareAgentManagementWorkspace: vi.fn(async (agent: string) => {
+      const workspace = path.join(storage.projectDir(id), "git-worktrees", "agents", agent);
+      await mkdir(workspace, { recursive: true });
+      return workspace;
+    })
+  });
   const begin = git.sessionBegin.getMockImplementation()!;
   git.sessionBegin.mockImplementation(async (...args) => { const fact = await begin(...args); await mkdir(fact.worktreePath, { recursive: true }); return fact; });
   const opened: CollaborationResidentOpenInput[] = [];
@@ -176,6 +195,26 @@ async function fixture(mainRouting = false, scenario: { nested?: boolean; allowU
         submitted.push({ agent: input.request.agent, invocationId: turn.invocationId, prompt: turn.prompt,
           inbox: await readFile(input.request.inboxPath, "utf8"), canComplete: authority.control.canComplete });
         const scope = input.controlScope!;
+        if (scenario.gateReview && scope.role === "scoped-agent" && !scope.executionId.startsWith("group-final-")) {
+          const execution = database.scopedExecution(id, scope.executionId)!;
+          const arrival = database.scopedArrivals(scope.groupRunId).find(item => item.requestId === execution.arrivalRequestId)!;
+          const gate = workflow.gates![0], targets = ["G_idea", "G_execution"];
+          if (arrival.targetKind === "gate") {
+            expect(scope.candidates).toEqual([]);
+            const run = database.workflowGate(id, arrival.gateRunId!)!;
+            const checker = new WorkflowGateSession(run.origin, [{ gate, targets }], projectGateJournal(id, () => database),
+              { agentId: scope.agentId, invocationId: turn.invocationId }, async () => {});
+            const repaired = (run.origin.input as { task: string }).task.includes("Scoped failure coordination");
+            if (database.workflowGates(id).length > 4) throw new Error("Gate strategy was not delivered");
+            await checker.bindChecker(gate.id);
+            await checker.request({ operation: "report", gateId: gate.id, result: repaired ? "source found" : "source missing" }, "report");
+            await checker.request({ operation: "choose", gateId: gate.id, target: repaired ? "G_execution" : "G_idea" }, "choose");
+          } else if (arrival.targetNodeId === "G_idea") {
+            database.saveWorkflowGate(prepareGateRun(gate, targets, { projectId: id, scopeId: scope.groupRunId,
+              nodeId: arrival.targetNodeId, sourceRunId: arrival.requestId, executionId: scope.executionId,
+              agentId: scope.agentId, invocationId: turn.invocationId, workflowRevision: 1, input: { task: submitted.at(-1)!.inbox } }), 0);
+          }
+        }
         if (scope.role === "scoped-agent" && scope.executionId.startsWith("group-final-")) {
           const final = database.scopedFinalIntegration(id, scope.groupRunId)!;
           const controlActions: ControlActionEnvelope[] = [];
@@ -227,6 +266,7 @@ async function fixture(mainRouting = false, scenario: { nested?: boolean; allowU
             arrivalRequestId: scope.failedArrivalRequestIds[0], operation: scope.role === "scoped-main" ? scenario.recovery === "skip" ? "skip" : "retry"
               : scenario.recovery === "retry" ? "retry" : "escalate", rationale: "Scoped failure coordination" };
           const failure = database.scopedRecoveryCandidates(id, scope.groupRunId, scope.role === "scoped-main")[0];
+          if (failure?.kind === "gate-review" && scenario.waitForGate && action.tool === "coordinate_group_task") action.operation = "wait";
           if (scenario.directMainStateCoordination && scope.role === "scoped-leader" && failure?.kind === "mechanism") {
             const object = { kind: "execution", id: failure.executionId! };
             const current = await input.request.onProjectStateRequest!({ operation: "get", object }) as { version: string };
@@ -268,7 +308,8 @@ async function fixture(mainRouting = false, scenario: { nested?: boolean; allowU
           }
         } else if (scope.role === "scoped-leader" && !scope.sourceArrivalRequestId) action = { tool: "assign_group_tasks", groupRunId: scope.groupRunId,
           coordinatorEpoch: scope.coordinatorEpoch, tasks: scope.memberNodeIds.map((taskId) => ({ taskId, assignment: `Complete ${taskId} in the existing workflow.` })), rationale: "Graph-scoped plan" };
-        else if (scope.role === "scoped-leader") action = { tool: "route_to_agent", target: scope.routeCandidates.includes("finish") ? "finish" : scope.routeCandidates[0], rationale: "Local management-owned route" };
+        else if (scope.role === "scoped-leader") action = { tool: "route_to_agent",
+          target: scenario.skippedChoices?.shift() ?? (scope.routeCandidates.includes("finish") ? "finish" : scope.routeCandidates[0]), rationale: "Local management-owned route" };
         else if (scope.role === "scoped-agent" && scope.candidates.length) action = { tool: "route_to_agent", target: scope.candidates[0], rationale: "Local Agent-owned route" };
         if (scenario.workflowAdjustment && !adjustmentProposed && scope.role === "scoped-leader" && input.request.workflowContext?.purpose === "plan") {
           adjustmentProposed = true;
@@ -382,8 +423,14 @@ async function fixture(mainRouting = false, scenario: { nested?: boolean; allowU
               tool: "github_merge_pr", providerNumber: pull.providerNumber, reason: "Integrate scoped delivery"
             } };
           await authority.revalidate(merge, []);
-          const merged = await authority.execute!(merge, operationSignal) as { status?: string; mergeCommitSha?: string };
-          controlActions.push(merge);
+          if (scenario.interruptedLocalSync && execution.agentId === "idea") {
+            await expect(authority.execute!(merge, operationSignal)).rejects.toMatchObject({
+              code: "GIT_OPERATION_RESULT_AVAILABLE", publicData: { status: "remote_success_local_pending" }
+            });
+          } else {
+            await authority.execute!(merge, operationSignal);
+            controlActions.push(merge);
+          }
         }
         if (!manager) { await authority.revalidate(finish, []); controlActions.push(finish); }
         return { handoff: `Finished ${input.request.invocationId}`, controlActions };
@@ -444,6 +491,46 @@ async function fixture(mainRouting = false, scenario: { nested?: boolean; allowU
 }
 
 describe("scoped project native production composition", () => {
+  it.each(["retry", "user", "wait"] as const)("sends repeated Gate results to management and its strategy only to the held worker (%s)", async recovery => {
+    let clock = 1_000_000;
+    const f = await fixture(false, { gateReview: true, recovery: recovery === "user" ? "user" : "retry",
+      waitForGate: recovery === "wait", now: () => clock });
+    await f.runtime.activate({ projectId: id, groupRunId: "run-G", groupId: "G", activationRequestId: "activate-G", workflowRevision: 1,
+      outer: { nodeRunId: "node-G", inputSnapshotRef: "project:requirement", activatedByAgentId: "main" } });
+    if (recovery === "wait") {
+      const waiting = await f.runtime.advance("run-G");
+      expect(waiting.issues).toEqual([expect.objectContaining({ severity: "waiting", message: expect.stringContaining("外部资料") })]);
+      const count = f.opened.length;
+      clock += 15 * 60_000 - 1;
+      f.runtime = await ScopedProjectRuntime.create(f.dependencies);
+      await f.runtime.advance("run-G");
+      expect(f.opened).toHaveLength(count);
+      clock++;
+    }
+    if (recovery === "user") {
+      await advanceUntilTerminal(f, 2);
+      const pending = f.state.userIntervention!;
+      expect(pending).toMatchObject({ status: "pending", requestedBy: "main" });
+      const count = f.opened.length;
+      await f.runtime.advance("run-G");
+      expect(f.opened).toHaveLength(count);
+      expect(f.database.workflowGates(id)).toHaveLength(3);
+      f.database.appendEvent({ projectId: id, requestId: `user-response-${pending.id}`, type: "user.intervention.answered",
+        payload: { interventionId: pending.id, answeredAt: repository.observedAt, response: "Check the new publisher copy" } });
+      f.state.userIntervention = undefined;
+      f.scenario.recovery = "retry";
+    }
+    const result = await advanceUntilTerminal(f, 2);
+    expect(result.issues).toEqual([]);
+    expect(result.status).toBe("completed");
+    const review = f.opened.find(input => input.request.contextSources?.some(source => source.key === "gate-review-history"))!;
+    expect(review.request.agent).toBe("main");
+    expect(review.request.contextSources?.find(source => source.key === "gate-review-history")?.records).toHaveLength(3);
+    expect(f.submitted.filter(turn => turn.inbox.includes("Gate review instructions for this attempt: Scoped failure coordination"))
+      .map(turn => turn.agent)).toEqual(["idea"]);
+    expect(f.database.workflowGates(id).map(run => run.selectedTarget)).toEqual(["G_idea", "G_idea", "G_idea", "G_execution"]);
+    expect(f.state.userIntervention).toBeUndefined();
+  }, 40_000);
   it.each(["retry", "skip"] as const)("applies %s to a failed workspace agent with Git disabled", async recovery => {
     const f = await fixture(false, { gitEnabled: false, failIdeaOnce: true, recovery });
     await f.runtime.activate({ projectId: id, groupRunId: "run-G", groupId: "G", activationRequestId: "activate-G", workflowRevision: 1,
@@ -458,6 +545,92 @@ describe("scoped project native production composition", () => {
     if (recovery === "retry") expect(execution.ownershipEpoch).toBe(receipt.failedOwnershipEpoch! + 1);
     else expect(f.database.scopedArrivals("run-G").find(entry => entry.requestId === execution.arrivalRequestId)?.status).toBe("skipped");
   });
+
+  it("returns a rejected skipped continuation to its Leader, including a decision saved by an older Worker", async () => {
+    const f = await fixture(false, { failIdeaOnce: true, recovery: "skip", skippedChoices: ["quality", "G_execution"] });
+    await f.runtime.activate({ projectId: id, groupRunId: "run-G", groupId: "G", activationRequestId: "activate-G", workflowRevision: 1,
+      outer: { nodeRunId: "node-G", inputSnapshotRef: "project:requirement", activatedByAgentId: "main" } });
+    // Simulate losing the worker after the management receipt and before the transition.
+    const canary = "synthetic-worker-credential";
+    const blocked = vi.spyOn(f.database, "continueScopedSkippedArrival").mockImplementation(() => {
+      throw new Error(`worker replaced, Bearer ${canary}`);
+    });
+    const initial = await advanceUntilTerminal(f, 3);
+    expect(blocked, JSON.stringify(initial.issues)).toHaveBeenCalled();
+    expect(initial.issues).toContainEqual(expect.objectContaining({ message: expect.stringContaining("worker replaced") }));
+    expect(JSON.stringify(initial.issues)).not.toContain(canary);
+    blocked.mockRestore();
+    const source = f.database.scopedArrivals("run-G").find(item => item.status === "skipped")!;
+    expect(f.database.scopedSkippedContinuationRejection(id, source.requestId)).toBeUndefined();
+    expect(f.database.scopedArrivalRouteDecision(id, source.requestId)).toMatchObject({ targetNodeId: "quality" });
+    const apply = f.database.continueScopedSkippedArrival.bind(f.database);
+    const afterRejection = vi.spyOn(f.database, "continueScopedSkippedArrival").mockImplementationOnce((...args) => {
+      apply(...args);
+      throw new Error("worker lost after durable rejection");
+    });
+    const interrupted = await f.runtime.advance("run-G");
+    afterRejection.mockRestore();
+    expect(interrupted.issues).toContainEqual(expect.objectContaining({ arrivalRequestId: source.requestId,
+      message: "worker lost after durable rejection" }));
+    // Re-reading a refused decision cannot consume a second attempt.
+    expect(apply(id, "run-G", source.requestId)).toMatchObject({ targetNodeId: "quality", attempt: 1 });
+    expect(f.database.scopedArrivalRouteDecision(id, source.requestId)).toBeUndefined();
+    f.runtime = await ScopedProjectRuntime.create(f.dependencies);
+    const result = await advanceUntilTerminal(f, 3);
+    expect(result.status, JSON.stringify(result.issues)).toBe("completed");
+    const routes = f.opened.filter(entry => entry.request.workflowContext?.purpose === "route");
+    expect(routes.map(input => input.controlScope?.role)).toEqual(["scoped-leader", "scoped-leader"]);
+    const feedback = f.submitted.find(turn => turn.invocationId === routes[1].request.invocationId)!.inbox;
+    expect(feedback).toContain("quality");
+    expect(feedback).toContain(source.requestId);
+    expect(feedback).toContain("no original checking input");
+    const rejection = f.database.eventByRequestId(id, `scoped-skip-rejected:${source.requestId}:${routes[0].request.invocationId}`);
+    expect(rejection?.payload).toMatchObject({ groupRunId: "run-G", arrivalRequestId: source.requestId, attempt: 1, targetNodeId: "quality" });
+    expect(JSON.stringify([feedback, rejection, result.issues])).not.toContain(canary);
+    expect(f.database.workflowGates(id)).toHaveLength(0);
+    expect(f.database.scopedArrivalRouteDecision(id, source.requestId)).toMatchObject({ targetNodeId: "G_execution" });
+    expect(f.database.scopedAcceptedLeaderActions(id, "run-G").filter(x => x.sourceArrivalRequestId === source.requestId &&
+      x.envelope.action.tool === "route_to_agent")).toHaveLength(2);
+    f.database.continueScopedSkippedArrival(id, "run-G", source.requestId);
+    expect(f.database.scopedArrivals("run-G").filter(item => item.sourceRunId === source.requestId)
+      .map(item => item.targetNodeId)).toEqual(["G_execution"]);
+  }, 30_000);
+
+  it("honors a Leader's chosen successor outside the skipped task's original edges without another management turn", async () => {
+    const f = await fixture(false, { rootLeader: "writing", failIdeaOnce: true, recovery: "skip", skippedChoices: ["G_execution"] });
+    await f.runtime.activate({ projectId: id, groupRunId: "run-G", groupId: "G", activationRequestId: "activate-G", workflowRevision: 1,
+      outer: { nodeRunId: "node-G", inputSnapshotRef: "project:requirement", activatedByAgentId: "main" } });
+    const result = await advanceUntilTerminal(f);
+    expect(result.status, JSON.stringify(result.issues)).toBe("completed");
+    const arrival = f.database.scopedArrivals("run-G").find(item => item.status === "skipped")!;
+    expect(f.opened.filter(turn => turn.request.workflowContext?.purpose === "route").map(turn => turn.request.agent)).toEqual(["writing"]);
+    expect(f.database.scopedArrivals("run-G").filter(item => item.sourceRunId === arrival.requestId))
+      .toMatchObject([{ targetNodeId: "G_execution", status: "completed" }]);
+    expect(f.database.workflowGates(id)).toHaveLength(0);
+  }, 30_000);
+
+  it("bounds rejected skipped continuations across restarts without auto-finishing or reopening the failed worker", async () => {
+    const f = await fixture(false, { failIdeaOnce: true, recovery: "skip", skippedChoices: ["quality", "quality", "quality"] });
+    await f.runtime.activate({ projectId: id, groupRunId: "run-G", groupId: "G", activationRequestId: "activate-G", workflowRevision: 1,
+      outer: { nodeRunId: "node-G", inputSnapshotRef: "project:requirement", activatedByAgentId: "main" } });
+    const result = await advanceUntilTerminal(f);
+    const source = f.database.scopedArrivals("run-G").find(item => item.status === "skipped")!;
+    expect(source, JSON.stringify(result.issues)).toBeDefined();
+    expect(result.issues).toContainEqual(expect.objectContaining({ arrivalRequestId: source.requestId, skippedContinuationExhausted: true }));
+    expect(f.database.scopedArrivalRouteDecision(id, source.requestId)).toBeUndefined();
+    f.runtime = await ScopedProjectRuntime.create(f.dependencies);
+    f.database.resumeScopedManagementRepairs({ projectId: id, nodeRunId: "node-G",
+      expectedRevision: f.database.projectState(id).stateRevision, automaticRecovery: true });
+    expect((await f.runtime.advance("run-G")).status).toBe("waiting");
+    expect(f.opened.filter(entry => entry.request.workflowContext?.purpose === "route")).toHaveLength(3);
+    expect(f.database.scopedArrivals("run-G")).toHaveLength(1);
+    expect(f.database.eventByRequestId(id, `scoped-skip-continuation:${source.requestId}`)).toBeUndefined();
+    f.database.resumeScopedManagementRepairs({ projectId: id, nodeRunId: "node-G",
+      expectedRevision: f.database.projectState(id).stateRevision });
+    expect((await advanceUntilTerminal(f, 3)).status).toBe("completed");
+    expect(f.opened.filter(entry => entry.request.workflowContext?.purpose === "route")).toHaveLength(4);
+    expect(f.database.scopedArrivals("run-G")).toHaveLength(1);
+  }, 30_000);
 
   it("continues the actual workflow after a returned Agent's auxiliary handoff file cannot be saved", async () => {
     const f = await fixture();
@@ -1484,6 +1657,33 @@ describe("scoped project native production composition", () => {
         expect(result.status).not.toBe("completed");
       }
     });
+
+  it("resumes an interrupted local sync after a live Agent merge without another turn or merge", async () => {
+    const f = await fixture(false, { singleNecessaryArrival: true, interruptedLocalSync: true });
+    let target: string | undefined;
+    f.git.beforeSync = async request => {
+      if ("agentId" in request.execution && request.execution.agentId === "idea" && !target) {
+        target = request.execution.id;
+        throw new Error("local fetch interrupted after remote merge");
+      }
+    };
+    await f.runtime.activate({ projectId: id, groupRunId: "run-G", groupId: "G", activationRequestId: "activate-G", workflowRevision: 1,
+      outer: { nodeRunId: "node-G", inputSnapshotRef: "project:requirement", activatedByAgentId: "main" } });
+    const outcome = await advanceUntilTerminal(f);
+    expect(target).toBeDefined();
+    expect(f.git.mergePullRequest.mock.calls.filter(([request]) => request.execution.id === target)).toHaveLength(1);
+    const syncs = f.git.reconcileMergedPullRequest.mock.calls.map(([request]) => request).filter(request => request.execution.id === target);
+    expect(syncs).toHaveLength(2);
+    const { operationId, expectedHead, expectedBase, expectedMergeCommitSha, providerNumber } = syncs[0];
+    expect(syncs[1]).toMatchObject({ operationId, expectedHead, expectedBase, expectedMergeCommitSha, providerNumber });
+    expect(f.database.scopedMergedSynchronization({ projectId: id, executionId: target!, ownershipEpoch: 1, expectedHead,
+      expectedBase, expectedMergeCommitSha: expectedMergeCommitSha!, providerNumber })).toMatchObject({ operationId, status: "synchronized" });
+    const opens = f.opened.filter(input => input.controlScope?.role === "scoped-agent" && input.controlScope.executionId === target);
+    expect(opens).toHaveLength(1);
+    expect(f.submitted.filter(turn => turn.invocationId === opens[0].request.invocationId)).toHaveLength(1);
+    expect(f.database.scopedAgentMechanismRepairCount(id, target!)).toBe(0);
+    expect(outcome.status).toBe("completed");
+  });
 
   it("R11 binds the actual first model turn and passes persistent proxy failure into existing scoped escalation", async () => {
     const f = await fixture(false, { recovery: "user" });
@@ -2570,6 +2770,12 @@ describe("scoped project native production composition", () => {
     let repairs = 0;
     let supplementalHead: string | undefined;
     let incompleteSubmissions = 0;
+    // A missing receipt alone is repairable. Exercise the escalation path
+    // with a real local obstacle until the original Agent can resolve it.
+    let localConflict = mode.startsWith("merged_exhaust_");
+    f.git.beforeSync = async request => {
+      if (localConflict && request.execution.id === execution.id) throw new Error("local target has diverged");
+    };
     let supplementalRepairPrompt: string | undefined;
     const supplementalWorkRecordInboxes: string[] = [];
     let lateCapability: Awaited<ReturnType<NonNullable<CollaborationResidentOpenInput["controlAuthorityFactory"]>>> | undefined;
@@ -2656,6 +2862,7 @@ describe("scoped project native production composition", () => {
           incompleteSubmissions += 1;
           return { handoff: "Original Agent cannot yet settle its provider operation", controlActions: [] };
         }
+        localConflict = false;
         const actions: ControlActionEnvelope[] = [];
         const call = async (action: ControlAction, callId: string) => {
           const receipt: ControlActionEnvelope = { projectId: id, agent: "idea", invocationId: turn.invocationId,
@@ -2844,7 +3051,8 @@ describe("scoped project native production composition", () => {
       expect(f.git.observePullRequest).toHaveBeenCalledWith(expect.objectContaining({ providerNumber: pull.providerNumber,
         ownerExecutionId: execution.id }));
     }
-    expect(repairs).toBe(mode === "merged_partial_pushed_repair" ? 2 : 1);
+    const onlyLocalSync = mode === "merged_no_sync" || mode === "merged_recovered";
+    expect(repairs).toBe(onlyLocalSync ? 0 : mode === "merged_partial_pushed_repair" ? 2 : 1);
     if (multiplePrs) {
       expect(f.git.observePullRequestForExecution.mock.calls.filter(([request]) => request.execution.id === execution.id)).toEqual([]);
       expect(f.git.observePullRequest).toHaveBeenCalledWith(expect.objectContaining({
@@ -2853,7 +3061,11 @@ describe("scoped project native production composition", () => {
         providerNumber: pull.providerNumber, headSha: originalHead });
     }
     if (mode === "merged_partial_pushed_repair") expect(supplementalRepairPrompt).toContain("github_get_pr or github_create_pr");
-    expect(lateGuardChecks).toBeGreaterThan(0);
+    if (onlyLocalSync) {
+      expect(f.database.scopedAgentMechanismRepairCount(id, execution.id)).toBe(0);
+      expect(f.database.recordedGitOperation(id, pendingId)).toEqual(originalOperation);
+      expect(f.git.reconcileMergedPullRequest.mock.calls.filter(([request]) => request.execution.id === execution.id)).toHaveLength(1);
+    } else expect(lateGuardChecks).toBeGreaterThan(0);
     if (missingReportOriginal) {
       expect(f.database.scopedAgentReport(id, execution.id, 1)).toMatchObject({ output: "Original Agent's supplemental tool outcome", headSha: originalHead });
       expect(f.database.eventsAfter(id, 0, 10_000).filter(event => event.type === "scoped.agent.missing_report_repair.requested")).toHaveLength(1);
@@ -2869,7 +3081,7 @@ describe("scoped project native production composition", () => {
       expect(f.database.eventsAfter(id, 0, 10_000).filter(event => event.type === "scoped.agent.coordinated_repair.requested")).toHaveLength(retainedBoundPush ? 2 : 1);
     }
     expect(f.database.projectState(id).operations.find((operation) => operation.id === pendingId)?.status).toBe("finalized");
-    expect(f.opened.filter((input) => input.controlScope?.role === "scoped-agent" && input.controlScope.executionId === execution.id)).toHaveLength(delayed ? 2 : 1);
+    expect(f.opened.filter((input) => input.controlScope?.role === "scoped-agent" && input.controlScope.executionId === execution.id)).toHaveLength(onlyLocalSync ? 0 : delayed ? 2 : 1);
     if (mergedOriginal) {
       expect(f.git.log.filter((entry) => entry.head === execution.executionBranch && entry.kind === "merge")).toHaveLength(newSupplementPush || retainedBoundPush || multiplePrs ? 2 : 1);
       expect(f.git.log.filter((entry) => entry.head === execution.executionBranch && entry.kind === "sync")).toHaveLength(1);
@@ -4402,6 +4614,44 @@ describe("scoped project native production composition", () => {
     expect(f.database.scopedRecoveryPull(id, execution.id, 1)).toMatchObject({ status: "conflicted",
       providerNumber: f.git.pulls.get(execution.id)!.providerNumber });
     expect(f.git.log.some((entry) => entry.kind === "close")).toBe(false);
+  });
+
+  it("explains a skipped task's missing Gate input in the actual Main and Leader turn without choosing a route", async () => {
+    const f = await fixture(false, { gateReview: true, recovery: "skip", rootLeader: "writing" });
+    f.git.sessionBegin.mockRejectedValueOnce(new GitInputError("Commit does not exist in the project repository"));
+    await f.runtime.activate({ projectId: id, groupRunId: "run-G", groupId: "G", activationRequestId: "activate-G", workflowRevision: 1,
+      outer: { nodeRunId: "node-G", inputSnapshotRef: "project:requirement", activatedByAgentId: "main" } });
+    const result = await advanceUntilTerminal(f, 3);
+    expect(result.status, JSON.stringify(result.issues)).toBe("completed");
+    expect(f.git.prepareAgentManagementWorkspace).toHaveBeenCalledWith("idea", expect.any(AbortSignal));
+    const source = f.database.scopedArrivals("run-G").find(item => item.targetNodeId === "G_idea")!;
+    expect(source.status).toBe("skipped");
+    const main = f.opened.find(item => item.controlScope?.role === "scoped-main")!;
+    const leader = f.opened.find(item => item.controlScope?.role === "scoped-leader" &&
+      item.controlScope.sourceArrivalRequestId === source.requestId)!;
+    expect(leader.controlScope).toMatchObject({ routeCandidates: expect.arrayContaining(["finish", "quality", "G_execution"]) });
+    for (const turn of [main, leader]) {
+      const sent = f.submitted.find(item => item.invocationId === turn.request.invocationId)!;
+      const prompt = compileWorkflowPrompt(turn.request, turn.inputs!,
+        compileInvocationPolicy(f.state.agents[turn.request.agent], turn.request), { inlineInbox: sent.prompt });
+      expect(sent.prompt).toBe(sent.inbox);
+      expect(prompt).toContain(source.requestId);
+      expect(prompt).toContain("G_idea");
+      expect(prompt).toContain("Gate quality");
+      expect(prompt).toContain("verifier=review");
+      expect(prompt).toContain("input=missing");
+      expect(prompt).toContain(turn.inputs!.workflowContext!.definitionPath);
+      expect(prompt).toContain(turn.inputs!.workflowContext!.currentStatePath);
+      expect(prompt).not.toContain("private-original-scoped-route");
+      if (turn === main) {
+        expect(sent.prompt).toContain("GLOBAL Main");
+        expect(sent.prompt).toContain("Commit does not exist");
+      } else {
+        expect(sent.prompt).toContain("status=skipped");
+        expect(sent.prompt).toContain("Leader");
+        expect(sent.prompt).toContain("G_execution");
+      }
+    }
   });
 
   it("escalates J → H → G → GLOBAL Main, then asks the original Leader to plan an explicit skipped continuation", async () => {

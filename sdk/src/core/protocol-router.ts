@@ -1,7 +1,8 @@
-import type { AgentProtocol } from "./agent-runtime.js";
+import type { AgentProtocol, GatewayProtocol } from "./agent-runtime.js";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { redactTrace } from "./utils.js";
+import { modelFailurePresentation, MODEL_BALANCE_CODE, MODEL_OUTPUT_LIMIT_CODE, MODEL_RATE_LIMIT_CODE, MODEL_TOOL_FORMAT_CODE } from "./internal/shared/project-balance.js";
 import { configuredModelContextWindow, modelAutoCompactTokenLimit } from "./model-context.js";
 import { injectionTokenEstimate, type InjectionBudget } from "./context-injection-budget.js";
 import {
@@ -23,11 +24,13 @@ import {
   type ResolvedGatewayReasoning
 } from "./gateway-reasoning.js";
 
-export type { AgentProtocol } from "./agent-runtime.js";
+export type { AgentProtocol, GatewayProtocol } from "./agent-runtime.js";
 export { normalizeGatewayTokenUsage } from "./internal/shared/token-usage-ledger.js";
 
 /** Bump whenever route conversion semantics invalidate a cached smoke probe. */
-export const PROTOCOL_ROUTER_COMPATIBILITY_VERSION = "17";
+export const PROTOCOL_ROUTER_COMPATIBILITY_VERSION = "18";
+
+const GEMINI_SKIP_THOUGHT_SIGNATURE = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=";
 
 export type NormalizedRole = "system" | "developer" | "user" | "assistant" | "tool";
 
@@ -78,7 +81,7 @@ export interface ProtocolRequest {
 
 export interface RoutedRequest {
   protocol: AgentProtocol;
-  endpointSuffix: "responses" | "chat/completions" | "messages";
+  endpointSuffix: "responses" | "chat/completions" | "messages" | (string & {});
   headers: Record<string, string>;
   body: Record<string, unknown>;
 }
@@ -119,7 +122,8 @@ export interface ProtocolToolArgumentsValidation {
 /** A provider/tool-call protocol failure retained by one invocation-local proxy. */
 export interface ProtocolProxyFailure {
   code: "PROTOCOL_TOOL_ARGUMENTS_INVALID" | "MODEL_PROVIDER_FAILED" | "MODEL_CONTEXT_LIMIT_EXCEEDED" |
-    "MODEL_AUTHENTICATION_FAILED" | "MODEL_REQUEST_INVALID" | "CONTEXT_INJECTION_LIMIT_EXCEEDED";
+    "MODEL_AUTHENTICATION_FAILED" | typeof MODEL_BALANCE_CODE | typeof MODEL_RATE_LIMIT_CODE | typeof MODEL_TOOL_FORMAT_CODE |
+    typeof MODEL_OUTPUT_LIMIT_CODE | "MODEL_REQUEST_INVALID" | "CONTEXT_INJECTION_LIMIT_EXCEEDED";
   httpStatus?: number;
   requestedTokens?: number;
   limitTokens?: number;
@@ -127,7 +131,7 @@ export interface ProtocolProxyFailure {
   toolName?: string;
   toolIndex?: number;
   sourceProtocol: AgentProtocol;
-  targetProtocol: AgentProtocol;
+  targetProtocol: GatewayProtocol;
   model: string;
 }
 
@@ -185,6 +189,46 @@ export function routeProtocolRequest(
           : {}),
         ...(request.temperature !== undefined ? { temperature: request.temperature } : {})
       }, request.gatewayReasoning)
+    };
+  }
+  if (protocol === "gemini") {
+    const geminiHeaders: Record<string, string> = {
+      Accept: request.stream ? "text/event-stream, application/json" : "application/json",
+      "Content-Type": "application/json",
+      ...(apiKey ? { "x-goog-api-key": apiKey } : {})
+    };
+    const systemText = request.messages
+      .filter((message) => message.role === "system" || message.role === "developer")
+      .map((message) => message.content)
+      .filter(Boolean)
+      .join("\n\n");
+    const action = request.stream ? "streamGenerateContent?alt=sse" : "generateContent";
+    return {
+      protocol,
+      endpointSuffix: `models/${encodeURIComponent(request.model)}:${action}`,
+      headers: geminiHeaders,
+      body: {
+        ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
+        contents: geminiContents(request.messages),
+        ...(request.tools?.length ? {
+          tools: [{
+            functionDeclarations: request.tools.map((tool) => ({
+              name: tool.name,
+              ...(tool.description ? { description: tool.description } : {}),
+              parametersJsonSchema: tool.inputSchema
+            }))
+          }]
+        } : {}),
+        ...(request.requiredToolName
+          ? { toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: [request.requiredToolName] } } }
+          : request.requireTool ? { toolConfig: { functionCallingConfig: { mode: "ANY" } } } : {}),
+        ...(request.maxOutputTokens !== undefined || request.temperature !== undefined ? {
+          generationConfig: {
+            ...(request.maxOutputTokens !== undefined ? { maxOutputTokens: request.maxOutputTokens } : {}),
+            ...(request.temperature !== undefined ? { temperature: request.temperature } : {})
+          }
+        } : {})
+      }
     };
   }
   headers["x-api-key"] = apiKey ?? "";
@@ -288,6 +332,47 @@ function anthropicMessages(messages: NormalizedMessage[]): Array<Record<string, 
     });
 }
 
+function geminiContents(messages: NormalizedMessage[]): Array<Record<string, unknown>> {
+  const contents: Array<Record<string, unknown>> = [];
+  for (const message of messages) {
+    if (message.role === "system" || message.role === "developer") continue;
+    if (message.role === "tool") {
+      const parsed = safeJson(message.content);
+      const responseObj = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed
+        : { output: message.content };
+      contents.push({
+        role: "user",
+        parts: [{
+          functionResponse: {
+            ...(message.toolCallId ? { id: message.toolCallId } : {}),
+            name: message.name ?? "tool",
+            response: responseObj
+          }
+        }]
+      });
+      continue;
+    }
+    const parts: Array<Record<string, unknown>> = [];
+    if (message.content) parts.push({ text: message.content });
+    for (const call of message.toolCalls ?? []) {
+      const args = safeJson(call.arguments);
+      parts.push({
+        functionCall: {
+          id: call.id,
+          name: call.name,
+          args: args && typeof args === "object" && !Array.isArray(args) ? args : {}
+        },
+        thoughtSignature: GEMINI_SKIP_THOUGHT_SIGNATURE
+      });
+    }
+    if (parts.length > 0) {
+      contents.push({ role: message.role === "assistant" ? "model" : "user", parts });
+    }
+  }
+  return contents;
+}
+
 function unrecognizedStreamEvent(protocol: AgentProtocol, record: Record<string, unknown>): NormalizedStreamEvent {
   if (record.type === "error" || record.error != null) {
     return { type: "error", error: providerErrorText(protocol, record) ?? "provider stream failed", raw: record };
@@ -298,7 +383,7 @@ function unrecognizedStreamEvent(protocol: AgentProtocol, record: Record<string,
 const publicResponsesTextDeltas = new Set(["response.output_text.delta", "response.text.delta", "output_text.delta", "text.delta"]);
 
 function normalizeSingleProviderFrame(
-  protocol: Exclude<AgentProtocol, "chat-completions">, record: Record<string, unknown>
+  protocol: Exclude<AgentProtocol, "chat-completions" | "gemini">, record: Record<string, unknown>
 ): NormalizedStreamEvent {
   if (protocol === "responses") {
     const type = typeof record.type === "string" ? record.type : "";
@@ -498,12 +583,64 @@ function normalizeChatFrame(record: Record<string, unknown>): NormalizedStreamEv
   return events;
 }
 
-/** A Chat Completions frame can contain several ordered events. */
+function normalizeGeminiFrame(record: Record<string, unknown>): NormalizedStreamEvent[] {
+  if (record.error != null) {
+    return [{ type: "error", error: providerErrorText("gemini", record) ?? "Gemini provider stream failed", raw: record }];
+  }
+  const candidates = Array.isArray(record.candidates) ? record.candidates : [];
+  const firstCandidate = candidates[0] && typeof candidates[0] === "object"
+    ? candidates[0] as Record<string, unknown>
+    : undefined;
+  const content = optionalObjectValue(firstCandidate?.content);
+  const parts = Array.isArray(content?.parts) ? content.parts : [];
+  const finishReason = typeof firstCandidate?.finishReason === "string" && firstCandidate.finishReason.trim()
+    ? firstCandidate.finishReason.trim()
+    : undefined;
+  const usage = optionalObjectValue(record.usageMetadata);
+  const events: NormalizedStreamEvent[] = [];
+  let toolIndex = 0;
+  for (const item of parts) {
+    const part = optionalObjectValue(item);
+    if (!part) continue;
+    if (typeof part.text === "string" && part.text.length > 0) {
+      if (part.thought === true) {
+        events.push({ type: "reasoning_delta", text: part.text, raw: record });
+      } else {
+        events.push({ type: "text_delta", text: part.text, raw: record });
+      }
+      continue;
+    }
+    const fc = optionalObjectValue(part.functionCall);
+    if (fc && typeof fc.name === "string" && fc.name.trim()) {
+      const id = typeof fc.id === "string" && fc.id.trim() ? fc.id : `call_${randomUUID().replaceAll("-", "")}`;
+      events.push({
+        type: "tool_call_delta",
+        toolCallId: id,
+        toolItemId: id,
+        toolName: fc.name,
+        toolIndex: toolIndex++,
+        argumentsDelta: JSON.stringify(fc.args ?? {}),
+        toolCallFinal: true,
+        raw: record
+      });
+    }
+  }
+  if (finishReason) {
+    events.push({ type: "completed", stopReason: finishReason, usage, raw: record });
+  } else if (usage && events.length === 0) {
+    events.push({ type: "unknown", usage, raw: record });
+  }
+  return events.length ? events : [unrecognizedStreamEvent("gemini", record)];
+}
+
+/** A Chat Completions or Gemini frame can contain several ordered events. */
 export function normalizeProtocolStreamEvents(protocol: AgentProtocol, value: unknown): NormalizedStreamEvent[] {
   if (value === "[DONE]") return [{ type: "completed", raw: value }];
   if (!value || typeof value !== "object") return [{ type: "unknown", raw: value }];
   const record = value as Record<string, unknown>;
-  return protocol === "chat-completions" ? normalizeChatFrame(record) : [normalizeSingleProviderFrame(protocol, record)];
+  if (protocol === "chat-completions") return normalizeChatFrame(record);
+  if (protocol === "gemini") return normalizeGeminiFrame(record);
+  return [normalizeSingleProviderFrame(protocol, record)];
 }
 
 export function normalizeProtocolStreamEvent(protocol: AgentProtocol, value: unknown): NormalizedStreamEvent {
@@ -565,7 +702,7 @@ export function validateToolArguments(
 
 function invalidToolArguments(
   tool: { name?: string; arguments: string },
-  context: { sourceProtocol: AgentProtocol; targetProtocol: AgentProtocol; model: string; toolIndex?: number }
+  context: { sourceProtocol: AgentProtocol; targetProtocol: GatewayProtocol; model: string; toolIndex?: number }
 ): ProtocolProxyFailure | undefined {
   const validation = validateToolArguments(tool.arguments, tool.name);
   if (validation.valid) return undefined;
@@ -583,7 +720,7 @@ function invalidToolArguments(
 
 function firstInvalidToolCall(
   messages: NormalizedMessage[],
-  context: { sourceProtocol: AgentProtocol; targetProtocol: AgentProtocol; model: string }
+  context: { sourceProtocol: AgentProtocol; targetProtocol: GatewayProtocol; model: string }
 ): ProtocolProxyFailure | undefined {
   for (const message of messages) {
     for (const [toolIndex, tool] of (message.toolCalls ?? []).entries()) {
@@ -647,13 +784,13 @@ function historicalOrphanedToolFeedback(messages: NormalizedMessage[]): { messag
 
 function firstInvalidNormalizedToolCall(
   toolCalls: Array<{ name: string; arguments: string }>,
-  context: { sourceProtocol: AgentProtocol; targetProtocol: AgentProtocol; model: string;
-    sourceTools?: ProtocolTool[]; onNativeError?: (failure: ProtocolProxyFailure) => void }
+  context: { sourceProtocol: AgentProtocol; targetProtocol: GatewayProtocol; model: string;
+    sourceTools?: ProtocolTool[]; validateToolArguments?: boolean; onNativeError?: (failure: ProtocolProxyFailure) => void }
 ): ProtocolProxyFailure | undefined {
   for (const [toolIndex, tool] of toolCalls.entries()) {
     const failure = invalidToolArguments(tool, { ...context, toolIndex });
     if (!failure) continue;
-    if (context.sourceProtocol !== "anthropic-messages" &&
+    if (!context.validateToolArguments && context.sourceProtocol !== "anthropic-messages" && context.sourceProtocol !== "gemini" &&
         !isClientToolSearch(tool.name, context.sourceTools)) {
       context.onNativeError?.(failure);
       continue;
@@ -679,8 +816,11 @@ export interface ProtocolProxyOptions {
   /** Server-owned invocation transport seam for isolated acceptance faults.
    * Applies only to model POSTs; normal retry/fallback remains below. */
   modelFetch?: GatewayModelFetch;
+  /** Surface malformed provider tool JSON to invocation recovery when the
+   * native client cannot deliver the parser feedback to the model. */
+  validateToolArguments?: boolean;
   sourceProtocol: AgentProtocol;
-  targetProtocol: AgentProtocol;
+  targetProtocol: GatewayProtocol;
   gatewayUrl: string;
   gatewayApiKey: string;
   /** Invocation-selected model used for the local Web Search MCP capability. */
@@ -918,6 +1058,16 @@ function latestProxyFailure(state: ProxyState): ProtocolProxyFailure | undefined
 
 function gatewayErrorMessage(state: ProxyState, sequence: number, model: string, status: number, body: unknown): string {
   const original = mapProtocolError(state.options.targetProtocol, status, body, [state.options.gatewayApiKey, state.token]).message;
+  const envelope = optionalObjectValue(body);
+  const providerError = envelope?.error ?? optionalObjectValue(envelope?.response)?.error ?? body;
+  const failure = modelFailurePresentation(status, providerError, original);
+  if (failure && failure.kind !== "model-error") {
+    if ((state.providerFailure?.sequence ?? 0) <= sequence) state.providerFailure = {
+      sequence, failure: { code: failure.code, httpStatus: status, message: failure.message,
+        sourceProtocol: state.options.sourceProtocol, targetProtocol: state.options.targetProtocol, model }
+    };
+    return failure.message;
+  }
   const limit = (status === 400 || status === 413 || status === 200) ? contextLimitError(body) : undefined;
   if (!limit) {
     if ((state.providerFailure?.sequence ?? 0) <= sequence) state.providerFailure = {
@@ -1433,6 +1583,9 @@ async function handleProxyRequest(
     await handleWebMcpRequest(request, response, state);
     return;
   }
+  const geminiSourceEndpoint = state.options.sourceProtocol === "gemini"
+    ? parseGeminiSourceRequest(request.url)
+    : undefined;
   const expectedSourceSuffix = state.options.sourceProtocol === "responses"
     ? "responses"
     : state.options.sourceProtocol === "chat-completions"
@@ -1497,7 +1650,12 @@ async function handleProxyRequest(
     response.end("method not allowed");
     return;
   }
-  if (!requestPath.endsWith(`/${expectedSourceSuffix}`)) {
+  if (state.options.sourceProtocol === "gemini") {
+    if (!geminiSourceEndpoint) {
+      writeJsonError(response, 404, "protocol proxy endpoint is not available", state.options.sourceProtocol);
+      return;
+    }
+  } else if (!requestPath.endsWith(`/${expectedSourceSuffix}`)) {
     writeJsonError(response, 404, "protocol proxy endpoint is not available", state.options.sourceProtocol);
     return;
   }
@@ -1519,47 +1677,71 @@ async function handleProxyRequest(
     writeJsonError(response, 400, error instanceof Error ? redactTrace(error.message) : "invalid JSON body", state.options.sourceProtocol);
     return;
   }
-  const requestModel = typeof sourceBody.model === "string" ? sourceBody.model : "";
+  const requestModel = state.options.sourceProtocol === "gemini"
+    ? geminiSourceEndpoint?.model || (typeof sourceBody.model === "string" ? sourceBody.model : "")
+    : typeof sourceBody.model === "string" ? sourceBody.model : "";
   if (!requestModel) {
     writeJsonError(response, 400, "model is required", state.options.sourceProtocol);
     return;
   }
+  const incomingBody = state.options.sourceProtocol === "gemini"
+    ? { ...sourceBody, model: requestModel, stream: geminiSourceEndpoint?.stream === true }
+    : sourceBody;
+  if (
+    state.options.sourceProtocol === "gemini" &&
+    (state.options.targetProtocol as AgentProtocol) !== "gemini" &&
+    isUnsupportedGeminiGoogleSearchRequest(incomingBody)
+  ) {
+    trace("status", "Protocol proxy rejected unsupported Gemini googleSearch grounding request", {
+      sourceProtocol: state.options.sourceProtocol,
+      targetProtocol: state.options.targetProtocol,
+      model: requestModel
+    });
+    writeJsonError(
+      response,
+      400,
+      "Built-in Gemini googleSearch grounding is not supported on this gateway. Do not fabricate search results; use the workspace openfars-web MCP tool or run_command (curl/arXiv/Crossref/Semantic Scholar API) instead.",
+      "gemini"
+    );
+    return;
+  }
+  const effectiveModel = state.options.upstreamModel ?? requestModel;
   const providerRequestSequence = ++state.providerRequestSequence;
   let usageId = `usage_${randomUUID().replaceAll("-", "")}`;
-  const normalized = normalizeIncomingRequest(sourceBody, state.options.sourceProtocol);
+  const normalized = normalizeIncomingRequest(incomingBody, state.options.sourceProtocol);
   const injected = state.options.getContextInjectionBudget?.();
   if (normalized.messages.some(message => message.role === "tool" && !message.toolCallId?.trim())) {
     const failure: ProtocolProxyFailure = { code: "MODEL_REQUEST_INVALID", httpStatus: 400,
       message: "Historical tool result is missing its required tool call identity",
-      sourceProtocol: state.options.sourceProtocol, targetProtocol: state.options.targetProtocol, model: requestModel };
+      sourceProtocol: state.options.sourceProtocol, targetProtocol: state.options.targetProtocol, model: effectiveModel };
     markProtocolFailure(state, failure, trace, providerRequestSequence);
-    writeJsonError(response, 400, failure.message, state.options.sourceProtocol, sourceBody.stream === true);
+    writeJsonError(response, 400, failure.message, state.options.sourceProtocol, incomingBody.stream === true);
     return;
   }
   const orphanedFeedback = historicalOrphanedToolFeedback(normalized.messages);
   normalized.messages = orphanedFeedback.messages;
   if (orphanedFeedback.count) trace("status", "Protocol proxy preserved orphaned tool results as historical diagnostics", {
     count: orphanedFeedback.count, sourceProtocol: state.options.sourceProtocol,
-    targetProtocol: state.options.targetProtocol, model: requestModel
+    targetProtocol: state.options.targetProtocol, model: effectiveModel
   });
   const historicalFeedback = historicalToolArgumentFeedback(normalized.messages);
   normalized.messages = historicalFeedback.messages;
   if (historicalFeedback.count) trace("status", "Protocol proxy preserved historical tool argument feedback for Agent correction", {
     count: historicalFeedback.count, automaticRecovery: true, sourceProtocol: state.options.sourceProtocol,
-    targetProtocol: state.options.targetProtocol, model: requestModel
+    targetProtocol: state.options.targetProtocol, model: effectiveModel
   });
   const invalidHistory = firstInvalidToolCall(normalized.messages, {
     sourceProtocol: state.options.sourceProtocol,
     targetProtocol: state.options.targetProtocol,
-    model: requestModel
+    model: effectiveModel
   });
   if (invalidHistory) {
     markProtocolFailure(state, invalidHistory, trace, providerRequestSequence);
     writeProtocolFailureResponse(
       response,
       state.options.sourceProtocol,
-      requestModel,
-      sourceBody.stream === true,
+      effectiveModel,
+      incomingBody.stream === true,
       invalidHistory.message
     );
     return;
@@ -1580,6 +1762,7 @@ async function handleProxyRequest(
     firstInvalidNormalizedToolCall(toolCalls, {
       sourceProtocol: state.options.sourceProtocol,
       targetProtocol: state.options.targetProtocol,
+      validateToolArguments: state.options.validateToolArguments,
       model: requestModel,
       sourceTools: normalized.tools,
       onNativeError: (failure) => trace("status", "Tool argument error delivered to the native Harness for Agent correction", {
@@ -1616,6 +1799,8 @@ async function handleProxyRequest(
     state.options.sourceProtocol === "chat-completions";
   let bufferedResponses = bufferedDelivery &&
     state.options.sourceProtocol === "responses";
+  let bufferedGemini = bufferedDelivery &&
+    state.options.sourceProtocol === "gemini";
   const upstreamBody = bufferedDelivery
     ? withoutStreamingUsageOptions(routed.body)
     : routed.body;
@@ -1624,9 +1809,9 @@ async function handleProxyRequest(
     const failure: ProtocolProxyFailure = { code: "CONTEXT_INJECTION_LIMIT_EXCEEDED", httpStatus: 400,
       requestedTokens: injected.estimatedTokens + definitionTokens, limitTokens: injected.limitTokens,
       message: "System context injection plus actual tool definitions exceeds half of this model's context window. Reduce optional injected context or the selected tool definitions; do not resend the same oversized input.",
-      sourceProtocol: state.options.sourceProtocol, targetProtocol: state.options.targetProtocol, model: requestModel };
+      sourceProtocol: state.options.sourceProtocol, targetProtocol: state.options.targetProtocol, model: effectiveModel };
     markProtocolFailure(state, failure, trace, providerRequestSequence);
-    writeProtocolFailureResponse(response, state.options.sourceProtocol, requestModel, sourceBody.stream === true, failure.message);
+    writeProtocolFailureResponse(response, state.options.sourceProtocol, effectiveModel, incomingBody.stream === true, failure.message);
     return;
   }
   const expectedSentinelToolName = requiredToolName;
@@ -1977,7 +2162,12 @@ async function handleProxyRequest(
           requestStartedAt, rotateProviderUsageId, () => {
             if (response.writableEnded || response.destroyed) return;
             if (!response.headersSent) response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-            response.write(": waiting for provider output\n\n");
+            // Antigravity's Go genai iterateResponseStream rejects SSE comment lines (`: ...`).
+            response.write(
+              state.options.sourceProtocol === "gemini"
+                ? formatStreamFrame("gemini", {})
+                : ": waiting for provider output\n\n"
+            );
           }, (message, data) => trace("status", message, data))
       : { response: await fetchUpstream(upstreamBody, controller.signal), buffered: bufferedDelivery };
     const upstream = prepared.response;
@@ -1985,6 +2175,7 @@ async function handleProxyRequest(
     bufferedAnthropic = bufferedDelivery && state.options.sourceProtocol === "anthropic-messages";
     bufferedChat = bufferedDelivery && state.options.sourceProtocol === "chat-completions";
     bufferedResponses = bufferedDelivery && state.options.sourceProtocol === "responses";
+    bufferedGemini = bufferedDelivery && state.options.sourceProtocol === "gemini";
     receivedProviderResponse = true;
     touchActivity();
     trace("status", "Protocol proxy received upstream response", {
@@ -2012,7 +2203,7 @@ async function handleProxyRequest(
         writeAnthropicStreamError(response, mapped.message);
       } else if (bufferedChatCompletionId) {
         writeChatStreamError(response, bufferedChatCompletionId, requestModel, mapped.message);
-      } else if (bufferedResponses || (wantsStream && response.headersSent)) {
+      } else if (bufferedResponses || bufferedGemini || (wantsStream && response.headersSent)) {
         writeProtocolFailureResponse(
           response,
           state.options.sourceProtocol,
@@ -2163,6 +2354,51 @@ async function handleProxyRequest(
           (message, data) => trace("status", message, data)
         );
         completedProviderResponse = !controller.signal.aborted;
+      } else if (bufferedGemini) {
+        const bufferedBody = await upstream.json() as unknown;
+        touchActivity();
+        receivedProviderFrame = true;
+        if (protocolErrorDetail(bufferedBody)) {
+          providerReturnedError = true;
+          writeProtocolFailureResponse(response, state.options.sourceProtocol, effectiveModel, true,
+            gatewayErrorMessage(state, providerRequestSequence, effectiveModel, 200, bufferedBody));
+          return;
+        }
+        const normalizedResponse = extractNormalizedResponse(
+          bufferedBody,
+          state.options.targetProtocol,
+          effectiveModel
+        );
+        completedEstimatedOutputTokens = estimatedNormalizedOutputTokens(normalizedResponse);
+        const invalidResponse = validateProviderTools(normalizedResponse.toolCalls);
+        if (invalidResponse) {
+          markProtocolFailure(state, invalidResponse, trace, providerRequestSequence);
+          writeProtocolFailureResponse(
+            response,
+            state.options.sourceProtocol,
+            effectiveModel,
+            true,
+            invalidResponse.message
+          );
+          return;
+        }
+        returnedToolNames = normalizedResponse.toolCalls.map((call) => call.name);
+        await reportGatewayTokenUsage(
+          state,
+          usageId,
+          effectiveModel,
+          normalizedResponse.usage,
+          trace
+        );
+        await streamBufferedGeminiResponse(
+          bufferedBody,
+          response,
+          state.options.targetProtocol,
+          effectiveModel,
+          controller.signal,
+          (message, data) => trace("status", message, data)
+        );
+        completedProviderResponse = !controller.signal.aborted;
       } else {
         const streamResult = await streamProxyResponse(
           upstream,
@@ -2226,7 +2462,8 @@ async function handleProxyRequest(
           },
           (text, itemId) => (normalized.tools?.length ?? 0) > 0
             ? state.options.onVisibleReasoningSummaryDelta?.(text, `${usageId}:${itemId}`)
-            : undefined
+            : undefined,
+          state.options.validateToolArguments
         );
         returnedToolNames = streamResult.toolNames;
         completedProviderResponse = streamResult.completed;
@@ -2515,14 +2752,58 @@ export function codexModelsResponse(rawBody: string, modelContextWindows?: Recor
   return JSON.stringify({ models });
 }
 
+function parseGeminiSourceRequest(rawUrl: string | undefined): {
+  model: string;
+  stream: boolean;
+  altSse: boolean;
+} | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl ?? "/", "http://127.0.0.1");
+  } catch {
+    return undefined;
+  }
+  const match = parsed.pathname.match(
+    /^(?:\/v1)?\/v1(?:beta)?\/models\/([^/:]+):(generateContent|streamGenerateContent)\/?$/
+  );
+  if (!match) return undefined;
+  let model = match[1] ?? "";
+  try {
+    model = decodeURIComponent(model);
+  } catch {
+    // Keep raw segment if malformed percent-encoding.
+  }
+  if (!model.trim()) return undefined;
+  return {
+    model,
+    stream: match[2] === "streamGenerateContent",
+    altSse: parsed.searchParams.get("alt") === "sse"
+  };
+}
+
 function authorizedProxyRequest(request: IncomingMessage, protocol: AgentProtocol, token: string): boolean {
   const expected = Buffer.from(token, "utf8");
+  let queryKey = "";
+  if (protocol === "gemini") {
+    try {
+      queryKey = new URL(request.url ?? "/", "http://127.0.0.1").searchParams.get("key") ?? "";
+    } catch {
+      queryKey = "";
+    }
+  }
   const supplied = protocol === "anthropic-messages"
     ? [
         String(request.headers["x-api-key"] ?? ""),
         String(request.headers.authorization ?? "").replace(/^Bearer\s+/i, "")
       ]
-    : [String(request.headers.authorization ?? "").replace(/^Bearer\s+/i, "")];
+    : protocol === "gemini"
+      ? [
+          String(request.headers["x-goog-api-key"] ?? ""),
+          String(request.headers["x-api-key"] ?? ""),
+          String(request.headers.authorization ?? "").replace(/^Bearer\s+/i, ""),
+          queryKey
+        ]
+      : [String(request.headers.authorization ?? "").replace(/^Bearer\s+/i, "")];
   return supplied.some((value) => {
     const actual = Buffer.from(value, "utf8");
     return expected.length === actual.length && timingSafeEqual(expected, actual);
@@ -2664,6 +2945,98 @@ export function normalizeIncomingRequest(body: Record<string, unknown>, protocol
       temperature
     };
   }
+  if (protocol === "gemini") {
+    const generationConfig = optionalObjectValue(body.generationConfig);
+    const geminiMaxOutputTokens = numberValue(generationConfig?.maxOutputTokens) ?? maxOutputTokens;
+    const geminiTemperature = numberValue(generationConfig?.temperature) ?? temperature;
+    const messages: NormalizedMessage[] = [];
+    const sysInstruction = geminiTextFromContent(body.systemInstruction);
+    if (sysInstruction) messages.push({ role: "system", content: sysInstruction });
+    const pendingCallIdsByName = new Map<string, string[]>();
+    if (Array.isArray(body.contents)) {
+      for (const item of body.contents) {
+        if (!item || typeof item !== "object") continue;
+        const contentObj = item as Record<string, unknown>;
+        const parts = Array.isArray(contentObj.parts) ? contentObj.parts : [];
+        const textParts: string[] = [];
+        const toolCalls: NormalizedToolCall[] = [];
+        const toolResults: Array<{ id: string; name: string; content: string }> = [];
+        for (const rawPart of parts) {
+          const part = optionalObjectValue(rawPart);
+          if (!part) continue;
+          if (typeof part.text === "string" && part.thought !== true) {
+            textParts.push(part.text);
+          }
+          const fc = optionalObjectValue(part.functionCall);
+          if (fc && typeof fc.name === "string" && fc.name.trim()) {
+            const id = typeof fc.id === "string" && fc.id.trim()
+              ? fc.id.trim()
+              : `call_${randomUUID().replaceAll("-", "")}`;
+            const queue = pendingCallIdsByName.get(fc.name) ?? [];
+            queue.push(id);
+            pendingCallIdsByName.set(fc.name, queue);
+            toolCalls.push({
+              id,
+              name: fc.name,
+              arguments: normalizeToolArguments(JSON.stringify(fc.args ?? {}), fc.name)
+            });
+          }
+          const fr = optionalObjectValue(part.functionResponse);
+          if (fr && typeof fr.name === "string" && fr.name.trim()) {
+            const explicitId = typeof fr.id === "string" && fr.id.trim() ? fr.id.trim() : undefined;
+            const queue = pendingCallIdsByName.get(fr.name);
+            let matchedId = explicitId;
+            if (explicitId && queue) {
+              const idx = queue.indexOf(explicitId);
+              if (idx >= 0) queue.splice(idx, 1);
+            } else if (!matchedId && queue?.length) {
+              matchedId = queue.shift();
+            }
+            const callId = matchedId ?? `call_${randomUUID().replaceAll("-", "")}`;
+            const rawResponse = fr.response;
+            const responseText = typeof rawResponse === "string"
+              ? rawResponse
+              : rawResponse && typeof rawResponse === "object" && !Array.isArray(rawResponse) &&
+                typeof (rawResponse as Record<string, unknown>).output === "string" &&
+                Object.keys(rawResponse as Record<string, unknown>).length === 1
+                ? String((rawResponse as Record<string, unknown>).output)
+                : JSON.stringify(rawResponse ?? {});
+            toolResults.push({ id: callId, name: fr.name, content: responseText });
+          }
+        }
+        if (toolResults.length) {
+          for (const result of toolResults) {
+            messages.push({ role: "tool", toolCallId: result.id, name: result.name, content: result.content });
+          }
+        }
+        const joinedText = textParts.join("\n");
+        if (joinedText || toolCalls.length || !toolResults.length) {
+          messages.push({
+            role: contentObj.role === "model" ? "assistant" : "user",
+            content: joinedText,
+            ...(toolCalls.length ? { toolCalls } : {})
+          });
+        }
+      }
+    }
+    const toolConfig = optionalObjectValue(body.toolConfig);
+    const fnConfig = optionalObjectValue(toolConfig?.functionCallingConfig);
+    const mode = typeof fnConfig?.mode === "string" ? fnConfig.mode.toUpperCase() : "";
+    const allowed = Array.isArray(fnConfig?.allowedFunctionNames)
+      ? fnConfig.allowedFunctionNames.filter((name): name is string => typeof name === "string" && Boolean(name.trim()))
+      : [];
+    return {
+      model,
+      messages,
+      tools: geminiTools(body.tools),
+      ...(mode === "ANY" && allowed.length === 1
+        ? { requiredToolName: allowed[0] }
+        : mode === "ANY" ? { requireTool: true } : {}),
+      stream,
+      maxOutputTokens: geminiMaxOutputTokens,
+      temperature: geminiTemperature
+    };
+  }
   const messages: NormalizedMessage[] = [];
   const system = contentText(body.system);
   if (system) messages.push({ role: "system", content: system });
@@ -2719,7 +3092,10 @@ function resolveRequiredToolName(
   const exact = tools.find((tool) => tool.name === requested);
   if (exact) return exact.name;
   const suffix = `__${requested}`;
-  return tools.find((tool) => tool.name.endsWith(suffix))?.name;
+  const namespaced = tools.find((tool) => tool.name.endsWith(suffix));
+  if (namespaced) return namespaced.name;
+  const mcpSuffix = `_${requested}`;
+  return tools.find((tool) => tool.name.startsWith("mcp_") && tool.name.endsWith(mcpSuffix))?.name;
 }
 
 function responseIncludesTool(
@@ -2730,7 +3106,9 @@ function responseIncludesTool(
   return returnedToolNames.some((returned) =>
     returned === requiredToolName ||
     returned.endsWith(`__${requiredToolName}`) ||
-    requiredToolName.endsWith(`__${returned}`)
+    requiredToolName.endsWith(`__${returned}`) ||
+    (returned.startsWith("mcp_") && returned.endsWith(`_${requiredToolName}`)) ||
+    (requiredToolName.startsWith("mcp_") && requiredToolName.endsWith(`_${returned}`))
   );
 }
 
@@ -2832,6 +3210,100 @@ function anthropicTools(value: unknown): ProtocolTool[] {
     const record = item as Record<string, unknown>;
     return typeof record.name === "string" ? [{ name: record.name, description: typeof record.description === "string" ? record.description : undefined, inputSchema: objectValue(record.input_schema) }] : [];
   });
+}
+
+function geminiTextFromContent(value: unknown): string {
+  if (typeof value === "string") return value;
+  const obj = optionalObjectValue(value);
+  if (!obj) return "";
+  if (Array.isArray(obj.parts)) {
+    return obj.parts
+      .map((part) => {
+        const record = optionalObjectValue(part);
+        return record && typeof record.text === "string" && record.thought !== true ? record.text : "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  return typeof obj.text === "string" ? obj.text : "";
+}
+
+function normalizeGeminiSchema(value: unknown): Record<string, unknown> {
+  const record = optionalObjectValue(value);
+  if (!record) return { type: "object", properties: {} };
+  const result: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    if (key === "$schema") continue;
+    if (key === "type" && typeof entry === "string") {
+      result.type = entry.toLowerCase();
+      continue;
+    }
+    if (key === "properties" && entry && typeof entry === "object" && !Array.isArray(entry)) {
+      const props: Record<string, unknown> = {};
+      for (const [propName, propSchema] of Object.entries(entry as Record<string, unknown>)) {
+        props[propName] = normalizeGeminiSchema(propSchema);
+      }
+      result.properties = props;
+      continue;
+    }
+    if (key === "items" && entry && typeof entry === "object" && !Array.isArray(entry)) {
+      result.items = normalizeGeminiSchema(entry);
+      continue;
+    }
+    if ((key === "anyOf" || key === "oneOf" || key === "allOf") && Array.isArray(entry)) {
+      result[key] = entry.map((branch) =>
+        branch && typeof branch === "object" && !Array.isArray(branch)
+          ? normalizeGeminiSchema(branch)
+          : branch
+      );
+      continue;
+    }
+    result[key] = entry;
+  }
+  return result;
+}
+
+function isUnsupportedGeminiGoogleSearchRequest(body: Record<string, unknown>): boolean {
+  const tools = body.tools;
+  if (!Array.isArray(tools) || tools.length === 0) return false;
+  let hasGoogleSearch = false;
+  let hasFunctionDeclarations = false;
+  for (const entry of tools) {
+    const toolObj = optionalObjectValue(entry);
+    if (!toolObj) continue;
+    if (
+      toolObj.googleSearch !== undefined ||
+      toolObj.google_search !== undefined ||
+      toolObj.googleSearchRetrieval !== undefined ||
+      toolObj.google_search_retrieval !== undefined
+    ) {
+      hasGoogleSearch = true;
+    }
+    if (Array.isArray(toolObj.functionDeclarations) && toolObj.functionDeclarations.length > 0) {
+      hasFunctionDeclarations = true;
+    }
+  }
+  return hasGoogleSearch && !hasFunctionDeclarations;
+}
+
+function geminiTools(value: unknown): ProtocolTool[] {
+  if (!Array.isArray(value)) return [];
+  const result: ProtocolTool[] = [];
+  for (const entry of value) {
+    const toolObj = optionalObjectValue(entry);
+    if (!toolObj || !Array.isArray(toolObj.functionDeclarations)) continue;
+    for (const rawDecl of toolObj.functionDeclarations) {
+      const decl = optionalObjectValue(rawDecl);
+      if (!decl || typeof decl.name !== "string" || !decl.name.trim()) continue;
+      const rawSchema = decl.parametersJsonSchema ?? decl.parameters;
+      result.push({
+        name: decl.name,
+        ...(typeof decl.description === "string" ? { description: decl.description } : {}),
+        inputSchema: normalizeGeminiSchema(rawSchema)
+      });
+    }
+  }
+  return result;
 }
 
 function normalizedRole(value: unknown): NormalizedRole {
@@ -3659,6 +4131,32 @@ async function streamBufferedResponsesResponse(
   });
 }
 
+async function streamBufferedGeminiResponse(
+  bufferedBody: unknown,
+  response: ServerResponse,
+  target: AgentProtocol,
+  model: string,
+  signal: AbortSignal,
+  trace?: (message: string, data?: Record<string, unknown>) => void
+): Promise<void> {
+  if (signal.aborted || response.writableEnded || response.destroyed) return;
+  const converted = convertProtocolResponse(bufferedBody, target, "gemini", model);
+  if (!response.headersSent) {
+    response.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache",
+      connection: "keep-alive"
+    });
+  }
+  response.write(formatStreamFrame("gemini", converted));
+  response.end();
+  trace?.("Protocol proxy streamed buffered Gemini response", {
+    targetProtocol: target,
+    model,
+    buffered: true
+  });
+}
+
 function writeProtocolFailureResponse(
   response: ServerResponse,
   source: AgentProtocol,
@@ -3676,6 +4174,21 @@ function writeProtocolFailureResponse(
   }
   if (source === "chat-completions") {
     writeChatStreamError(response, `chatcmpl_${randomUUID().replaceAll("-", "")}`, model, message);
+    return;
+  }
+  if (source === "gemini") {
+    if (response.writableEnded || response.destroyed) return;
+    if (!response.headersSent) {
+      response.writeHead(502, { "content-type": "text/event-stream" });
+    }
+    response.write(formatStreamFrame("gemini", {
+      error: {
+        code: contextLimitError(message) ? 400 : 502,
+        message: redactTrace(message).slice(0, 1_000),
+        status: contextLimitError(message) ? "INVALID_ARGUMENT" : "INTERNAL"
+      }
+    }));
+    response.end();
     return;
   }
   if (response.writableEnded || response.destroyed) return;
@@ -3781,7 +4294,7 @@ function responsesTextFieldTrace() {
 async function streamProxyResponse(
   upstream: Response,
   response: ServerResponse,
-  target: AgentProtocol,
+  target: GatewayProtocol,
   source: AgentProtocol,
   model: string,
   signal: AbortSignal,
@@ -3796,7 +4309,8 @@ async function streamProxyResponse(
   ) => Promise<void>,
   downstreamHeartbeatMs = 15_000,
   onProviderError?: (body: unknown) => string,
-  onPublicSummary?: (text: string, itemId: string) => void | Promise<void>
+  onPublicSummary?: (text: string, itemId: string) => void | Promise<void>,
+  validateToolArguments = false
 ): Promise<StreamProxyResult> {
   const observePublicSummary = async (value: unknown) => {
     if (target !== "responses" || !value || typeof value !== "object") return;
@@ -3816,7 +4330,13 @@ async function streamProxyResponse(
       connection: "keep-alive"
     });
   }
-  const prefix = source === "responses" ? "resp_" : source === "chat-completions" ? "chatcmpl_" : "msg_";
+  const prefix = source === "responses"
+    ? "resp_"
+    : source === "chat-completions"
+      ? "chatcmpl_"
+      : source === "gemini"
+        ? "gem_"
+        : "msg_";
   const responseId = prefix + randomUUID().replaceAll("-", "");
   let lastDownstreamWriteAt = Date.now();
   const writeFrames = (items: Record<string, unknown>[]) => {
@@ -3877,6 +4397,10 @@ async function streamProxyResponse(
         model,
         choices: [{ index: 0, delta: {}, finish_reason: null }]
       }]);
+    } else if (source === "gemini") {
+      // Antigravity's Go genai iterateResponseStream rejects SSE comment lines (`: ping`).
+      response.write(formatStreamFrame("gemini", {}));
+      lastDownstreamWriteAt = Date.now();
     } else {
       writeFrames([{ type: "ping" }]);
     }
@@ -3902,6 +4426,8 @@ async function streamProxyResponse(
   const responseToolCallIds = new Set<string>();
   const sourceToolCallIds = new Map<number, string>();
   const sourceToolItemIds = new Map<number, string>();
+  const sourceToolIndexByItemId = new Map<string, number>();
+  const sourceToolIndexByCallId = new Map<string, number>();
   const sourceToolNames = new Map<number, string>();
   const sourceToolArguments = new Map<number, string>();
   const sourceToolFinals = new Set<number>();
@@ -4143,6 +4669,29 @@ async function streamProxyResponse(
       }
       return [{ id: responseId, object: "chat.completion.chunk", model, choices: [{ index: 0, delta: { tool_calls: [{ index: key, ...(id ? { id } : {}), type: "function", function: { ...(name ? { name } : {}), arguments: delta } }] }, finish_reason: null }] }];
     }
+    if (event.type === "tool_call_delta" && source === "gemini") {
+      let key = event.toolIndex;
+      if (key === undefined && event.toolItemId) key = sourceToolIndexByItemId.get(event.toolItemId);
+      if (key === undefined && event.toolCallId) key = sourceToolIndexByCallId.get(event.toolCallId);
+      if (key === undefined) key = 0;
+      const id = event.toolCallId ?? sourceToolCallIds.get(key) ?? `call_${randomUUID().replaceAll("-", "")}`;
+      sourceToolCallIds.set(key, id);
+      if (event.toolItemId) sourceToolIndexByItemId.set(event.toolItemId, key);
+      sourceToolIndexByCallId.set(id, key);
+      if (event.toolName) sourceToolNames.set(key, event.toolName);
+      const previousArguments = sourceToolArguments.get(key) ?? "";
+      const incomingArguments = event.argumentsDelta ?? "";
+      if (event.toolCallFinal) {
+        sourceToolArguments.set(key, incomingArguments || previousArguments);
+      } else if (incomingArguments) {
+        sourceToolArguments.set(key, `${previousArguments}${incomingArguments}`);
+      } else if (!sourceToolArguments.has(key)) {
+        sourceToolArguments.set(key, "");
+      }
+      // Gemini functionCall parts carry a parsed JSON object rather than raw
+      // argument fragments; hold until validation and flush before terminal.
+      return [];
+    }
     return convertStreamEvent(event, source, model, target, responseId);
   };
   const processFrame = async (parsed: unknown) => {
@@ -4266,7 +4815,7 @@ async function streamProxyResponse(
       }
     );
     if (failure) {
-      if (source !== "anthropic-messages" &&
+      if (!validateToolArguments && source !== "anthropic-messages" && source !== "gemini" &&
           !isClientToolSearch(sourceToolNames.get(toolIndex) ?? "", sourceTools)) {
         trace?.("Tool argument error delivered to the native Harness for Agent correction", {
           diagnostic: true, diagnosticKind: "proxy.tool.arguments", errorCode: failure.code,
@@ -4372,6 +4921,37 @@ async function streamProxyResponse(
       ]);
     }
   }
+  if (!streamFailed && providerCompleted && source === "gemini" && sourceToolCallIds.size > 0) {
+    const toolParts: Array<Record<string, unknown>> = [];
+    const orderedKeys = [...sourceToolCallIds.keys()].sort((a, b) => a - b);
+    for (let idx = 0; idx < orderedKeys.length; idx++) {
+      const key = orderedKeys[idx]!;
+      if (sourceToolFinals.has(key)) continue;
+      sourceToolFinals.add(key);
+      const id = sourceToolCallIds.get(key)!;
+      const name = sourceToolNames.get(key) ?? "tool";
+      const argumentsValue = normalizeToolArguments(sourceToolArguments.get(key) ?? "", name);
+      const parsedArgs = safeJson(argumentsValue);
+      toolParts.push({
+        functionCall: {
+          id,
+          name,
+          args: parsedArgs && typeof parsedArgs === "object" && !Array.isArray(parsedArgs) ? parsedArgs : {}
+        },
+        ...(idx === 0 ? { thoughtSignature: GEMINI_SKIP_THOUGHT_SIGNATURE } : {})
+      });
+    }
+    if (toolParts.length > 0) {
+      writeFrames([{
+        responseId,
+        modelVersion: model,
+        candidates: [{
+          index: 0,
+          content: { role: "model", parts: toolParts }
+        }]
+      }]);
+    }
+  }
   // A provider must explicitly terminate a stream. Returning a synthetic
   // success for an EOF/error would make a broken gateway look compatible and
   // can strand tool calls in the child harness. Emit a source-native error so
@@ -4445,6 +5025,13 @@ function splitSseEvents(value: string): { events: Array<{ data: string }>; rest:
 }
 
 export function convertStreamEvent(event: NormalizedStreamEvent, source: AgentProtocol, model: string, target?: AgentProtocol, streamId?: string): Record<string, unknown>[] {
+  if (event.type === "reasoning_delta" && source === "gemini" && event.text) {
+    return [{
+      responseId: streamId ?? `gem_${randomUUID().replaceAll("-", "")}`,
+      modelVersion: model,
+      candidates: [{ index: 0, content: { role: "model", parts: [{ text: event.text, thought: true }] } }]
+    }];
+  }
   if (event.type === "reasoning_delta" && source === "chat-completions" && (target ?? source) === "chat-completions" && event.text) {
     // Native Chat clients use reasoning chunks to keep their stream idle timers alive.
     return [{ id: streamId ?? `chatcmpl_${randomUUID()}`, object: "chat.completion.chunk", model, choices: [{ index: 0, delta: { reasoning_content: event.text }, finish_reason: null }] }];
@@ -4452,15 +5039,50 @@ export function convertStreamEvent(event: NormalizedStreamEvent, source: AgentPr
   if (event.type === "text_delta") {
     if (source === "responses") return [{ type: "response.output_text.delta", delta: event.text ?? "" }];
     if (source === "chat-completions") return [{ id: streamId ?? `chatcmpl_${randomUUID()}`, object: "chat.completion.chunk", model, choices: [{ index: 0, delta: { content: event.text ?? "" }, finish_reason: null }] }];
+    if (source === "gemini") return [{
+      responseId: streamId ?? `gem_${randomUUID().replaceAll("-", "")}`,
+      modelVersion: model,
+      candidates: [{ index: 0, content: { role: "model", parts: [{ text: event.text ?? "" }] } }]
+    }];
     return [{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: event.text ?? "" } }];
   }
   if (event.type === "tool_call_delta") {
     if (source === "responses") return [{ type: "response.function_call_arguments.delta", item_id: event.toolCallId ?? `call_${randomUUID()}`, delta: event.argumentsDelta ?? "" }];
     if (source === "chat-completions") return [{ id: streamId ?? `chatcmpl_${randomUUID()}`, object: "chat.completion.chunk", model, choices: [{ index: 0, delta: { tool_calls: [{ index: event.toolIndex ?? 0, ...(event.toolCallId ? { id: event.toolCallId } : {}), type: "function", function: { ...(event.toolName ? { name: event.toolName } : {}), arguments: event.argumentsDelta ?? "" } }] }, finish_reason: null }] }];
+    if (source === "gemini") {
+      const parsedArgs = safeJson(normalizeToolArguments(event.argumentsDelta ?? "", event.toolName));
+      return [{
+        responseId: streamId ?? `gem_${randomUUID().replaceAll("-", "")}`,
+        modelVersion: model,
+        candidates: [{
+          index: 0,
+          content: {
+            role: "model",
+            parts: [{
+              functionCall: {
+                id: event.toolCallId ?? `call_${randomUUID().replaceAll("-", "")}`,
+                name: event.toolName ?? "tool",
+                args: parsedArgs && typeof parsedArgs === "object" && !Array.isArray(parsedArgs) ? parsedArgs : {}
+              },
+              thoughtSignature: GEMINI_SKIP_THOUGHT_SIGNATURE
+            }]
+          }
+        }]
+      }];
+    }
     return [{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: event.argumentsDelta ?? "" } }];
   }
   if (event.type === "error" && source === "responses" && contextLimitError(event.error))
     return [responsesContextLimitEvent(event.error ?? "Model context window exceeded")];
+  if (event.type === "error" && source === "gemini") {
+    return [{
+      error: {
+        code: contextLimitError(event.error) ? 400 : 502,
+        message: event.error ?? "provider stream failed",
+        status: contextLimitError(event.error) ? "INVALID_ARGUMENT" : "INTERNAL"
+      }
+    }];
+  }
   if (event.type === "error") return [{ type: "error", error: {
     ...(source === "anthropic-messages" && contextLimitError(event.error) ? { type: "invalid_request_error" } : {}),
     message: event.error ?? "provider stream failed"
@@ -4602,9 +5224,9 @@ function usageForProtocol(
   to: AgentProtocol
 ): Record<string, unknown> | undefined {
   if (!usage) return undefined;
-  const input = usageNumber(usage, ["input_tokens", "prompt_tokens", "inputTokens"]);
-  const output = usageNumber(usage, ["output_tokens", "completion_tokens", "outputTokens"]);
-  const cached = usageNumber(usage, ["cache_read_input_tokens", "cached_input_tokens", "cached_tokens", "cacheReadInputTokens"])
+  const input = usageNumber(usage, ["input_tokens", "prompt_tokens", "inputTokens", "promptTokenCount"]);
+  const output = usageNumber(usage, ["output_tokens", "completion_tokens", "outputTokens", "candidatesTokenCount"]);
+  const cached = usageNumber(usage, ["cache_read_input_tokens", "cached_input_tokens", "cached_tokens", "cacheReadInputTokens", "cachedContentTokenCount"])
     ?? usageNumber(optionalObjectValue(usage.input_tokens_details), ["cached_tokens"])
     ?? usageNumber(optionalObjectValue(usage.prompt_tokens_details), ["cached_tokens"]);
   const cacheCreation = from === "anthropic-messages"
@@ -4612,7 +5234,7 @@ function usageForProtocol(
       (usage.cache_creation === undefined ? undefined : usageRecordTotal(usage.cache_creation))
     : undefined;
   // Anthropic reports cache reads and writes in addition to input_tokens.
-  // Responses and Chat count cached input inside their input total.
+  // Responses, Chat, and Gemini count cached input inside their input total.
   const physicalInput = input === undefined && cached === undefined && cacheCreation === undefined
     ? undefined
     : from === "anthropic-messages"
@@ -4622,16 +5244,19 @@ function usageForProtocol(
     : to === "anthropic-messages"
       ? Math.max(0, physicalInput - (cached ?? 0) - (cacheCreation ?? 0))
       : physicalInput;
-  const reportedTotal = usageNumber(usage, ["total_tokens", "totalTokens"]);
+  const reportedTotal = usageNumber(usage, ["total_tokens", "totalTokens", "totalTokenCount"]);
   const computedTotal = physicalInput === undefined && output === undefined
     ? undefined : (physicalInput ?? 0) + (output ?? 0);
   const total = reportedTotal === undefined && computedTotal === undefined
     ? undefined : Math.max(reportedTotal ?? 0, computedTotal ?? 0);
   const result: Record<string, unknown> = { ...usage };
   for (const key of [
-    "input_tokens", "prompt_tokens", "inputTokens", "output_tokens", "completion_tokens", "outputTokens",
-    "total_tokens", "totalTokens", "cache_read_input_tokens", "cached_input_tokens", "cached_tokens",
-    "cacheReadInputTokens", "cache_creation_input_tokens", "cacheCreationInputTokens",
+    "input_tokens", "prompt_tokens", "inputTokens", "promptTokenCount",
+    "output_tokens", "completion_tokens", "outputTokens", "candidatesTokenCount",
+    "total_tokens", "totalTokens", "totalTokenCount",
+    "cache_read_input_tokens", "cached_input_tokens", "cached_tokens",
+    "cacheReadInputTokens", "cachedContentTokenCount",
+    "cache_creation_input_tokens", "cacheCreationInputTokens",
     "input_tokens_details", "prompt_tokens_details", "cache_creation"
   ]) delete result[key];
   if (to === "responses") {
@@ -4644,6 +5269,11 @@ function usageForProtocol(
     if (output !== undefined) result.completion_tokens = output;
     if (total !== undefined) result.total_tokens = total;
     if (cached !== undefined) result.prompt_tokens_details = { cached_tokens: cached };
+  } else if (to === "gemini") {
+    if (outputInput !== undefined) result.promptTokenCount = outputInput;
+    if (output !== undefined) result.candidatesTokenCount = output;
+    if (cached !== undefined) result.cachedContentTokenCount = cached;
+    if (total !== undefined) result.totalTokenCount = total;
   } else {
     if (outputInput !== undefined) result.input_tokens = outputInput;
     if (output !== undefined) result.output_tokens = output;
@@ -4667,6 +5297,11 @@ function mapStopReason(reason: string | undefined, target: AgentProtocol): strin
     if (normalized === "length" || normalized === "max_tokens" || normalized === "max_output_tokens" || normalized === "incomplete") return "max_tokens";
     if (normalized === "stop_sequence") return "stop_sequence";
     return "end_turn";
+  }
+  if (target === "gemini") {
+    if (normalized === "length" || normalized === "max_tokens" || normalized === "max_output_tokens" || normalized === "incomplete") return "MAX_TOKENS";
+    if (normalized === "content_filter" || normalized === "safety") return "SAFETY";
+    return "STOP";
   }
   return reason && reason !== "stop" && reason !== "end_turn" ? reason : "completed";
 }
@@ -4711,6 +5346,14 @@ function terminalStreamEvents(
     }];
   }
   if (source === "chat-completions") return [{ id: streamId ?? `chatcmpl_${randomUUID().replaceAll("-", "")}`, object: "chat.completion.chunk", model, choices: [{ index: 0, delta: {}, finish_reason: mapStopReason(stopReason, source) }], ...(mappedUsage ? { usage: mappedUsage } : {}) }];
+  if (source === "gemini") {
+    return [{
+      responseId: streamId ?? `gem_${randomUUID().replaceAll("-", "")}`,
+      modelVersion: model,
+      candidates: [{ index: 0, content: { role: "model", parts: [] }, finishReason: mapStopReason(stopReason, source) }],
+      ...(mappedUsage ? { usageMetadata: mappedUsage } : {})
+    }];
+  }
   return [{ type: "message_delta", delta: { stop_reason: mapStopReason(stopReason, source), stop_sequence: null }, ...(mappedUsage ? { usage: mappedUsage } : {}) }, { type: "message_stop" }];
 }
 
@@ -4744,6 +5387,28 @@ export function convertProtocolResponse(
     const message: Record<string, unknown> = { role: "assistant", content: normalized.text || null };
     if (normalized.toolCalls.length) message.tool_calls = normalized.toolCalls.map((call) => ({ id: call.id, type: "function", function: { name: call.name, arguments: call.arguments } }));
     return { id: normalized.id, object: "chat.completion", model: normalized.model, choices: [{ index: 0, message, finish_reason: normalized.toolCalls.length ? "tool_calls" : mappedStopReason }], ...(mappedUsage ? { usage: mappedUsage } : {}) };
+  }
+  if (source === "gemini") {
+    const parts: Array<Record<string, unknown>> = [];
+    if (normalized.text) parts.push({ text: normalized.text });
+    for (let idx = 0; idx < normalized.toolCalls.length; idx++) {
+      const call = normalized.toolCalls[idx]!;
+      const parsedArgs = safeJson(call.arguments);
+      parts.push({
+        functionCall: {
+          id: call.id,
+          name: call.name,
+          args: parsedArgs && typeof parsedArgs === "object" && !Array.isArray(parsedArgs) ? parsedArgs : {}
+        },
+        ...(idx === 0 ? { thoughtSignature: GEMINI_SKIP_THOUGHT_SIGNATURE } : {})
+      });
+    }
+    return {
+      responseId: normalized.id,
+      modelVersion: normalized.model,
+      candidates: [{ index: 0, content: { role: "model", parts }, finishReason: mappedStopReason }],
+      ...(mappedUsage ? { usageMetadata: mappedUsage } : {})
+    };
   }
   return {
     id: normalized.id,
@@ -4786,6 +5451,35 @@ function extractNormalizedResponse(value: unknown, protocol: AgentProtocol, fall
     }) : [];
     return { id: typeof record.id === "string" ? record.id : `chatcmpl_${randomUUID()}`, model: typeof record.model === "string" ? record.model : fallbackModel, text: assistantVisibleText(message.content), toolCalls, usage: optionalObjectValue(record.usage), stopReason: typeof choice.finish_reason === "string" ? choice.finish_reason : undefined };
   }
+  if (protocol === "gemini") {
+    const candidates = Array.isArray(record.candidates) ? record.candidates : [];
+    const candidate = candidates[0] && typeof candidates[0] === "object" ? candidates[0] as Record<string, unknown> : {};
+    const contentObj = optionalObjectValue(candidate.content);
+    const parts = Array.isArray(contentObj?.parts) ? contentObj.parts : [];
+    const textParts: string[] = [];
+    const toolCalls: NormalizedResponse["toolCalls"] = [];
+    for (const rawPart of parts) {
+      const part = optionalObjectValue(rawPart);
+      if (!part) continue;
+      if (typeof part.text === "string" && part.thought !== true) textParts.push(part.text);
+      const fc = optionalObjectValue(part.functionCall);
+      if (fc && typeof fc.name === "string" && fc.name.trim()) {
+        toolCalls.push({
+          id: typeof fc.id === "string" && fc.id.trim() ? fc.id.trim() : `call_${randomUUID()}`,
+          name: fc.name,
+          arguments: normalizeToolArguments(JSON.stringify(fc.args ?? {}), fc.name)
+        });
+      }
+    }
+    return {
+      id: typeof record.responseId === "string" ? record.responseId : `gem_${randomUUID()}`,
+      model: typeof record.modelVersion === "string" ? record.modelVersion : fallbackModel,
+      text: textParts.join("\n"),
+      toolCalls,
+      usage: optionalObjectValue(record.usageMetadata),
+      stopReason: typeof candidate.finishReason === "string" ? candidate.finishReason : undefined
+    };
+  }
   const content = Array.isArray(record.content) ? record.content : [];
   const textParts: string[] = [];
   const toolCalls: NormalizedResponse["toolCalls"] = [];
@@ -4820,6 +5514,27 @@ function writeJsonError(response: ServerResponse, status: number, message: strin
   }
   response.writeHead(status, { "content-type": "application/json" });
   if (protocol === "anthropic-messages") response.end(JSON.stringify({ type: "error", error: { type: contextLimitError(message) ? "invalid_request_error" : "api_error", message } }));
+  else if (protocol === "gemini") response.end(JSON.stringify({
+    error: {
+      code: status,
+      message,
+      status: status === 401
+        ? "UNAUTHENTICATED"
+        : status === 403
+          ? "PERMISSION_DENIED"
+          : status === 404
+            ? "NOT_FOUND"
+            : status === 429
+              ? "RESOURCE_EXHAUSTED"
+              : status === 503
+                ? "UNAVAILABLE"
+                : status === 504
+                  ? "DEADLINE_EXCEEDED"
+                  : status === 400 || contextLimitError(message)
+                    ? "INVALID_ARGUMENT"
+                    : "INTERNAL"
+    }
+  }));
   else response.end(JSON.stringify({ error: { message, type: contextLimitError(message) ? "invalid_request_error" : "api_error",
     ...(contextLimitError(message) ? { code: "context_length_exceeded" } : {}) } }));
 }

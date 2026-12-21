@@ -43,6 +43,7 @@ function minimalState(id: string): ProjectState {
   return {
     id,
     title: "Workspace artifact test",
+    git: { enabled:false, status:"disabled" },
     requirement: "Keep direct workspace artifacts visible.",
     status: "running",
     phase: "idea:running",
@@ -295,6 +296,7 @@ describe("ProjectStorage project workspace", () => {
     const storage = new ProjectStorage(root, new EventHub());
     const state = minimalState("prj_66666666666666666666666666666666");
     state.orchestration = normalizeAgentOrchestrationTemplate(state.orchestration);
+    delete state.git; // Only this negative fixture intentionally omits the v3 delivery setting.
     await storage.createProject(state);
     await expect(storage.tryLoadState(state.id)).resolves.toBeUndefined();
     state.git = { enabled: false, status: "disabled" };

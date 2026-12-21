@@ -46,6 +46,6 @@ Google co-scientist may use the separately established synchronous scheduling/fi
 
 Validate offline, then check full Skill staging, permissions, and actual tools. Valid configuration is not an executed scientific method. Install a missing CLI from source/tarball under the README, not a guessed registry name. Record run.started.runId and judge run.result status: only completed means SDK completion. Git-on original-directory delivery additionally requires workspaceDelivery.status synced and actual artifacts/evidence.
 
-Ctrl+C/SIGTERM requests safe pause. Wait for exit and a copyable resume command. Only one host may open a data directory; list/show/events can recover tasks. Watch foreground events. Git-off cancel is terminal; Git-on cancel is recoverable Stop. Reuse dataDir/runtime-config/run ID; do not start a new run as recovery. See [lifecycle](references/usage-en.md).
+Explicit cancel requests a resumable Stop in both Git modes. Ctrl+C/SIGTERM requests a safe pause for Git-off and a Stop for Git-on. Wait for the CLI to close and print the resume command. Reuse the original dataDir, runtime-config and run ID. Only one host may open a data directory. The list, show and events commands can recover tasks, so watch the foreground event stream during a run. See [lifecycle](references/usage-en.md).
 
 Deliver files, key routes/completion conditions, validation results, and executable commands. For real runs, include ID, final status, artifacts, and unresolved items. Simulated model/routing tests are not paper-result reproduction.

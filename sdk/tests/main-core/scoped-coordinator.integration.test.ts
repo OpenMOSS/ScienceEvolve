@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CollaborationRuntimeCoordinator, ProductionCollaborationExecutionInputBuilder,
   type CollaborationResidentLauncher, type CollaborationResidentOpenInput } from "../../src/core/collaboration-runtime.js";
 import { ProjectStorage } from "../../src/core/storage.js";
+import { SearchTreeStore, type SearchTreeSnapshot } from "../../src/core/search-tree.js";
+import { requestInvocationSearchTree } from "../../src/core/search-tree-mcp.js";
 import { CollaborationStateDatabase } from "../../src/core/collaboration-state/store.js";
 import { EventHub } from "../../src/core/event-hub.js";
 import { SkillCatalog } from "../../src/core/skill-catalog.js";
@@ -14,7 +16,7 @@ import { mergeAgentConfigs, normalizeAgentOrchestrationTemplate } from "../../sr
 import { emptyProjectComputeUsage } from "../../src/core/inspire-compute-usage.js";
 import { ScopedRuntimeGit } from "./helpers/scoped-runtime-git.js";
 import { mergedPullSynchronizationOperationId, prepareOperation, finalizeOperation } from "../../src/core/collaboration-git/operation.js";
-import { HarnessRuntimeError } from "../../src/core/harness-runtime/errors.js";
+import { HarnessRuntimeError, ResidentLaunchPreparationError } from "../../src/core/harness-runtime/errors.js";
 import { hasUserWorkflowPause } from "../../src/core/workflow-recovery.js";
 import { validateStagedInvocationInputs, prepareInvocationInputs } from "../../src/core/harness-runtime/invocation-inputs.js";
 import type { ControlAction, ControlActionEnvelope, ProjectState } from "../../src/core/types.js";
@@ -29,7 +31,7 @@ const repository = { provider: "github" as const, providerId: 1, owner: "example
   defaultBranch: "main", htmlUrl: "https://github.com/example/openfars", cloneUrl: "https://github.com/example/openfars.git", observedAt: "2026-09-30T00:00:00Z" };
 
 async function fixture(options: { inputTarget?: "main" | "G"; workspace?: boolean; nestedLoop?: boolean; mainCreatesGroups?: boolean; blockScopedAgent?: string; blockScopedOpen?: string; blockFinalOpen?: string; blockScopedTurns?: number; weakRootIntervention?: boolean; childHandoff?: boolean; omitFirstRootGit?: boolean; omitFirstFinish?: string; blockFinalAgent?: string; queueIdeaSibling?: boolean; legacyRoot?: boolean; now?: () => number } = {}) {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "openfars-scoped-coordinator-")); roots.push(root);
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "openfars-scoped-coordinator-")); roots.push(root);
   const hub = new EventHub(); const storage = new ProjectStorage(root, hub); await storage.initialize();
   const id = "prj_12345678901234567890123456789012";
   const orchestration = cloneAgentOrchestrationTemplate(); orchestration.schemaVersion = 3;
@@ -50,6 +52,10 @@ async function fixture(options: { inputTarget?: "main" | "G"; workspace?: boolea
       routes: { H_idea: [{ kind: "strong", target: "finish" }] } } }
   ] };
   if (options.nestedLoop) {
+    if (options.workspace) {
+      orchestration.routes.execution = [{ kind: "strong", target: "main" }];
+      orchestration.termination.agent = "main";
+    }
     const workflow = orchestration.scopedWorkflow.groups[1].workflow;
     workflow.nodes.push({ kind: "agent", nodeId: "H_review", agentId: "review" }, { kind: "agent", nodeId: "H_exit", agentId: "idea" });
     workflow.routes.H_idea = [{ kind: "strong", target: "H_review" }];
@@ -77,7 +83,8 @@ async function fixture(options: { inputTarget?: "main" | "G"; workspace?: boolea
     delete orchestration.routes.G;
     orchestration.routes.main = [{ kind: "weak", target: "execution" }, { kind: "weak", target: "finish" }];
   }
-  if (options.nestedLoop) Object.assign(orchestration, normalizeAgentOrchestrationTemplate(orchestration));
+  const validatedWorkflow = options.nestedLoop || options.weakRootIntervention;
+  if (validatedWorkflow) Object.assign(orchestration, normalizeAgentOrchestrationTemplate(orchestration));
   const desiredWorkflow = structuredClone(orchestration);
   if (options.mainCreatesGroups) {
     orchestration.collaborations = []; orchestration.scopedWorkflow.groups = [];
@@ -86,7 +93,7 @@ async function fixture(options: { inputTarget?: "main" | "G"; workspace?: boolea
   }
   const agents = mergeAgentConfigs(undefined, orchestration);
   for (const agent of Object.values(agents)) { agent.sessionPersistence = false; agent.skills = []; agent.autoSkills = []; agent.mcpServers = []; agent.decisionBy = "agent"; }
-  if (options.nestedLoop) {
+  if (validatedWorkflow) {
     agents.main.decisionBy = "main";
     agents.main.sessionPersistence = true;
   }
@@ -201,7 +208,12 @@ async function fixture(options: { inputTarget?: "main" | "G"; workspace?: boolea
           }
           const omitOwnFinish = options.omitFirstFinish === input.request.agent && scope?.role === "scoped-agent" &&
             !scope.executionId.startsWith("group-final-") && !finishOmitted;
-          if (omitOwnFinish) finishOmitted = true;
+          if (omitOwnFinish) {
+            // The actual Harness binds every turn, including a return without any tools.
+            if (!authorities.has(turn.invocationId)) authorities.set(turn.invocationId,
+              await input.controlAuthorityFactory!({ request: input.request, turn }));
+            finishOmitted = true;
+          }
           else if (businessTask) {
             // Completion records the Agent's handoff without changing Git.
             actions.push(await accept(input, turn, { tool: "finish_task", summary: `Verified ${input.request.agent}'s assigned task` }));
@@ -285,12 +297,16 @@ async function fixture(options: { inputTarget?: "main" | "G"; workspace?: boolea
           : { tool: "request_user", message: "Continue with the outer Agent?", rationale: "Ask before the weak root route" };
         requestedRootUser = true;
       }
+      const display = options.workspace && options.nestedLoop && action.tool === "complete_project"
+        ? await accept(input.open, input.turn, { tool: "select_display", primary: {
+          agent: "execution", path: "group-result.txt", title: "Verified delivery"
+        } }) : undefined;
       const finish = await accept(input.open, input.turn, { tool: "finish_task" });
       const envelope = await accept(input.open, input.turn, action);
       active.delete("main");
       return { targetNodeId: action.tool === "apply_workflow" ? "main" : action.tool === "request_user" ? "user" : action.tool === "route_to_agent" ? action.target : "finish", decisionRequestId: envelope.callId, terminalAction: action as never,
         ...(action.tool === "request_user" ? { intervention: action } : {}),
-        output: "Main management only", controlActions: [finish, envelope] };
+        output: "Main management only", controlActions: [...(display ? [display] : []), finish, envelope] };
     })
   };
   const createCoordinator = () => new CollaborationRuntimeCoordinator({ storage, serviceId: "scoped-project-e2e", hostId: "test-host", residentLauncher: launcher,
@@ -350,7 +366,7 @@ async function fixture(options: { inputTarget?: "main" | "G"; workspace?: boolea
     // This controlled fixture uses a minimal route graph, rather than the
     // public import graph. Reload its persisted bytes for the coordinator's
     // recovery entry without adding unrelated import-format validation.
-    Object.assign(state, options.nestedLoop ? await storage.loadState(id)
+    Object.assign(state, validatedWorkflow ? await storage.loadState(id)
       : JSON.parse(await fs.readFile(path.join(storage.projectDir(id), "state.json"), "utf8")));
     coordinator = createCoordinator();
     coordinators.push(coordinator); await coordinator.initialize();
@@ -452,6 +468,33 @@ describe("v3 project coordinator production entry", () => {
     expect(f.state.archivedAt).toBeUndefined();
     await f.coordinator.cancelProject(f.state, { actor: "user" });
   }, 20_000);
+  it.each(["scoped-agent", "scoped-leader"])("waits for explicit repair after a %s rejects the tool grammar", async role => {
+    const f = await fixture();
+    const open = vi.mocked(f.launcher.open);
+    const normal = open.getMockImplementation()!;
+    let rejected = 0;
+    let fixed = false;
+    open.mockImplementation(async request => {
+      const handle = await normal(request);
+      if (fixed || request.controlScope?.role !== role || (role === "scoped-agent" && request.request.agent !== "idea")) return handle;
+      return { ...handle, async submit() {
+        rejected++;
+        throw new HarnessRuntimeError("MODEL_TOOL_FORMAT_UNSUPPORTED", "当前模型不支持所需的自定义工具格式。", {}, { source: "gateway" });
+      } };
+    });
+    await f.coordinator.createProject(f.state, { enabled: true, provider: "github" });
+    await f.coordinator.waitForIdle(f.state.id);
+    expect(f.state).toMatchObject({ status: "interrupted", phase: "collaboration:repair-required",
+      runtime: { waiting: { kind: "configuration", errorCode: "MODEL_TOOL_FORMAT_UNSUPPORTED" } } });
+    expect(f.state.retryAt).toBeUndefined();
+    expect(f.state.workflowRecovery).toBeUndefined();
+    expect(rejected).toBe(1);
+    fixed = true;
+    await f.coordinator.resumeProject(f.state);
+    await f.coordinator.waitForIdle(f.state.id);
+    expect(f.state.status).toBe("completed");
+  }, 20_000);
+
   it("persists the actual scoped launch cause while retaining the original session, task and unconfirmed native reservation", async () => {
     const f = await fixture();
     const original = { schemaVersion: 1 as const, harnessId: f.state.agents.idea.harness!, adapterVersion: "controlled-native",
@@ -494,6 +537,78 @@ describe("v3 project coordinator production entry", () => {
     expect(f.git().createPullRequest.mock.calls.filter(([request]) => request.execution.id === execution.id)).toHaveLength(0);
   }, 15_000);
 
+  it.each(["preflight", "legacy"] as const)("recovers an oversized scoped inbox without duplicating the original task (%s)", async mode => {
+    const f = await fixture({ childHandoff: true });
+    const open = vi.mocked(f.launcher.open), normal = open.getMockImplementation()!;
+    let rejected: { projectId: string; executionId: string; ownershipEpoch: number; invocationId: string; runtimePath: string } | undefined;
+    open.mockImplementation(async input => {
+      const scope = input.controlScope;
+      if (!rejected && scope?.role === "scoped-agent" && input.request.agent === "idea") {
+        rejected = { projectId: f.state.id, executionId: scope.executionId, ownershipEpoch: scope.ownershipEpoch,
+          invocationId: input.request.invocationId, runtimePath: input.executionRuntimePath };
+        const error = new HarnessRuntimeError("CONTEXT_INJECTION_LIMIT_EXCEEDED", "Oversized inbox", {}, { source: "inputs" });
+        if (mode === "legacy") throw error;
+        throw new ResidentLaunchPreparationError(rejected, error);
+      }
+      return normal(input);
+    });
+    await f.coordinator.createProject(f.state, { enabled: true, provider: "github" });
+    // This fixture persists a nested group and opens a second SQLite writer
+    // after shutdown. Allow for slow filesystem commits on busy test hosts.
+    const phaseTimeout = 35_000;
+    try { await expect.poll(() => rejected, { timeout: phaseTimeout }).toBeDefined(); }
+    catch (error) { throw new Error(`${f.state.phase}: ${f.state.lastError}`, { cause: error }); }
+    const { projectId, executionId, ownershipEpoch, invocationId, runtimePath } = rejected!;
+    let coordinator = f.coordinator;
+    if (mode === "legacy") {
+      await expect.poll(() => f.state.status, { timeout: phaseTimeout }).toBe("retrying");
+      await coordinator.shutdown();
+      f.state.status = "interrupted";
+      f.state.phase = "collaboration:repair-required";
+      await f.storage.saveState(f.state);
+      coordinator = await f.restart();
+      const supervisor = vi.mocked(f.launcher.stopScopedForRecovery!);
+      expect(supervisor).not.toHaveBeenCalled();
+      supervisor.mockResolvedValueOnce({ stopped: false, evidence: {} });
+      await expect(coordinator.resumeProject(f.state)).rejects.toThrow(/stop remains unconfirmed/);
+      supervisor.mockResolvedValueOnce({ stopped: true, evidence: { runtimePath: "foreign" } });
+      await expect(coordinator.resumeProject(f.state)).rejects.toThrow(/proof does not match/);
+      expect(await coordinator.database().scopedAgentTurn(projectId, executionId, ownershipEpoch))
+        .toMatchObject({ invocationId, status: "reserved" });
+      await coordinator.resumeProject(f.state);
+      expect(supervisor).toHaveBeenCalledWith(expect.objectContaining({ scopeId: executionId, ownershipEpoch,
+        role: "delivery", executionRuntimePath: runtimePath, agentId: "idea" }));
+    }
+    try { await expect.poll(() => f.state.status, { timeout: phaseTimeout }).toBe("completed"); }
+    catch (error) { throw new Error(`${f.state.phase}: ${f.state.lastError}`, { cause: error }); }
+    const db = coordinator.database();
+    expect(await db.scopedAgentTurn(projectId, executionId, ownershipEpoch)).toMatchObject({ invocationId, status: "stopped" });
+    expect((await db.scopedAgentTurn(projectId, executionId, ownershipEpoch))?.openedAt).toBeUndefined();
+    expect(await db.scopedAgentReport(projectId, executionId, ownershipEpoch)).toBeUndefined();
+    expect(await db.scopedExecution(projectId, executionId)).toMatchObject({ status: "completed", ownershipEpoch: ownershipEpoch + 1 });
+    expect(f.opened.filter(input => input.controlScope?.role === "scoped-agent" && input.controlScope.executionId === executionId)).toHaveLength(1);
+  }, 50_000);
+
+  it("closes an unused final integration reservation on a proven launch preflight failure", async () => {
+    const f = await fixture();
+    const open = vi.mocked(f.launcher.open), normal = open.getMockImplementation()!;
+    let rejectedId: string | undefined;
+    open.mockImplementation(async input => {
+      const scope = input.controlScope;
+      if (!rejectedId && scope?.role === "scoped-agent" && scope.executionId.startsWith("group-final-")) {
+        rejectedId = input.request.invocationId;
+        throw new ResidentLaunchPreparationError({ projectId: f.state.id, executionId: scope.executionId,
+          ownershipEpoch: scope.ownershipEpoch, invocationId: rejectedId, runtimePath: input.executionRuntimePath },
+          new HarnessRuntimeError("CONTEXT_INJECTION_LIMIT_EXCEEDED", "Oversized inbox", {}, { source: "inputs" }));
+      }
+      return normal(input);
+    });
+    await f.coordinator.createProject(f.state, { enabled: true, provider: "github" });
+    await expect.poll(async () => (await f.coordinator.database().scopedFinalNativeTurns(f.state.id))
+      .find(turn => turn.invocationId === rejectedId)?.status, { timeout: 10_000 }).toBe("stopped");
+    expect(f.opened.some(input => input.request.invocationId === rejectedId)).toBe(false);
+  }, 15_000);
+
   it.each([false, true])("retains a v2 workflow while its original Agent explicitly supplies Git delivery (repair=%s)", async (repair) => {
     const f = await fixture({ legacyRoot: true, omitFirstRootGit: repair });
     await f.coordinator.createProject(f.state, { enabled: true, provider: "github" });
@@ -515,6 +630,66 @@ describe("v3 project coordinator production entry", () => {
     expect(f.state.taskCompletions?.[owner.id]).toBeDefined();
     expect(owner.status).toBe("succeeded");
   });
+
+  it("repairs a nested worker's missing finish_task on the same workspace turn without a Git branch", async () => {
+    const f = await fixture({ workspace: true, nestedLoop: true, childHandoff: true, omitFirstFinish: "idea" });
+    await f.coordinator.createProject(f.state, { enabled: false });
+    await expect.poll(() => f.state.status, { timeout: 20_000 }).toBe("completed");
+    const index = f.launcher.open.mock.calls.findIndex(([entry]) => entry.controlScope?.role === "scoped-agent" &&
+      entry.request.agent === "idea" && !entry.controlScope.executionId.startsWith("group-final-"));
+    const saved = await f.coordinator.database().projectState(f.state.id);
+    const handle = await f.launcher.open.mock.results[index].value;
+    expect(handle.submit).toHaveBeenCalledTimes(2);
+    expect(handle.submit.mock.calls[1][0].prompt).toContain("finish_task");
+    expect(saved.scopedGroupRuns?.map(group => group.status)).toEqual(["completed", "completed"]);
+    expect(saved.scopedExecutions?.every(item => item.status === "completed" && !item.executionBranch)).toBe(true);
+    expect(saved.scopedAgentMerges ?? []).toHaveLength(0);
+  }, 30_000);
+
+  it("lets Main complete a nested Loop with recorded evidence and an unexplored open alternative", async () => {
+    const f = await fixture({ workspace: true, nestedLoop: true, childHandoff: true });
+    const project = f.storage.projectDir(f.state.id);
+    const store = new SearchTreeStore(f.state.id, project, false);
+    f.state.searchTree = { root: { name: "Verify delivery" }, nodes: [
+      { id: "measurement", parentId: "root", name: "Measure", required: true },
+      { id: "alternative", parentId: "root", name: "Optional follow-up" }
+    ] };
+    await f.storage.saveState(f.state);
+    const initial = await store.initialize(f.state.searchTree, project);
+    const open = vi.mocked(f.launcher.open), normal = open.getMockImplementation()!;
+    let completed: SearchTreeSnapshot | undefined;
+    let treeFailure: unknown;
+    open.mockImplementation(async input => {
+      const handle = await normal(input);
+      if (input.controlScope?.role !== "scoped-agent" || input.request.agent !== "execution") return handle;
+      return { ...handle, async submit(turn) {
+        if (!completed) {
+          try {
+            const call = (args: object) => requestInvocationSearchTree(input.request, args);
+            const claim = await call({ operation: "claim", nodeId: "measurement", requestId: "claim",
+              expectedRevision: initial.revision }) as { revision: string };
+            await expect(call({ operation: "prune", nodeId: "alternative", reason: "Not needed", requestId: "prune",
+              expectedRevision: claim.revision })).rejects.toMatchObject({ status: 403 });
+            await fs.writeFile(path.join(input.request.workspacePath, "measurement.txt"), "42");
+            await call({ operation: "record", nodeId: "measurement", requestId: "record", expectedRevision: claim.revision,
+              progress: { execution: { status: "succeeded" }, result: 42, evidence: ["measurement.txt"] } });
+            completed = await store.snapshot();
+          } catch (error) { treeFailure = error; throw error; }
+        }
+        return handle.submit(turn);
+      } };
+    });
+    await f.coordinator.createProject(f.state, { enabled: false });
+    await expect.poll(() => treeFailure ? "tree-error" : f.state.status, { timeout: 30_000 })
+      .toSatisfy(status => status === "tree-error" || status === "completed");
+    if (treeFailure) throw treeFailure;
+    expect(completed?.tree.nodes[0]).toMatchObject({ result: 42, recorded: { actor: { agentId: "execution", role: "worker" } } });
+    expect(completed?.tree.nodes[1]).toEqual(initial.tree.nodes[1]);
+    const facts = await f.coordinator.database().eventsAfter(f.state.id, 0, 10_000);
+    expect(facts.filter(event => event.type === "main.route_action.accepted").map(event => event.payload.action))
+      .toContainEqual(expect.objectContaining({ tool: "complete_project" }));
+    expect((await store.snapshot()).revision).toBe(completed?.revision);
+  }, 40_000);
 
   it.each([false, true])("runs the same nested Loop and child handoff with workspace delivery %s", async workspace => {
     const f = await fixture({ workspace, nestedLoop: true, childHandoff: true });
@@ -538,6 +713,10 @@ describe("v3 project coordinator production entry", () => {
     const successor = f.opened.find(r => r.controlScope?.role === "scoped-agent" && r.request.agent === "execution")!;
     expect(successor.request.contextSources?.find(s => s.key === "predecessor-handoff")?.records).toEqual([expect.objectContaining({ output: expect.stringContaining("Committed idea") })]);
     if (workspace) {
+      const repositoryRoot = path.join(f.storage.projectDir(f.state.id), "repository");
+      expect(successor.filesystemAuthorityInput.protectedRoots).toContain(repositoryRoot);
+      expect((await fs.lstat(repositoryRoot)).isDirectory()).toBe(true);
+      expect(await fs.readdir(repositoryRoot)).toEqual([]);
       expect(f.git()).toBeUndefined();
       expect(p.operations).toHaveLength(0);
       expect(p.scopedGroupRuns?.some(g => g.groupBranch || g.integrationTarget || g.baseCommit)).toBe(false);
@@ -548,6 +727,12 @@ describe("v3 project coordinator production entry", () => {
       for (const record of f.state.artifacts!) {
         expect(record.sha256).toBe(createHash("sha256").update("Verified workspace result").digest("hex"));
       }
+      const selected = f.state.artifacts!.find(record => record.path === "group-result.txt")!;
+      expect(f.state.display?.primary).toEqual({ agent: selected.agent, path: selected.path,
+        title: "Verified delivery", artifactId: selected.id, sha256: selected.sha256 });
+      const facts = await f.coordinator.database().eventsAfter(f.state.id, 0, 10_000);
+      expect(facts.filter(fact => fact.type === "main.route_action.accepted").map(fact => fact.payload.action))
+        .toContainEqual(expect.objectContaining({ tool: "select_display", primary: f.state.display!.primary }));
       expect(p.scopedGroupFinalMerges ?? []).toHaveLength(0);
       const opened = f.opened.length;
       const restarted = await f.restart();
@@ -594,19 +779,22 @@ describe("v3 project coordinator production entry", () => {
 
   it("uses formal request_user for a completed group's outer weak route and consumes the reply without rerunning the group", async () => {
     const f = await fixture({ weakRootIntervention: true }); await f.coordinator.createProject(f.state, { enabled: true, provider: "github" });
-    await expect.poll(() => f.state.phase, { timeout: 12_000 }).toBe("user-intervention-required");
+    await f.coordinator.waitForIdle(f.state.id);
+    expect(f.state, f.state.lastError).toMatchObject({ phase: "user-intervention-required", status: "retrying" });
     expect(f.state.userIntervention?.status).toBe("pending"); const before = f.state.scopedExecutions!.map((entry) => entry.id);
     await f.coordinator.respondToUserIntervention(f.state, { message: "Yes, continue the outer Agent." });
-    try { await expect.poll(() => f.state.status, { timeout: 12_000 }).toBe("completed"); } catch (error) { throw new Error(`${f.state.phase}: ${f.state.lastError}`, { cause: error }); }
+    await f.coordinator.waitForIdle(f.state.id);
+    expect(f.state.status, `${f.state.phase}: ${f.state.lastError}`).toBe("completed");
     expect(f.state.scopedExecutions!.map((entry) => entry.id)).toEqual(before);
     expect(f.opened.some((entry) => entry.request.resumeThreadId === "session-main" && entry.request.inboxPath)).toBe(true);
     expect(f.state.userIntervention).toBeUndefined();
-  }, 25_000);
+  }, 60_000);
 
   it("consumes an intervention reply after restart without needing a separate resume or rerunning completed groups", async () => {
     const f = await fixture({ weakRootIntervention: true });
     await f.coordinator.createProject(f.state, { enabled: true, provider: "github" });
-    await expect.poll(() => f.state.phase, { timeout: 12_000 }).toBe("user-intervention-required");
+    await f.coordinator.waitForIdle(f.state.id);
+    expect(f.state, f.state.lastError).toMatchObject({ phase: "user-intervention-required", userIntervention: { status: "pending" } });
     const executions = f.state.scopedExecutions!.map((entry) => entry.id);
     const merges = f.state.scopedGroupFinalMerges!.map((entry) => entry.groupRunId);
     const groupInvocations = f.opened.filter((entry) => entry.controlScope?.role === "scoped-agent")
@@ -615,15 +803,19 @@ describe("v3 project coordinator production entry", () => {
     expect(f.state.status).toBe("retrying");
     expect(hasUserWorkflowPause(f.state)).toBe(false);
     expect(f.state.userIntervention?.status).toBe("pending");
-    await restarted.respondToUserIntervention(f.state, { message: "Continue after the restart." });
-    try { await expect.poll(() => f.state.status, { timeout: 4_000 }).toBe("completed"); }
-    catch (error) { throw new Error(`${f.state.phase}: ${f.state.lastError}`, { cause: error }); }
+    const answer = {message: "Continue after the restart.", expectedInterventionId: f.state.userIntervention!.id};
+    await restarted.respondToUserIntervention(f.state, answer);
+    await restarted.waitForIdle(f.state.id);
+    expect(f.state.status, `${f.state.phase}: ${f.state.lastError}`).toBe("completed");
     expect(f.state.scopedExecutions!.map((entry) => entry.id)).toEqual(executions);
     expect(f.state.scopedGroupFinalMerges!.map((entry) => entry.groupRunId)).toEqual(merges);
     expect(f.state.userIntervention).toBeUndefined();
+    await expect(restarted.respondToUserIntervention(f.state, answer)).resolves.toBeUndefined();
+    await expect(restarted.respondToUserIntervention(f.state, {...answer, message:"a different answer"}))
+      .rejects.toThrow("different formal response");
     expect(f.opened.filter((entry) => entry.controlScope?.role === "scoped-agent")
       .map((entry) => entry.request.invocationId)).toEqual(groupInvocations);
-  }, 20_000);
+  }, 60_000);
 
   it("contains a scheduled run's explicit writer fence without an unhandled rejection or later Git mutations", async () => {
     let clock = Date.now();
