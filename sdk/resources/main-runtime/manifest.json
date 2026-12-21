@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "coreIdentity": "exact-source-v1",
-  "sourceCommit": "35308845f53ac75b0931a65351889fdb31ba356b",
+  "sourceCommit": "1d1add25042961a3f7f2bfc77a95c878953daef9",
   "sourceSnapshotKind": "working-tree",
   "roots": [
     "orchestrator.ts",
@@ -23,7 +23,7 @@
     "harness-runtime/adapters/pi-mcp-extension.ts",
     "sleep-mcp.ts"
   ],
-  "sharedFixesSha256": "d29e7cca2aa01b38eb165a7a8bbb8b1b40a95e11e8b7a3542b769205ef5b0c07",
+  "sharedFixesSha256": "07115ba00cd114622c0412bdf20804e194bfe6ac4f44e92996b8ee351c891977",
   "brandingVersion": "scienceevolve-v1",
   "brandingSha256": "a8a98aff64705d1bec8f0071fc38608c0692f9e8a4d2230c9832fb530a038725",
   "runtimePins": {
@@ -107,7 +107,7 @@
       "configSha256": "ff4bd6f94e96b4da543ea245f3ae3d9db4545a43976619d497afb93a128281b8"
     }
   },
-  "runtimeRevision": "35308845f53ac75b0931a65351889fdb31ba356b+edb9131433740c01",
+  "runtimeRevision": "1d1add25042961a3f7f2bfc77a95c878953daef9+d6365cadcb1c7270",
   "files": [
     {
       "source": "server/src/acceptance-controller.ts",
@@ -774,6 +774,14 @@
       "sha256": "7baf3d8c281035c706f0ae7e41ba62d1ff5f95020b3a69ff589808a96e23f0e8"
     },
     {
+      "source": "server/src/global-system-prompt.ts",
+      "target": "src/core/global-system-prompt.ts",
+      "sourceSha256": "922c3c9232bb945d551619244a182504c9576b0969b652d1d703616b7706e74e",
+      "sharedFixes": [],
+      "brandingEdits": [],
+      "sha256": "922c3c9232bb945d551619244a182504c9576b0969b652d1d703616b7706e74e"
+    },
+    {
       "source": "server/src/harness-runtime/adapters/adapter-utils.ts",
       "target": "src/core/harness-runtime/adapters/adapter-utils.ts",
       "sourceSha256": "d19cd817057f2c2d297b2f41c568c8f9590efb91d61f7d4fef2b115c304a4638",
@@ -992,10 +1000,10 @@
     {
       "source": "server/src/harness-runtime/invocation-policy.ts",
       "target": "src/core/harness-runtime/invocation-policy.ts",
-      "sourceSha256": "f3a1a1b5bcc31b157b6959b7db5a42a782cfa0a1fac1490e8b315b5f6bc7326c",
+      "sourceSha256": "04d4cd8f0ad52471e628093fd9d3f0146e8a6de906b148b544774c7b91fc3e62",
       "sharedFixes": [],
       "brandingEdits": [],
-      "sha256": "f3a1a1b5bcc31b157b6959b7db5a42a782cfa0a1fac1490e8b315b5f6bc7326c"
+      "sha256": "04d4cd8f0ad52471e628093fd9d3f0146e8a6de906b148b544774c7b91fc3e62"
     },
     {
       "source": "server/src/harness-runtime/invocation-recovery.ts",
@@ -1072,10 +1080,10 @@
     {
       "source": "server/src/harness-runtime/resident-runtime-adapter.ts",
       "target": "src/core/harness-runtime/resident-runtime-adapter.ts",
-      "sourceSha256": "2166cd6f9cd1de4f3cc8a7ecbf93b4d5d2d0fa04591b2251b2f06bcc3b6d77c9",
+      "sourceSha256": "589a16f2d2f92d95518cffaff0286255da651c5a5b08555dc029c00c184f79a6",
       "sharedFixes": [],
       "brandingEdits": [],
-      "sha256": "2166cd6f9cd1de4f3cc8a7ecbf93b4d5d2d0fa04591b2251b2f06bcc3b6d77c9"
+      "sha256": "589a16f2d2f92d95518cffaff0286255da651c5a5b08555dc029c00c184f79a6"
     },
     {
       "source": "server/src/harness-runtime/runtime-support.ts",
@@ -1088,10 +1096,10 @@
     {
       "source": "server/src/harness-runtime/runtime.ts",
       "target": "src/core/harness-runtime/runtime.ts",
-      "sourceSha256": "09c9df80eaf9ed17030ccd4f4168fb3a54f09549068607b11f3751b4f8d38c03",
+      "sourceSha256": "ed3b6e4322464988f030b3d47ea5652044db02292158e70d8ccfc5206ff8dc9d",
       "sharedFixes": [],
       "brandingEdits": [],
-      "sha256": "09c9df80eaf9ed17030ccd4f4168fb3a54f09549068607b11f3751b4f8d38c03"
+      "sha256": "ed3b6e4322464988f030b3d47ea5652044db02292158e70d8ccfc5206ff8dc9d"
     },
     {
       "source": "server/src/harness-runtime/selected-skills.ts",

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "coreIdentity": "exact-source-v1",
-  "sourceCommit": "35308845f53ac75b0931a65351889fdb31ba356b",
+  "sourceCommit": "1d1add25042961a3f7f2bfc77a95c878953daef9",
   "sourceSnapshotKind": "working-tree",
   "supplementalSources": [],
   "hostSources": [],
@@ -90,6 +90,7 @@
     "server/src/git-graph.ts",
     "server/src/github-accounts.ts",
     "server/src/github-repository-management-types.ts",
+    "server/src/global-system-prompt.ts",
     "server/src/harness-runtime/adapters/adapter-utils.ts",
     "server/src/harness-runtime/adapters/agy-acp-codec.ts",
     "server/src/harness-runtime/adapters/agy-adapter.ts",

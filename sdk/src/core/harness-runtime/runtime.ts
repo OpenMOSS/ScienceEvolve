@@ -1,3 +1,4 @@
+import { withGlobalSystemPrompt } from "../global-system-prompt.js";
 import { proxyFailureError } from "./errors.js";
 import { rejectResidentOpen } from "../resident-lifetime.js";
 import { pendingNativeProcesses, type NativeProcessOwner } from "./native-processes.js";
@@ -2800,7 +2801,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
             session: recovered.session,
             durableSession: recovered.session.durable,
             prompt: oversized ? error.rewritePrompt : emptyHandoff
-              ? "上一轮没有交回结果说明。请根据刚才的工具结果，简短说明已完成什么、还有什么待做。"
+              ? withGlobalSystemPrompt("上一轮没有交回结果说明。请根据刚才的工具结果，简短说明已完成什么、还有什么待做。")
               : compiled
           };
           observedWorkflowSession = retainSession ? recovered.session : undefined;
@@ -3269,7 +3270,7 @@ export class HarnessRuntimeFacade implements AgentRunner, AdapterSmokeProbeRunne
       harnessId: input.harnessId,
       purpose: "explainer",
       model: input.model,
-      prompt: fitContextInjection(explainerPrompt, agentContextWindow(config), contextReplacements(inputs), policy.constraintPrompt).prompt,
+      prompt: fitContextInjection(withGlobalSystemPrompt(explainerPrompt), agentContextWindow(config), contextReplacements(inputs), policy.constraintPrompt).prompt,
       inputs,
       policy,
       session,

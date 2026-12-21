@@ -1,7 +1,8 @@
 import { HANDOFF_CHARACTER_LIMIT } from "../content-limits.js";
+import { runtimeSystemPrompt, withGlobalSystemPrompt } from "../global-system-prompt.js";
 import { selectedSkillInstructions } from "./selected-skills.js";
 import { nativeInputReferences } from "./filesystem-authority.js";
-import { MAIN_SYSTEM_PROMPT, normalizeNativeToolGuidance } from "../prompt.js";
+import { normalizeNativeToolGuidance } from "../prompt.js";
 import type { AgentConfig, AgentRunRequest } from "../types.js";
 import type {
   HarnessDescriptor,
@@ -10,7 +11,6 @@ import type {
 } from "./contracts.js";
 import { HarnessRuntimeError } from "./errors.js";
 import { resolvedMcpServers } from "../mcp-directory.js";
-import { PERMISSION_PROMPTS } from "../internal/shared/agent-permission-prompts.js";
 export { sessionRecoveryNote } from "../internal/shared/session-recovery.js";
 
 export function compileInvocationPolicy(
@@ -20,7 +20,7 @@ export function compileInvocationPolicy(
 ): InvocationPolicy {
   return {
     permission: request.permission,
-    constraintPrompt: PERMISSION_PROMPTS[request.permission],
+    constraintPrompt: runtimeSystemPrompt(request.permission),
     skillPaths: uniqueNonEmpty(request.skillPaths),
     autoSkillPaths: uniqueNonEmpty(request.autoSkillPaths ?? []),
     // Only the invocation-bound runtime may supply this built-in endpoint.
@@ -63,6 +63,11 @@ export function compileWorkflowPrompt(
     if (!options.inlineInbox?.trim()) throw new Error("Missing original-author handoff rewrite request");
     return options.inlineInbox;
   }
+  return withGlobalSystemPrompt(workflowPrompt(request, inputs, policy, options));
+}
+
+function workflowPrompt(request: AgentRunRequest, inputs: InvocationInputs, policy: InvocationPolicy,
+  options: { inlineInbox?: string; recoveryNote?: string; stableText?: (key: string, body: string) => string }): string {
   if (request.kind === "main" && request.resumeThreadId && request.terminalControlRepair) {
     const rejection = request.terminalControlRepair.rejectedAction;
     const targets = request.control?.mainCapabilities?.routeCandidates ?? request.control?.candidates;
@@ -81,7 +86,7 @@ export function compileWorkflowPrompt(
     !mechanismTurn ? request.siiResumePrompt : undefined
   ].filter(Boolean).join("\n\n");
   return [
-    request.agent === "main" && request.kind === "main" ? stable("main-policy", MAIN_SYSTEM_PROMPT) : undefined,
+    request.agent === "main" && request.kind === "main" ? stable("main-policy", runtimeSystemPrompt("main")) : undefined,
     policy.constraintPrompt,
     nativeInputReferences(inputs),
     (request.project.agents[request.agent].harness ?? "codex") === "codex"

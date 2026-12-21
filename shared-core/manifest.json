@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "coreIdentity": "exact-source-v1",
-  "baselineSha256": "0e5b30efffec7c999b1fa6f36e7460cd5e9791ade00751d3989ac386561b6e3a",
+  "baselineSha256": "5fd30913aa8d488270bc198db137fa7e4384576d36833599f9a214197faaf4cc",
   "files": [
     {
       "id": "scripts/sync-shared-core.mjs",
@@ -700,6 +700,14 @@
       "sdkSha256": "7baf3d8c281035c706f0ae7e41ba62d1ff5f95020b3a69ff589808a96e23f0e8"
     },
     {
+      "id": "server/src/global-system-prompt.ts",
+      "kind": "source",
+      "mainPath": "server/src/global-system-prompt.ts",
+      "sdkPath": "sdk/src/core/global-system-prompt.ts",
+      "mainSha256": "922c3c9232bb945d551619244a182504c9576b0969b652d1d703616b7706e74e",
+      "sdkSha256": "922c3c9232bb945d551619244a182504c9576b0969b652d1d703616b7706e74e"
+    },
+    {
       "id": "server/src/harness-runtime/adapters/adapter-utils.ts",
       "kind": "source",
       "mainPath": "server/src/harness-runtime/adapters/adapter-utils.ts",
@@ -920,8 +928,8 @@
       "kind": "source",
       "mainPath": "server/src/harness-runtime/invocation-policy.ts",
       "sdkPath": "sdk/src/core/harness-runtime/invocation-policy.ts",
-      "mainSha256": "f3a1a1b5bcc31b157b6959b7db5a42a782cfa0a1fac1490e8b315b5f6bc7326c",
-      "sdkSha256": "f3a1a1b5bcc31b157b6959b7db5a42a782cfa0a1fac1490e8b315b5f6bc7326c"
+      "mainSha256": "04d4cd8f0ad52471e628093fd9d3f0146e8a6de906b148b544774c7b91fc3e62",
+      "sdkSha256": "04d4cd8f0ad52471e628093fd9d3f0146e8a6de906b148b544774c7b91fc3e62"
     },
     {
       "id": "server/src/harness-runtime/invocation-recovery.ts",
@@ -1000,8 +1008,8 @@
       "kind": "source",
       "mainPath": "server/src/harness-runtime/resident-runtime-adapter.ts",
       "sdkPath": "sdk/src/core/harness-runtime/resident-runtime-adapter.ts",
-      "mainSha256": "2166cd6f9cd1de4f3cc8a7ecbf93b4d5d2d0fa04591b2251b2f06bcc3b6d77c9",
-      "sdkSha256": "2166cd6f9cd1de4f3cc8a7ecbf93b4d5d2d0fa04591b2251b2f06bcc3b6d77c9"
+      "mainSha256": "589a16f2d2f92d95518cffaff0286255da651c5a5b08555dc029c00c184f79a6",
+      "sdkSha256": "589a16f2d2f92d95518cffaff0286255da651c5a5b08555dc029c00c184f79a6"
     },
     {
       "id": "server/src/harness-runtime/runtime-support.ts",
@@ -1016,8 +1024,8 @@
       "kind": "source",
       "mainPath": "server/src/harness-runtime/runtime.ts",
       "sdkPath": "sdk/src/core/harness-runtime/runtime.ts",
-      "mainSha256": "09c9df80eaf9ed17030ccd4f4168fb3a54f09549068607b11f3751b4f8d38c03",
-      "sdkSha256": "09c9df80eaf9ed17030ccd4f4168fb3a54f09549068607b11f3751b4f8d38c03"
+      "mainSha256": "ed3b6e4322464988f030b3d47ea5652044db02292158e70d8ccfc5206ff8dc9d",
+      "sdkSha256": "ed3b6e4322464988f030b3d47ea5652044db02292158e70d8ccfc5206ff8dc9d"
     },
     {
       "id": "server/src/harness-runtime/selected-skills.ts",
