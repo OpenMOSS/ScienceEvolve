@@ -36,6 +36,15 @@ ScienceEvolve 是论文 [Rethinking Scientific Discovery in the Agentic Era](htt
 
 ## 近期更新
 
+### 2026-12-21
+
+- Workflow v3 统一调度多 Agent 任务。无论是否启用 Git，用 `run cancel` 停止任务后都可通过 `run resume` 恢复。
+- 通过搜索树 API 共享探索计划，查看各项任务的认领情况和实验结果。
+- 使用 `scievolve btw` 通过本地模型接口询问项目进展，无需中断正在运行的任务。
+- 新增 Google Antigravity（`agy`）支持。
+
+> **升级提示**　如果项目仍在使用旧版 Workflow，请先停止写入并备份数据目录和 SQLite 数据库，再按[离线迁移指南](sdk/docs/workflow-v3-migration.md)升级到 v3。
+
 ### 2026-11-23
 
 - 运行带搜索树和 Workflow Gate 的工作流。
@@ -48,7 +57,7 @@ ScienceEvolve 是论文 [Rethinking Scientific Discovery in the Agentic Era](htt
 
 > “这里有一个泊松方程求解器。请探索两种改进方案，验证收敛性，比较误差，并整理成报告。”
 
-在 `workflow.json` 中连接计划、并行探索、实现和评审。Main 负责协调任务与确认完成，Worker 负责研究、实验、编码和评审等具体工作；每个 Agent 可独立选择 **Codex、DSH 或 pi**，并配置模型、提示词、Skills 与 MCP 工具。
+在 `workflow.json` 中连接计划、并行探索、实现和评审。Main 负责协调任务与确认完成，Worker 负责研究、实验、编码和评审等具体工作；每个 Agent 可独立选择 **Codex、DSH、pi 或 Antigravity（`agy`）**，并配置模型、提示词、Skills 与 MCP 工具。
 
 <div align="center">
 
@@ -272,6 +281,8 @@ scievolve gateway test GATEWAY_ID --data-dir /absolute/scienceevolve-data --mode
 
 将 `gateway add` 返回的网关 ID 填入 `GATEWAY_ID`，连接测试通过后继续。其他协议、推理参数、逐 Agent 模型绑定和 Codex 原生登录见[模型配置指南](sdk/docs/main-cli-zh.md#部署与启动)。
 
+**Antigravity（`agy`）** 需要配置模型网关。请在运行 SDK 的机器上安装 `agy`，为相应的 Agent 设置 `"harness": "agy"`。在 CLI 中用 `--gateway` 或 `--gateway-bindings` 指定网关，在 SDK 中使用 `gatewayBindings`。ScienceEvolve 不会使用个人 Google 账号的登录凭据。
+
 ### 3. 运行 Workflow
 
 先运行[软件开发与测试](example/02-software-development/workflow.json)：在任务目录中实现 Node.js 待办 CLI，并完成测试和修复。
@@ -322,7 +333,7 @@ try {
 }
 ```
 
-`wait()` 在暂停或中断时也会返回，接收结果时检查 `status`。接入其他 Node 项目时，将 SDK 安装为该项目的依赖。详见[安装包入口](sdk/README_zh-CN.md)和 [API 与生命周期参考](sdk/skills/scienceevolve-sdk/references/usage.md#esm-api)。
+`wait()` 在任务暂停、中断或 Main 等待用户答复时也会返回。请检查 `status` 和 `phase`。若 `phase` 为 `user-intervention-required`，请用 `run.respond(answer)` 回复，再调用 `run.wait()`。接入其他 Node 项目时，将 SDK 安装为该项目的依赖。详见[安装包入口](sdk/README_zh-CN.md)和 [API 与生命周期参考](sdk/skills/scienceevolve-sdk/references/usage.md#esm-api)。
 
 <a id="examples"></a>
 <a id="research-papers-and-method-examples"></a>

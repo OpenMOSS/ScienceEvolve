@@ -36,6 +36,15 @@ ScienceEvolve is the autonomous version of the research framework presented in [
 
 ## What's New
 
+### 2026-12-21
+
+- Workflow v3 coordinates tasks across Agents. Use `run cancel` to stop a task and `run resume` to continue it, with or without Git.
+- Use the search tree API to share research plans, see who claimed each task, and review experiment results.
+- Ask about progress through a local model endpoint with `scievolve btw` while the workflow keeps running.
+- Added support for Google Antigravity (`agy`).
+
+> **Upgrade**　For projects using an earlier Workflow version, stop all writes and back up the data directory and SQLite database. Then follow the [offline migration guide](sdk/docs/workflow-v3-migration.md) to upgrade to v3.
+
 ### 2026-11-23
 
 - Run workflows with search trees and Workflow Gates.
@@ -48,7 +57,7 @@ ScienceEvolve is the autonomous version of the research framework presented in [
 
 > “Here is a Poisson solver. Explore two improvements, validate convergence, compare the errors, and write a report.”
 
-Connect planning, parallel exploration, implementation, and review in `workflow.json`. Main coordinates the work and confirms completion; Workers handle research, experiments, coding, and review. Each Agent can select **Codex, DSH, or pi**, with its own model, prompt, Skills, and MCP tools.
+Connect planning, parallel exploration, implementation, and review in `workflow.json`. Main coordinates the work and confirms completion; Workers handle research, experiments, coding, and review. For each Agent, choose **Codex, DSH, pi, or Antigravity (`agy`)** and configure its model, prompt, Skills, and MCP tools.
 
 <div align="center">
 
@@ -272,6 +281,8 @@ scievolve gateway test GATEWAY_ID --data-dir /absolute/scienceevolve-data --mode
 
 Use the gateway ID returned by `gateway add` as `GATEWAY_ID`. Continue when the connection test passes. For other protocols, reasoning parameters, per-Agent models, or Codex native login, see the [model configuration guide](sdk/docs/main-cli.md#deployment-and-startup).
 
+**Antigravity (`agy`)** requires a model gateway. Install `agy` on the machine running the SDK and set `"harness": "agy"` for the Agent. Specify the gateway with `--gateway` or `--gateway-bindings` in the CLI, or with `gatewayBindings` in the SDK. ScienceEvolve does not use your personal Google login.
+
 ### 3. Run a Workflow
 
 Start with [software development and testing](example/02-software-development/workflow.json). It builds a Node.js Todo CLI, then tests and repairs it in the task directory:
@@ -322,7 +333,7 @@ try {
 }
 ```
 
-`wait()` also returns when a run is paused or interrupted; check `status` before accepting its result. For integration in another Node project, install the SDK there as a dependency. See the [package guide](sdk/README.md) and [API / lifecycle reference](sdk/skills/scienceevolve-sdk/references/usage-en.md#esm-api).
+`wait()` also returns when a run is paused or interrupted, or when Main is waiting for your reply. Check `status` and `phase`. If `phase` is `user-intervention-required`, reply with `run.respond(answer)` and call `run.wait()` again. For integration in another Node project, install the SDK there as a dependency. See the [package guide](sdk/README.md) and [API / lifecycle reference](sdk/skills/scienceevolve-sdk/references/usage-en.md#esm-api).
 
 <a id="examples"></a>
 <a id="research-papers-and-method-examples"></a>
